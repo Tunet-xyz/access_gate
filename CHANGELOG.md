@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep no credentials, and the Django 4.2 adapter tests run in a
   `minimum-dependencies` job.
 
+### Deprecated
+
+- Using a `Decision` as a boolean emits a `FutureWarning` at the caller's line.
+  A decision object is truthy even when it denies, so `if authorizer.check(...):`
+  or `if engine.decide(...):` grants on a denial; test `decision.allowed`
+  instead. The result is unchanged in 1.x, and AccessGate 2.0 will raise
+  `TypeError`.
+
 ### Security
 
 - Built-in comparisons are indeterminate when either operand contains a

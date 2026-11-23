@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import (
     ItemsView,
     Iterator,
@@ -335,6 +336,17 @@ class Decision:
             "policy": self.policy,
             "metadata": _thaw_value(self.metadata),
         }
+
+    def __bool__(self) -> bool:
+        # A decision object is truthy even when it denies, so ``if decision:``
+        # grants on a denial. Warn at the caller's line; AccessGate 2.0 raises.
+        warnings.warn(
+            "A Decision used as a boolean is true even when it denies; test "
+            "decision.allowed instead. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def allowed(self) -> bool:

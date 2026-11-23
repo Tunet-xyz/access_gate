@@ -160,7 +160,8 @@ class DjangoAuthorizer:
         """Return the audited decision for an action inside a synchronous view.
 
         Test ``Decision.allowed``: a decision object is truthy even when it
-        denies, and the denial handler is not called.
+        denies (using it as a boolean emits a ``FutureWarning``), and the
+        denial handler is not called.
         """
 
         return self._decide(request, action, None if resource is None else lambda: resource)
@@ -175,7 +176,8 @@ class DjangoAuthorizer:
         """Return the audited decision for an action inside an asynchronous view.
 
         Test ``Decision.allowed``: a decision object is truthy even when it
-        denies, and the denial handler is not called.
+        denies (using it as a boolean emits a ``FutureWarning``), and the
+        denial handler is not called.
         """
 
         return await self._adecide(request, action, None if resource is None else lambda: resource)

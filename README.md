@@ -244,7 +244,8 @@ carries SessionArmor evidence, `session_assurance`.
 `authorizer.check(request, action, resource=...)`, or `acheck()` in an async
 view, returns the audited decision for an object- or action-level check made
 inside a view with the same resolvers. Test `decision.allowed`; a `Decision`
-object is truthy even when it denies:
+object is truthy even when it denies, so using one as a boolean emits a
+`FutureWarning`, and AccessGate 2.0 will raise `TypeError` instead:
 
 ```python
 resource = Resource("incident", str(incident.pk))
