@@ -48,7 +48,7 @@ trusted; AccessGate decides what that caller is allowed to do.
 `Subject`, `Resource`, `AuthorizationRequest`, and `Decision` expose `to_dict()`
 for JSON-friendly snapshots of their otherwise immutable data.
 
-## Version 1.0
+## Version 1.1
 
 The documented authorization engine, request/decision types, built-in policies,
 ABAC policy format, extension protocols, explicit Django adapter, and
@@ -56,7 +56,8 @@ ABAC policy format, extension protocols, explicit Django adapter, and
 3.10–3.13 with no runtime dependencies. Install `[django]` for Django 4.2–6.x
 (`Django<7`), using a framework version still receiving upstream security updates.
 
-AccessGate 1.0.0 is published on [PyPI](https://pypi.org/project/AccessGate/).
+In 1.1, test `decision.allowed` explicitly. Using a `Decision` as a boolean
+now raises a warning because both allowed and denied decisions are truthy.
 The `access_gate.policy.v1` format and SessionArmor assurance v1 bridge are
 unchanged. Two alphas reached PyPI before 1.0.0, 0.2.0a1 and 0.3.0a1 (0.3.0a2
 was prepared but never published). If you used either alpha, read the 0.3.0a2
