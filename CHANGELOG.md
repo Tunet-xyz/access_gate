@@ -29,6 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or with the components reordered is rejected. AccessGate still implements no
   algorithm. See "Post-quantum and hybrid signatures" in the policy format
   guide.
+- `dumps_signed_policy_set()` and `loads_signed_policy_set()` sign and verify
+  an ordered policy set as one numbered release
+  (`access_gate.signed_policy_set.v1`). The signature covers the policies,
+  their order, a `sequence`, `issued_at`, an optional `expires_at` and an
+  optional `audience`. The reader states the `minimum_sequence` it last
+  accepted, so a genuine but withdrawn release cannot be put back; a release
+  that is not valid yet, has expired, or was signed for another audience is
+  refused as well. The signature is verified before any of those facts is
+  trusted. The result is a frozen `PolicySetRelease` whose `fingerprint` is
+  the engine's `policy_set_id`, and whose `is_expired()` lets a running
+  process notice a release that lapsed after it was loaded. Pins and hybrid
+  signatures work as they do for a single policy.
 - `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
   SessionArmor evidence contract (`session-armor.assurance/v1`,
   `session_assurance`) that `SessionAssurancePolicy` and the Django adapter

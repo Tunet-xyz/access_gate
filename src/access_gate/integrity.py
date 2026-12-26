@@ -6,8 +6,11 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
+import time
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from inspect import isawaitable
 from typing import Protocol, cast
 
@@ -23,11 +26,17 @@ from .abac import (
 CANONICAL_POLICY_FORMAT = "access_gate.canonical-json.v1"
 POLICY_SET_SCHEMA_VERSION = "access_gate.policy_set.v1"
 SIGNED_POLICY_ENVELOPE_VERSION = "access_gate.signed_policy.v1"
+SIGNED_POLICY_SET_ENVELOPE_VERSION = "access_gate.signed_policy_set.v1"
 # Post-quantum signatures are large: ML-DSA-87 is 4,627 bytes and SLH-DSA up to
 # 49,856. The limit leaves room for one of them next to a classical signature
 # in a hybrid envelope; the envelope allowance covers its base64url text.
 MAX_SIGNATURE_BYTES = 65_536
 MAX_SIGNED_POLICY_DOCUMENT_CHARS = MAX_POLICY_DOCUMENT_CHARS + 131_072
+MAX_POLICY_SET_POLICIES = 256
+MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS = 4 * MAX_POLICY_DOCUMENT_CHARS + 131_072
+MAX_POLICY_SET_CLOCK_SKEW = 300
+# The largest integer every JSON implementation reads back exactly.
+_MAX_SAFE_INTEGER = 2**53 - 1
 # Joins the component key identifiers and algorithms of a hybrid signature.
 HYBRID_SIGNATURE_SEPARATOR = "+"
 _MAX_HYBRID_COMPONENTS = 4
@@ -293,6 +302,10 @@ def dumps_signed_policy(policy: AttributePolicy, signer: PolicySigner) -> str:
     key_id = _validated_identifier(signer.key_id, field_name="key_id", max_length=512)
     algorithm = _validated_identifier(signer.algorithm, field_name="algorithm", max_length=128)
     protected = _protected_document(policy, key_id=key_id, algorithm=algorithm)
+    return _signed_document(protected, signer, limit=MAX_SIGNED_POLICY_DOCUMENT_CHARS)
+
+
+def _signed_document(protected: dict[str, object], signer: PolicySigner, *, limit: int) -> str:
     payload = _canonical_json_bytes(protected)
     try:
         signature = signer.sign(payload)
@@ -310,7 +323,7 @@ def dumps_signed_policy(policy: AttributePolicy, signer: PolicySigner) -> str:
         "signature": base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii"),
     }
     document = _canonical_json_bytes(envelope).decode("utf-8")
-    if len(document) > MAX_SIGNED_POLICY_DOCUMENT_CHARS:
+    if len(document) > limit:
         raise PolicyIntegrityError("The signed policy document exceeds the size limit.")
     return document
 
@@ -372,7 +385,37 @@ def loads_signed_policy(
         algorithms, field_name="algorithms", max_length=128
     )
     accepted_key_ids = _accepted_identifiers(key_ids, field_name="key_ids", max_length=512)
-    if len(document) > MAX_SIGNED_POLICY_DOCUMENT_CHARS:
+    envelope, key_id, algorithm = _open_envelope(
+        document,
+        limit=MAX_SIGNED_POLICY_DOCUMENT_CHARS,
+        version=SIGNED_POLICY_ENVELOPE_VERSION,
+        content_fields=("policy",),
+        algorithms=accepted_algorithms,
+        key_ids=accepted_key_ids,
+    )
+    policy_document = _policy_object(envelope["policy"])
+    _verify_envelope(envelope, verifier, key_id=key_id, algorithm=algorithm)
+    return attribute_policy_from_dict(policy_document, operators=operators)
+
+
+def _policy_object(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
+        raise PolicyIntegrityError("policy must be an object.")
+    return cast(Mapping[str, object], value)
+
+
+def _open_envelope(
+    document: str,
+    *,
+    limit: int,
+    version: str,
+    content_fields: tuple[str, ...],
+    algorithms: frozenset[str] | None,
+    key_ids: frozenset[str] | None,
+) -> tuple[Mapping[str, object], str, str]:
+    """Parse an envelope and apply the caller's pins. Nothing is verified yet."""
+
+    if len(document) > limit:
         raise PolicyIntegrityError("The signed policy document exceeds the size limit.")
     try:
         value = json.loads(
@@ -390,33 +433,35 @@ def loads_signed_policy(
         "canonicalization",
         "key_id",
         "algorithm",
-        "policy",
         "signature",
+        *content_fields,
     }
     if set(envelope) != expected_fields:
         raise PolicyIntegrityError("The signed policy envelope has missing or unknown fields.")
-    if envelope["envelope_version"] != SIGNED_POLICY_ENVELOPE_VERSION:
+    if envelope["envelope_version"] != version:
         raise PolicyIntegrityError("The signed policy envelope version is unsupported.")
     if envelope["canonicalization"] != CANONICAL_POLICY_FORMAT:
         raise PolicyIntegrityError("The signed policy canonicalization is unsupported.")
     key_id = _validated_identifier(envelope["key_id"], field_name="key_id", max_length=512)
     algorithm = _validated_identifier(envelope["algorithm"], field_name="algorithm", max_length=128)
-    if accepted_algorithms is not None and algorithm not in accepted_algorithms:
+    if algorithms is not None and algorithm not in algorithms:
         raise PolicyIntegrityError("The signed policy algorithm is not accepted.")
-    if accepted_key_ids is not None and key_id not in accepted_key_ids:
+    if key_ids is not None and key_id not in key_ids:
         raise PolicyIntegrityError("The signed policy key is not accepted.")
-    raw_policy = envelope["policy"]
-    if not isinstance(raw_policy, Mapping) or not all(isinstance(key, str) for key in raw_policy):
-        raise PolicyIntegrityError("policy must be an object.")
-    policy_document = cast(Mapping[str, object], raw_policy)
+    return envelope, key_id, algorithm
+
+
+def _verify_envelope(
+    envelope: Mapping[str, object],
+    verifier: PolicySignatureVerifier,
+    *,
+    key_id: str,
+    algorithm: str,
+) -> None:
+    """Verify the signature over every envelope field except the signature."""
+
     signature = _decode_signature(envelope["signature"])
-    protected = {
-        "envelope_version": envelope["envelope_version"],
-        "canonicalization": envelope["canonicalization"],
-        "key_id": key_id,
-        "algorithm": algorithm,
-        "policy": policy_document,
-    }
+    protected = {name: item for name, item in envelope.items() if name != "signature"}
     payload = _canonical_json_bytes(protected)
     try:
         verified = verifier.verify(
@@ -434,7 +479,224 @@ def loads_signed_policy(
         raise PolicyIntegrityError("Policy signature verifiers must return a boolean.")
     if not verified:
         raise PolicyIntegrityError("The policy signature is invalid.")
-    return attribute_policy_from_dict(policy_document, operators=operators)
+
+
+@dataclass(frozen=True, slots=True)
+class PolicySetRelease:
+    """A verified, ordered policy set and the release facts its signature covers."""
+
+    policies: tuple[AttributePolicy, ...]
+    sequence: int
+    issued_at: int
+    expires_at: int | None
+    audience: str | None
+    fingerprint: str
+    key_id: str
+    algorithm: str
+
+    def is_expired(self, now: float | None = None, *, clock_skew: int = 60) -> bool:
+        """Report whether the release has passed its expiry.
+
+        A long-lived process should ask again before it keeps serving a release
+        it loaded earlier.
+        """
+
+        if self.expires_at is None:
+            return False
+        return _current_time(now) > self.expires_at + _validated_clock_skew(clock_skew)
+
+
+def _current_time(now: float | None) -> float:
+    current = time.time() if now is None else now
+    if (
+        isinstance(current, bool)
+        or not isinstance(current, int | float)
+        or not math.isfinite(current)
+        or current < 0
+    ):
+        raise TypeError("now must be a non-negative finite number of seconds, or None.")
+    return current
+
+
+def _validated_clock_skew(clock_skew: object) -> int:
+    if isinstance(clock_skew, bool) or not isinstance(clock_skew, int):
+        raise TypeError("clock_skew must be an integer number of seconds.")
+    if not 0 <= clock_skew <= MAX_POLICY_SET_CLOCK_SKEW:
+        raise ValueError(
+            f"clock_skew must be between 0 and {MAX_POLICY_SET_CLOCK_SKEW} seconds."
+        )
+    return clock_skew
+
+
+def _release_integer(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _MAX_SAFE_INTEGER:
+        raise PolicyIntegrityError(f"{field_name} must be a non-negative integer.")
+    return value
+
+
+def _argument_integer(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an integer.")
+    if not 0 <= value <= _MAX_SAFE_INTEGER:
+        raise ValueError(f"{field_name} must be a non-negative integer.")
+    return value
+
+
+def _argument_audience(audience: object) -> str | None:
+    if audience is None:
+        return None
+    if not isinstance(audience, str):
+        raise TypeError("audience must be a string or None.")
+    try:
+        return _validated_identifier(audience, field_name="audience", max_length=256)
+    except PolicyIntegrityError as error:
+        raise ValueError(str(error)) from None
+
+
+def dumps_signed_policy_set(
+    policies: Iterable[AttributePolicy],
+    signer: PolicySigner,
+    *,
+    sequence: int,
+    issued_at: int | None = None,
+    expires_at: int | None = None,
+    audience: str | None = None,
+) -> str:
+    """Sign an ordered policy set as one numbered release.
+
+    ``sequence`` must grow with every release: readers refuse a release whose
+    number is lower than the one they last accepted, which is what stops a
+    genuine but withdrawn policy set from being put back. ``expires_at``
+    bounds how long a reader may keep trusting the release, and ``audience``
+    names the deployment it is for, so a release signed for one environment
+    is refused by another that trusts the same key.
+    """
+
+    normalized = tuple(policies)
+    if not all(isinstance(policy, AttributePolicy) for policy in normalized):
+        raise TypeError("policies must contain only AttributePolicy instances.")
+    if not normalized:
+        raise ValueError("A signed policy set must contain at least one policy.")
+    if len(normalized) > MAX_POLICY_SET_POLICIES:
+        raise ValueError(f"A signed policy set holds at most {MAX_POLICY_SET_POLICIES} policies.")
+    names = [policy.name for policy in normalized]
+    if len(set(names)) != len(names):
+        raise PolicyIntegrityError("Policy names must be unique within a policy set.")
+    sequence = _argument_integer(sequence, field_name="sequence")
+    issued = int(time.time())
+    if issued_at is not None:
+        issued = _argument_integer(issued_at, field_name="issued_at")
+    expires = None
+    if expires_at is not None:
+        expires = _argument_integer(expires_at, field_name="expires_at")
+    if expires is not None and expires <= issued:
+        raise ValueError("expires_at must be later than issued_at.")
+    key_id = _validated_identifier(signer.key_id, field_name="key_id", max_length=512)
+    algorithm = _validated_identifier(signer.algorithm, field_name="algorithm", max_length=128)
+    protected: dict[str, object] = {
+        "envelope_version": SIGNED_POLICY_SET_ENVELOPE_VERSION,
+        "canonicalization": CANONICAL_POLICY_FORMAT,
+        "key_id": key_id,
+        "algorithm": algorithm,
+        "sequence": sequence,
+        "issued_at": issued,
+        "expires_at": expires,
+        "audience": _argument_audience(audience),
+        "policies": [policy.to_dict() for policy in normalized],
+    }
+    return _signed_document(protected, signer, limit=MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS)
+
+
+def loads_signed_policy_set(
+    document: str,
+    verifier: PolicySignatureVerifier,
+    *,
+    minimum_sequence: int,
+    audience: str | None = None,
+    now: float | None = None,
+    clock_skew: int = 60,
+    operators: OperatorRegistry | None = None,
+    algorithms: Collection[str] | None = None,
+    key_ids: Collection[str] | None = None,
+) -> PolicySetRelease:
+    """Verify a signed policy set and refuse one that is old, early, expired or misdirected.
+
+    ``minimum_sequence`` is the sequence of the release this deployment last
+    accepted (``0`` before the first). Store ``release.sequence`` somewhere an
+    attacker who can replace the policy file cannot also rewrite, and pass it
+    back on the next load: a lower-numbered release is refused even though its
+    signature is genuine. The same number is accepted, so a restart can reload
+    the current release.
+
+    The signature is verified before any release fact is trusted, so the
+    reason for a refusal never comes from unsigned data.
+    """
+
+    if not isinstance(document, str):
+        raise TypeError("signed policy set document must be a string.")
+    minimum = _argument_integer(minimum_sequence, field_name="minimum_sequence")
+    expected_audience = _argument_audience(audience)
+    skew = _validated_clock_skew(clock_skew)
+    current = _current_time(now)
+    accepted_algorithms = _accepted_identifiers(
+        algorithms, field_name="algorithms", max_length=128
+    )
+    accepted_key_ids = _accepted_identifiers(key_ids, field_name="key_ids", max_length=512)
+    envelope, key_id, algorithm = _open_envelope(
+        document,
+        limit=MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS,
+        version=SIGNED_POLICY_SET_ENVELOPE_VERSION,
+        content_fields=("sequence", "issued_at", "expires_at", "audience", "policies"),
+        algorithms=accepted_algorithms,
+        key_ids=accepted_key_ids,
+    )
+    raw_policies = envelope["policies"]
+    if not isinstance(raw_policies, list) or not 0 < len(raw_policies) <= MAX_POLICY_SET_POLICIES:
+        raise PolicyIntegrityError(
+            f"policies must be a list of 1 to {MAX_POLICY_SET_POLICIES} policy objects."
+        )
+    policy_documents = [_policy_object(item) for item in raw_policies]
+    _verify_envelope(envelope, verifier, key_id=key_id, algorithm=algorithm)
+
+    sequence = _release_integer(envelope["sequence"], field_name="sequence")
+    issued_at = _release_integer(envelope["issued_at"], field_name="issued_at")
+    raw_expires_at = envelope["expires_at"]
+    expires_at = (
+        None
+        if raw_expires_at is None
+        else _release_integer(raw_expires_at, field_name="expires_at")
+    )
+    raw_audience = envelope["audience"]
+    release_audience = (
+        None
+        if raw_audience is None
+        else _validated_identifier(raw_audience, field_name="audience", max_length=256)
+    )
+    if expires_at is not None and expires_at <= issued_at:
+        raise PolicyIntegrityError("expires_at must be later than issued_at.")
+    if release_audience != expected_audience:
+        raise PolicyIntegrityError("The signed policy set is for a different audience.")
+    if sequence < minimum:
+        raise PolicyIntegrityError(
+            "The signed policy set is older than the minimum accepted sequence."
+        )
+    if issued_at > current + skew:
+        raise PolicyIntegrityError("The signed policy set is not valid yet.")
+    if expires_at is not None and current > expires_at + skew:
+        raise PolicyIntegrityError("The signed policy set has expired.")
+    policies = tuple(
+        attribute_policy_from_dict(item, operators=operators) for item in policy_documents
+    )
+    return PolicySetRelease(
+        policies=policies,
+        sequence=sequence,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        audience=release_audience,
+        fingerprint=policy_set_fingerprint(policies),
+        key_id=key_id,
+        algorithm=algorithm,
+    )
 
 
 def _reject_json_constant(value: str) -> None:

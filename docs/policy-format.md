@@ -22,8 +22,65 @@ anything except exact `True` rejects the policy. The declared algorithm and key
 identifier are read from the document before anything is verified, so pass
 `algorithms` and `key_ids` to `loads_signed_policy()` as well: an envelope
 naming a value outside them is refused before the verifier is called, whatever
-the verifier would have answered. Apply freshness, activation,
-revocation, and rollback rules outside the envelope.
+the verifier would have answered. A single-policy envelope carries no release
+number or expiry: it shows which policy was signed, not that it is current. Use
+a signed policy set when that matters.
+
+## Signed policy sets: rollback, expiry and audience
+
+An attacker who can replace a policy file does not need to forge a signature
+if an older, more permissive policy was ever signed: they can put the old file
+back. `dumps_signed_policy_set()` signs the whole ordered set as one release
+(`access_gate.signed_policy_set.v1`) and binds these facts into the signature:
+
+| Field | Meaning | Reader's check |
+| --- | --- | --- |
+| `sequence` | Release number, growing with every release | Refused when lower than `minimum_sequence` |
+| `issued_at` | Seconds since the epoch when it was signed | Refused when later than now plus `clock_skew` |
+| `expires_at` | Optional end of validity | Refused when earlier than now minus `clock_skew` |
+| `audience` | Optional deployment name, such as `prod` | Must equal the reader's `audience`, including both being absent |
+| `policies` | The policies, in evaluation order | Unique names, 1 to 256 policies |
+
+```python
+from access_gate import dumps_signed_policy_set, loads_signed_policy_set
+
+document = dumps_signed_policy_set(
+    policies,
+    signer,
+    sequence=42,
+    expires_at=issued_at + 30 * 86_400,
+    audience="prod",
+)
+
+release = loads_signed_policy_set(
+    document,
+    verifier,
+    minimum_sequence=last_accepted_sequence,
+    audience="prod",
+    algorithms={"ed25519+ml-dsa-65"},
+    key_ids={"policy-2026-ed+policy-2026-pq"},
+)
+engine = AuthorizationEngine(release.policies, policy_set_id=release.fingerprint)
+save_last_accepted_sequence(release.sequence)
+```
+
+- `minimum_sequence` has no default. Pass `0` before the first release, then the
+  `sequence` of the release last accepted. The same number is accepted again, so
+  a restart can reload the current release; a lower one is refused.
+- Rollback protection is as strong as the place the last accepted sequence is
+  kept. Store it where whoever can replace the policy file cannot also rewrite
+  it: a database row, a secret manager, or a value built into the deployment.
+  A number kept in a file next to the policy protects nothing.
+- The signature is verified first. A release that fails for its sequence, dates
+  or audience was genuinely signed, so the reason can be logged and trusted.
+- `expires_at` makes a release stop loading, which turns "we forgot to renew" into
+  an outage. Choose it with a renewal process in place, and call
+  `release.is_expired()` in a long-running process that should not keep serving a
+  release past its end. `clock_skew` defaults to 60 seconds and may be at most 300.
+- The envelope version differs from a single policy's, so neither can be
+  presented as the other.
+- Key custody, distribution, and approval of what gets signed stay with the
+  deployment.
 
 ## Post-quantum and hybrid signatures
 

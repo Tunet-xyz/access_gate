@@ -15,6 +15,7 @@ NATO, government, or regulatory certification.
 | Inputs and metadata are immutable snapshots | `types.py`, ABAC literal freezing | immutability and round-trip properties |
 | Untrusted policy input is bounded and strict | ABAC parser/schema, signed envelope parser | parser boundary, tampering, property and fuzz suites |
 | Policy deployments can be identified and verified, with pinned algorithms and keys refused before verification | `integrity.py`, engine `policy_set_id` | fingerprint, envelope tamper, pinning, duplicate-name tests |
+| A signed policy set cannot be rolled back, outlive its expiry, or be moved between audiences | `integrity.py` (`loads_signed_policy_set`) | `tests/test_policy_set_release.py` |
 | Session evidence is fresh, subject-bound, recent and bound as each action requires, and never grants | `SessionAssurancePolicy` in `policies.py` | policy tests; SessionArmor's bridge tests with real evidence |
 | Runtime cost has explicit regression limits | indexed policies and bounded collections | `authorization_benchmark --enforce` |
 | Release bytes are traceable | locked build tools, reproducibility, SPDX, checksums, PyPI (PEP 740) attestations | publish workflow and release-tool tests |

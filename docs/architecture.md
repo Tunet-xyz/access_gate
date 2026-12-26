@@ -92,5 +92,8 @@ negation preserves indeterminate rather than converting it to a match.
 
 Policy fingerprints and signed envelopes apply to serializable
 `AttributePolicy` objects. Application-defined executable policies require a
-separate code/configuration integrity process. Key custody, signature algorithm
-allowlisting, activation, revocation, and rollback prevention belong to the host.
+separate code/configuration integrity process. A signed policy set
+(`loads_signed_policy_set()`) refuses a release older than the sequence the host
+last accepted, one that has expired, and one signed for another audience. Key
+custody, activation, revocation, and safe storage of the last accepted sequence
+belong to the host.

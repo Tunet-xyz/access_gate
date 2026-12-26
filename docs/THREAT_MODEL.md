@@ -30,7 +30,8 @@ extension failures, abstention, and ambiguous results must not create access.
 | --- | --- | --- |
 | Missing, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
-| Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, rollback prevention, approval and distribution |
+| Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, approval and distribution |
+| A genuine but withdrawn, expired or other environment's policy set is put back | `loads_signed_policy_set()` verifies the signature, then refuses a `sequence` below `minimum_sequence`, a future `issued_at`, a passed `expires_at` and a different `audience` | Keep the last accepted sequence where the policy file's writer cannot change it; renew releases before they expire |
 | A quantum computer, or a flaw in one algorithm, forges a policy signature | Hybrid envelopes (`HybridPolicySigner`, `HybridPolicySignatureVerifier`) need every component signature; signatures up to 65,536 bytes fit ML-DSA and SLH-DSA | Choose and operate the algorithms and keys; re-sign policies in use and retire classical-only keys |
 | Signature algorithm or key confusion | `loads_signed_policy(algorithms=..., key_ids=...)` refuses an unpinned algorithm or key before the verifier runs | Pin both, and keep the verifier's own trust store strict |
 | Policy or audit extension raises or returns an invalid value | Fail-closed error modes and result validation; a failure ignored under `ErrorMode.IGNORE` is named in the audited decision | Do not select permissive modes for security-critical extensions |
@@ -67,9 +68,11 @@ a key-management or cryptography policy.
   audit sinks run as trusted code. AccessGate validates what they return, but a
   faulty extension, or a permissive error mode chosen for one, can still grant
   access.
-- A signed policy envelope shows which policy was signed, not that it is the
-  current one. Rollback prevention, key custody, and distribution belong to the
-  deployment.
+- A single signed policy envelope shows which policy was signed, not that it is
+  the current one. A signed policy set adds rollback, expiry and audience
+  checks, but only against the last accepted sequence the deployment supplies:
+  if that number can be rewritten by whoever replaces the policy file, an old
+  release loads. Key custody and distribution belong to the deployment.
 - Resource bounds limit, but do not remove, the cost of hostile input.
   Transport limits, process limits, and rate limiting remain the host's job.
 

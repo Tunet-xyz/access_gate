@@ -179,7 +179,34 @@ so an envelope naming another algorithm or key is refused before the verifier
 runs. For post-quantum readiness, `HybridPolicySigner` and
 `HybridPolicySignatureVerifier` sign and verify with a classical and a
 post-quantum algorithm together (for example Ed25519 and ML-DSA), and every
-component must verify. See
+component must verify.
+
+To ship policies as a release that cannot be rolled back, sign the whole
+ordered set and tell the reader the last sequence it accepted:
+
+```python
+from access_gate import (
+    AuthorizationEngine,
+    dumps_signed_policy_set,
+    loads_signed_policy_set,
+)
+
+document = dumps_signed_policy_set(
+    [document_access], signer, sequence=42, expires_at=expires_at, audience="prod"
+)
+
+release = loads_signed_policy_set(
+    document,
+    verifier,
+    minimum_sequence=last_accepted_sequence,  # stored where the file's writer cannot reach
+    audience="prod",
+    algorithms={"ed25519"},
+)
+engine = AuthorizationEngine(release.policies, policy_set_id=release.fingerprint)
+```
+
+An older release, an expired one, one dated in the future, and one signed for
+another audience are all refused, even though their signatures are genuine. See
 [policy format guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md).
 
 See the [ABAC guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md) for the full data model, operator semantics,
