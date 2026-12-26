@@ -90,6 +90,10 @@ ABAC conditions evaluate to `match`, `no_match`, or `indeterminate`. Missing
 attributes, unknown operators, and operator exceptions are indeterminate. A
 negation preserves indeterminate rather than converting it to a match.
 
+`ShadowAuthorizationEngine` is an engine that also evaluates a candidate engine
+after each enforced decision and reports where the two differ. The candidate's
+result is observed and never returned, audited, or raised.
+
 Policy fingerprints and signed envelopes apply to serializable
 `AttributePolicy` objects. Application-defined executable policies require a
 separate code/configuration integrity process. A signed policy set

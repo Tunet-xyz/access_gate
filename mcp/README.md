@@ -106,6 +106,7 @@ from working code:
 | `session_step_up` | Recent, bound SessionArmor evidence for a sensitive action |
 | `signed_policy_set_release` | A numbered, expiring, audience-bound release, and a refused rollback |
 | `hybrid_post_quantum_signing` | Ed25519 and ML-DSA-65 signing one envelope together |
+| `shadow_rollout` | A candidate policy set evaluated in shadow, with its differences counted |
 | `django_view_authorization` | `DjangoAuthorizer.require()` and `check()` |
 
 `denial-reasons` maps every built-in denial reason and every

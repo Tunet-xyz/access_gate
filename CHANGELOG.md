@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the engine's `policy_set_id`, and whose `is_expired()` lets a running
   process notice a release that lapsed after it was loaded. Pins and hybrid
   signatures work as they do for a single policy.
+- `ShadowAuthorizationEngine` enforces one policy set while evaluating a
+  candidate `AuthorizationEngine` on the same requests, and reports each
+  `ShadowComparison` whose outcome differs (`would_allow`, `would_deny`,
+  `candidate_error`) to an observer; `summary()` counts them and
+  `sample_every` limits the cost. The returned, audited and raised decision
+  always comes from the enforced policies: nothing the candidate or the
+  observer returns or raises can change it. It is an `AuthorizationEngine`, so
+  the Django adapter accepts it unchanged. `AuthorizationEngine.audit_sink` is
+  now a read-only property.
 - MCP server: four tools that compute with the installed package.
   `evaluate_policy` decides up to 32 synthetic requests against up to 16
   `access_gate.policy.v1` documents with the real engine and reports each
@@ -49,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordered set's. `inspect_signed_policy` describes a signed policy or policy
   set as declared, and never reports it as verified. `get_reference` returns
   denial reasons and `assurance_failure` codes with their fixes, error modes,
-  the signed formats, quantum-readiness guidance, and six complete recipes.
+  the signed formats, quantum-readiness guidance, and seven complete recipes.
   A `reference` resource holds the same tables. The test suite runs every
   recipe and checks the reason table against the source.
 - `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the

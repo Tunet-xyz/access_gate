@@ -170,3 +170,47 @@ AccessGate outcomes with the existing authorization path. Exercise missing and
 malformed attributes, cross-tenant resources, exact action names, custom
 operator failures, and audit-sink failures. Monitor denial reasons by policy
 identifier, retain a rollback path, then enable enforcement incrementally.
+
+### Shadow evaluation
+
+`ShadowAuthorizationEngine` enforces one policy set and evaluates a candidate on
+the same requests, so you can see what a change would decide on real traffic
+before it decides anything:
+
+```python
+from access_gate import AuthorizationEngine, ShadowAuthorizationEngine, ShadowOutcome
+
+
+def report(comparison):
+    # comparison.request, .enforced, .candidate, .outcome, .error_type
+    if comparison.outcome is ShadowOutcome.WOULD_ALLOW:
+        metrics.increment("authz.shadow.would_allow", action=comparison.request.action)
+
+
+engine = ShadowAuthorizationEngine(
+    current_policies,
+    candidate=AuthorizationEngine(new_policies),
+    observer=report,
+    audit_sink=audit_sink,
+)
+```
+
+It is an `AuthorizationEngine`, so it drops into `DjangoAuthorizer` and every
+other caller unchanged. The decision returned, audited, and raised always comes
+from the enforced policies. Nothing the candidate returns or raises, and nothing
+the observer raises, can change it; such a failure is logged to
+`access_gate.shadow`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `match` | Both decide the same effect. Reported only with `report_matches=True` |
+| `would_allow` | The candidate allows what is denied today: a wider grant. Review every one |
+| `would_deny` | The candidate denies what is allowed today: someone loses access |
+| `candidate_error` | The candidate raised (`error_type` names the exception) |
+
+`engine.summary()` returns the counts, and `sample_every=N` evaluates the
+candidate on every Nth decision when its cost matters. The candidate must not
+have an audit sink, because its decisions are not the ones in force. The
+observer receives the request, so treat what it stores like audit data. Enforce
+the candidate when `would_allow` and `would_deny` are both explained, by making
+it the engine's policy set.

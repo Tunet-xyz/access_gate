@@ -209,6 +209,23 @@ An older release, an expired one, one dated in the future, and one signed for
 another audience are all refused, even though their signatures are genuine. See
 [policy format guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md).
 
+To see what a policy change would decide on real traffic before enforcing it,
+wrap the current policies in a `ShadowAuthorizationEngine`:
+
+```python
+from access_gate import AuthorizationEngine, ShadowAuthorizationEngine
+
+engine = ShadowAuthorizationEngine(
+    current_policies,
+    candidate=AuthorizationEngine(new_policies),
+    observer=report_difference,  # called with each ShadowComparison that differs
+)
+```
+
+Every decision still comes from `current_policies`. The candidate's result is
+only compared: `would_allow` marks a grant the change would add, `would_deny`
+access it would remove, and `engine.summary()` counts both.
+
 See the [ABAC guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md) for the full data model, operator semantics,
 customization rules, JSON format, and rollout guidance.
 

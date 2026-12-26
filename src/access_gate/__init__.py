@@ -65,6 +65,11 @@ from .protocols import (
     ResourceResolver,
     SubjectResolver,
 )
+from .shadow import (
+    ShadowAuthorizationEngine,
+    ShadowComparison,
+    ShadowOutcome,
+)
 from .strategies import DenyOverrides
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
@@ -114,6 +119,9 @@ __all__ = [
     "SESSION_ASSURANCE_CONTEXT_KEY",
     "SESSION_ASSURANCE_SCHEMA",
     "SessionAssurancePolicy",
+    "ShadowAuthorizationEngine",
+    "ShadowComparison",
+    "ShadowOutcome",
     "Subject",
     "SubjectAttribute",
     "SubjectResolver",

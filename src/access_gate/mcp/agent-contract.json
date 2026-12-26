@@ -53,7 +53,10 @@
       "loads_signed_policy_set",
       "PolicySetRelease",
       "HybridPolicySigner",
-      "HybridPolicySignatureVerifier"
+      "HybridPolicySignatureVerifier",
+      "ShadowAuthorizationEngine",
+      "ShadowComparison",
+      "ShadowOutcome"
     ],
     "djangoAdapter": "pip install \"AccessGate[django]\"; from access_gate.adapters.django import DjangoAuthorizer",
     "cli": [
@@ -234,6 +237,11 @@
           "id": "explain_denial",
           "goal": "Look up a denial reason or assurance_failure code and its fix with get_reference.",
           "approval": "none; read-only"
+        },
+        {
+          "id": "shadow_rollout",
+          "goal": "Run a candidate policy set in shadow with ShadowAuthorizationEngine and review every would_allow and would_deny before enforcing it.",
+          "approval": "required before the candidate is enforced"
         }
       ]
     },
@@ -299,6 +307,11 @@
             "summary": "Sign a policy with Ed25519 and ML-DSA-65 together. Both must verify, so the envelope survives a break of either.",
             "requires": "AccessGate and cryptography 51 or later with ML-DSA support (or an HSM)",
             "code": "from dataclasses import dataclass\nfrom typing import Any\n\nfrom cryptography.exceptions import InvalidSignature\nfrom cryptography.hazmat.primitives.asymmetric import ed25519, mldsa\n\nfrom access_gate import (\n    AttributePolicy,\n    ContextAttribute,\n    HybridPolicySignatureVerifier,\n    HybridPolicySigner,\n    dumps_signed_policy,\n    loads_signed_policy,\n)\n\n\n@dataclass\nclass KeySigner:\n    key: Any\n    key_id: str\n    algorithm: str\n\n    def sign(self, payload: bytes) -> bytes:\n        return bytes(self.key.sign(payload))\n\n\n@dataclass\nclass KeyVerifier:\n    keys: dict[str, Any]\n\n    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:\n        # The hybrid verifier fixes the algorithm for each component.\n        public_key = self.keys.get(key_id)\n        if public_key is None:\n            return False\n        try:\n            public_key.verify(signature, payload)\n        except InvalidSignature:\n            return False\n        return True\n\n\nclassical = ed25519.Ed25519PrivateKey.generate()\npost_quantum = mldsa.MLDSA65PrivateKey.generate()\n\nsigner = HybridPolicySigner(\n    [\n        KeySigner(classical, \"policy-2026-ed25519\", \"ed25519\"),\n        KeySigner(post_quantum, \"policy-2026-ml-dsa-65\", \"ml-dsa-65\"),\n    ]\n)\npolicy = AttributePolicy(\n    ContextAttribute(\"device.trusted\").equals(True), actions={\"document.read\"}, name=\"trusted_device\"\n)\ndocument = dumps_signed_policy(policy, signer)\n\nverifier = HybridPolicySignatureVerifier(\n    {\n        \"ed25519\": KeyVerifier({\"policy-2026-ed25519\": classical.public_key()}),\n        \"ml-dsa-65\": KeyVerifier({\"policy-2026-ml-dsa-65\": post_quantum.public_key()}),\n    }\n)\n# Pin the hybrid name: a classical-only envelope is refused before any key is consulted.\nrestored = loads_signed_policy(document, verifier, algorithms={verifier.algorithm})\nassert verifier.algorithm == \"ed25519+ml-dsa-65\"\nassert restored.to_dict() == policy.to_dict()\n"
+          },
+          "shadow_rollout": {
+            "summary": "Evaluate a candidate policy set next to the enforced one and count where it would widen or remove access, before enforcing it.",
+            "requires": "AccessGate",
+            "code": "from access_gate import (\n    AuthorizationEngine,\n    RolePolicy,\n    ShadowAuthorizationEngine,\n    ShadowComparison,\n    ShadowOutcome,\n    Subject,\n)\n\ndifferences: list[ShadowComparison] = []\n\ncurrent = [RolePolicy({\"admin\"}, actions={\"report.read\"})]\nproposed = [RolePolicy({\"admin\", \"analyst\"}, actions={\"report.read\"})]\n\nengine = ShadowAuthorizationEngine(\n    current,\n    candidate=AuthorizationEngine(proposed),\n    # Called for each decision the candidate would change. Send it to metrics or logs.\n    observer=differences.append,\n)\n\nanalyst = Subject(\"user-7\", roles=frozenset({\"analyst\"}))\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}))\n\n# The enforced policies still decide: the analyst is denied today.\nassert not engine.authorize(analyst, \"report.read\").allowed\nassert engine.authorize(admin, \"report.read\").allowed\n\n# The candidate would have allowed the analyst: a wider grant to review.\nassert [item.outcome for item in differences] == [ShadowOutcome.WOULD_ALLOW]\nassert differences[0].request.subject.identifier == \"user-7\"\nassert engine.summary() == {\n    \"match\": 1,\n    \"would_allow\": 1,\n    \"would_deny\": 0,\n    \"candidate_error\": 0,\n    \"compared\": 2,\n    \"decided\": 2,\n}\n"
           },
           "django_view_authorization": {
             "summary": "Guard Django views with DjangoAuthorizer: a decorator for the action, check() for the object.",

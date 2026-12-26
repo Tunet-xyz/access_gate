@@ -91,6 +91,10 @@ class AuthorizationEngine:
     def policy_set_id(self) -> str | None:
         return self._policy_set_id
 
+    @property
+    def audit_sink(self) -> AuditSink | None:
+        return self._audit_sink
+
     def decide(self, request: AuthorizationRequest) -> Decision:
         decisions: list[Decision] = []
         ignored: list[str] = []
