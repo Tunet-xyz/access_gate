@@ -86,8 +86,9 @@ Resources: `overview`, `authorization-models`, `abac-semantics`, `workflows`,
 }
 ```
 
-The result lists `effect`, `reason`, `policy`, and `matchesExpectation` for each
-request, and `allMatchExpectations` for the run. It shows what the policies
+The result lists `effect`, `reason`, `policy`, `matchesExpectation`, and `steps`
+(the outcome and reason of every policy: `allow`, `deny`, `abstain`, `error`,
+or `not_applicable`) for each request, and `allMatchExpectations` for the run. It shows what the policies
 decide for those inputs. It does not show that the application's resolvers
 supply such inputs, and it covers declarative `access_gate.policy.v1` policies
 only, not application-defined policy classes.
@@ -106,6 +107,7 @@ from working code:
 | `session_step_up` | Recent, bound SessionArmor evidence for a sensitive action |
 | `signed_policy_set_release` | A numbered, expiring, audience-bound release, and a refused rollback |
 | `hybrid_post_quantum_signing` | Ed25519 and ML-DSA-65 signing one envelope together |
+| `test_policies` | Table-driven policy tests with `access_gate.testing`, and a decision trace |
 | `shadow_rollout` | A candidate policy set evaluated in shadow, with its differences counted |
 | `django_view_authorization` | `DjangoAuthorizer.require()` and `check()` |
 

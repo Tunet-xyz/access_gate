@@ -71,6 +71,7 @@ from .shadow import (
     ShadowOutcome,
 )
 from .strategies import DenyOverrides
+from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
 __all__ = [
@@ -92,6 +93,7 @@ __all__ = [
     "ConditionState",
     "ContextAttribute",
     "Decision",
+    "DecisionTrace",
     "DecisionStrategy",
     "DenyOverrides",
     "Effect",
@@ -110,6 +112,7 @@ __all__ = [
     "PolicySetRelease",
     "PolicySignatureVerifier",
     "PolicySigner",
+    "PolicyStep",
     "POLICY_SCHEMA_VERSION",
     "PolicySchemaError",
     "Resource",
@@ -122,6 +125,7 @@ __all__ = [
     "ShadowAuthorizationEngine",
     "ShadowComparison",
     "ShadowOutcome",
+    "StepOutcome",
     "Subject",
     "SubjectAttribute",
     "SubjectResolver",

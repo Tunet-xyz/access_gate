@@ -56,7 +56,13 @@
       "HybridPolicySignatureVerifier",
       "ShadowAuthorizationEngine",
       "ShadowComparison",
-      "ShadowOutcome"
+      "ShadowOutcome",
+      "DecisionTrace",
+      "PolicyStep",
+      "StepOutcome",
+      "access_gate.testing.PolicyCase",
+      "access_gate.testing.assert_policy_cases",
+      "access_gate.testing.run_policy_cases"
     ],
     "djangoAdapter": "pip install \"AccessGate[django]\"; from access_gate.adapters.django import DjangoAuthorizer",
     "cli": [
@@ -242,6 +248,11 @@
           "id": "shadow_rollout",
           "goal": "Run a candidate policy set in shadow with ShadowAuthorizationEngine and review every would_allow and would_deny before enforcing it.",
           "approval": "required before the candidate is enforced"
+        },
+        {
+          "id": "test_policy_set",
+          "goal": "Write table-driven tests for a policy set with access_gate.testing, require every policy to be exercised, and use engine.explain() to see why a request was denied (recipe test_policies).",
+          "approval": "none; tests use synthetic subjects and resources"
         }
       ]
     },
@@ -307,6 +318,11 @@
             "summary": "Sign a policy with Ed25519 and ML-DSA-65 together. Both must verify, so the envelope survives a break of either.",
             "requires": "AccessGate and cryptography 51 or later with ML-DSA support (or an HSM)",
             "code": "from dataclasses import dataclass\nfrom typing import Any\n\nfrom cryptography.exceptions import InvalidSignature\nfrom cryptography.hazmat.primitives.asymmetric import ed25519, mldsa\n\nfrom access_gate import (\n    AttributePolicy,\n    ContextAttribute,\n    HybridPolicySignatureVerifier,\n    HybridPolicySigner,\n    dumps_signed_policy,\n    loads_signed_policy,\n)\n\n\n@dataclass\nclass KeySigner:\n    key: Any\n    key_id: str\n    algorithm: str\n\n    def sign(self, payload: bytes) -> bytes:\n        return bytes(self.key.sign(payload))\n\n\n@dataclass\nclass KeyVerifier:\n    keys: dict[str, Any]\n\n    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:\n        # The hybrid verifier fixes the algorithm for each component.\n        public_key = self.keys.get(key_id)\n        if public_key is None:\n            return False\n        try:\n            public_key.verify(signature, payload)\n        except InvalidSignature:\n            return False\n        return True\n\n\nclassical = ed25519.Ed25519PrivateKey.generate()\npost_quantum = mldsa.MLDSA65PrivateKey.generate()\n\nsigner = HybridPolicySigner(\n    [\n        KeySigner(classical, \"policy-2026-ed25519\", \"ed25519\"),\n        KeySigner(post_quantum, \"policy-2026-ml-dsa-65\", \"ml-dsa-65\"),\n    ]\n)\npolicy = AttributePolicy(\n    ContextAttribute(\"device.trusted\").equals(True), actions={\"document.read\"}, name=\"trusted_device\"\n)\ndocument = dumps_signed_policy(policy, signer)\n\nverifier = HybridPolicySignatureVerifier(\n    {\n        \"ed25519\": KeyVerifier({\"policy-2026-ed25519\": classical.public_key()}),\n        \"ml-dsa-65\": KeyVerifier({\"policy-2026-ml-dsa-65\": post_quantum.public_key()}),\n    }\n)\n# Pin the hybrid name: a classical-only envelope is refused before any key is consulted.\nrestored = loads_signed_policy(document, verifier, algorithms={verifier.algorithm})\nassert verifier.algorithm == \"ed25519+ml-dsa-65\"\nassert restored.to_dict() == policy.to_dict()\n"
+          },
+          "test_policies": {
+            "summary": "Test a policy set with a table of expected decisions, fail when a policy is never exercised, and print why a request was denied.",
+            "requires": "AccessGate (use it from a pytest or unittest test)",
+            "code": "from access_gate import (\n    AuthorizationEngine,\n    AuthorizationRequest,\n    Resource,\n    RolePolicy,\n    Subject,\n    TenantBoundaryPolicy,\n)\nfrom access_gate.testing import PolicyCase, assert_policy_cases\n\nengine = AuthorizationEngine(\n    [TenantBoundaryPolicy(), RolePolicy({\"admin\"}, actions={\"report.read\"})]\n)\n\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}), attributes={\"tenant_id\": \"acme\"})\nguest = Subject(\"user-2\", attributes={\"tenant_id\": \"acme\"})\nown = Resource(\"report\", \"r-1\", attributes={\"tenant_id\": \"acme\"})\nforeign = Resource(\"report\", \"r-2\", attributes={\"tenant_id\": \"globex\"})\n\n\ndef test_report_access() -> None:\n    report = assert_policy_cases(\n        engine,\n        [\n            PolicyCase.allow(admin, \"report.read\", own),\n            # policy=... also requires that rule to be the one that decided.\n            PolicyCase.deny(admin, \"report.read\", foreign, policy=\"tenant_boundary\"),\n            PolicyCase.deny(guest, \"report.read\", own, policy=\"role\"),\n        ],\n        # Fail when a policy never allowed or denied in any case: an untested rule.\n        require_exercised=True,\n    )\n    assert report.unexercised == ()\n\n\ntest_report_access()\n\n# Why was a request denied? explain() is a dry run: nothing is audited or enforced.\ntrace = engine.explain(AuthorizationRequest(admin, \"report.read\", foreign))\nassert not trace.decision.allowed\nassert trace.decisive is not None and trace.decisive.policy == \"tenant_boundary\"\nassert [step.outcome.value for step in trace.steps] == [\"deny\", \"allow\"]\nprint(trace.describe())\n"
           },
           "shadow_rollout": {
             "summary": "Evaluate a candidate policy set next to the enforced one and count where it would widen or remove access, before enforcing it.",
@@ -565,7 +581,7 @@
     {
       "name": "evaluate_policy",
       "title": "Evaluate Policies Against Synthetic Requests",
-      "description": "Decide up to 32 synthetic requests against up to 16 access_gate.policy.v1 documents with the real engine (default deny) and report each effect, reason and deciding policy. Give each request an expect of allow or deny to use it as a test. Use invented identifiers and attributes only.",
+      "description": "Decide up to 32 synthetic requests against up to 16 access_gate.policy.v1 documents with the real engine (default deny) and report each effect, reason, deciding policy, and every policy's step (allow, deny, abstain, error or not_applicable). Give each request an expect of allow or deny to use it as a test. Use invented identifiers and attributes only.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",

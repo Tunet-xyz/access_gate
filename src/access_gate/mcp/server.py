@@ -391,7 +391,8 @@ def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
         return _tool_error(f"Policy evaluation was not run: {_shorten(error)}")
     results = []
     for request, expect in prepared:
-        decision = engine.decide(request)
+        trace = engine.explain(request)
+        decision = trace.decision
         effect = "allow" if decision.allowed else "deny"
         results.append(
             {
@@ -399,6 +400,11 @@ def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
                 "effect": effect,
                 "reason": decision.reason,
                 "policy": decision.policy,
+                # Every policy's part, so a default deny shows which rules abstained.
+                "steps": [
+                    {"policy": step.policy, "outcome": step.outcome.value, "reason": step.reason}
+                    for step in trace.steps
+                ],
                 "expected": expect,
                 "matchesExpectation": None if expect is None else expect == effect,
             }

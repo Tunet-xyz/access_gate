@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import importlib
 import json
 import re
 from dataclasses import dataclass
@@ -74,6 +75,11 @@ def test_evaluation_decides_with_the_real_engine_and_default_deny() -> None:
     assert content["results"][0]["policy"] == "trusted_device"
     assert content["results"][3]["policy"] == "access_gate.default_deny"
     assert [item["matchesExpectation"] for item in content["results"]] == [True, True, True, None]
+    for item in content["results"]:
+        assert [step["policy"] for step in item["steps"]] == [policy().name]
+        assert item["steps"][0]["outcome"] in {"allow", "deny", "abstain", "not_applicable"}
+    decided = {item["effect"] for item in content["results"] if item["policy"] == policy().name}
+    assert decided <= {item["steps"][0]["outcome"] for item in content["results"]}
     assert content["allMatchExpectations"] is True
     assert content["policySetFingerprint"] == policy_set_fingerprint([policy()])
     assert "4 synthetic request(s) against 1 policy(ies): 1 allowed, 3 denied." in (
@@ -451,7 +457,11 @@ def test_every_session_assurance_failure_code_is_documented() -> None:
 
 def test_the_public_api_list_names_real_exports() -> None:
     for name in CONTRACT["publicAccess"]["pythonApi"]:
-        assert name in access_gate.__all__, name
+        module, _, attribute = name.rpartition(".")
+        if module:
+            assert attribute in vars(importlib.import_module(module)), name
+        else:
+            assert name in access_gate.__all__, name
 
 
 def test_the_signed_policy_reference_matches_the_library_limits() -> None:

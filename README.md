@@ -229,6 +229,39 @@ access it would remove, and `engine.summary()` counts both.
 See the [ABAC guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md) for the full data model, operator semantics,
 customization rules, JSON format, and rollout guidance.
 
+## Testing and explaining policies
+
+`engine.explain(request)` returns the decision with every policy's part in it,
+without auditing or enforcing anything:
+
+```python
+print(engine.explain(AuthorizationRequest(subject, "report.read", report)).describe())
+```
+
+```text
+DENY report.read: The resource belongs to a different tenant. [tenant_boundary]
+  deny           tenant_boundary: The resource belongs to a different tenant.
+  allow          role: The subject has a required role.
+```
+
+`access_gate.testing` turns that into table-driven tests, and fails when a
+policy was never reached by any case:
+
+```python
+from access_gate.testing import PolicyCase, assert_policy_cases
+
+assert_policy_cases(
+    engine,
+    [
+        PolicyCase.allow(admin, "report.read", own_report),
+        PolicyCase.deny(admin, "report.read", foreign_report, policy="tenant_boundary"),
+    ],
+    require_exercised=True,
+)
+```
+
+See [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md).
+
 ## Application-defined policies
 
 Implement the `Policy` protocol directly or wrap a function:
@@ -393,7 +426,7 @@ records the limits of mutation, fuzz, and deployment evidence.
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

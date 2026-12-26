@@ -11,6 +11,7 @@ from typing import cast
 from .exceptions import AuthorizationDenied
 from .protocols import AuditSink, DecisionStrategy, Policy
 from .strategies import DenyOverrides
+from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
 
@@ -96,6 +97,30 @@ class AuthorizationEngine:
         return self._audit_sink
 
     def decide(self, request: AuthorizationRequest) -> Decision:
+        return self._record(request, self._evaluate(request, None))
+
+    def explain(self, request: AuthorizationRequest) -> DecisionTrace:
+        """Return the decision for ``request`` with every policy's part in it.
+
+        A dry run for debugging and tests: the decision is the one ``decide()``
+        reaches, but it is not sent to the audit sink and nothing is enforced.
+        With ``policy_error_mode=ErrorMode.RAISE`` a failing policy raises here
+        as it does in ``decide()``.
+        """
+
+        if not isinstance(request, AuthorizationRequest):
+            raise TypeError("explain requires an AuthorizationRequest.")
+        evaluated: dict[str, PolicyStep] = {}
+        decision = self._evaluate(request, evaluated)
+        steps = tuple(
+            evaluated.get(name) or PolicyStep(name, StepOutcome.NOT_APPLICABLE)
+            for name in (str(policy.name) for policy in self._policies)
+        )
+        return DecisionTrace(request, decision, steps)
+
+    def _evaluate(
+        self, request: AuthorizationRequest, steps: dict[str, PolicyStep] | None
+    ) -> Decision:
         decisions: list[Decision] = []
         ignored: list[str] = []
         for policy in self._policies_for_action(request.action):
@@ -107,6 +132,15 @@ class AuthorizationEngine:
             except Exception as error:
                 if self._policy_error_mode is ErrorMode.RAISE:
                     raise
+                if steps is not None:
+                    steps[policy.name] = PolicyStep(
+                        policy.name,
+                        StepOutcome.ERROR,
+                        "A policy failed during evaluation."
+                        if self._policy_error_mode is ErrorMode.DENY
+                        else "A policy failed during evaluation and was ignored.",
+                        type(error).__name__,
+                    )
                 if self._policy_error_mode is ErrorMode.DENY:
                     decisions.append(
                         Decision.deny(
@@ -118,6 +152,16 @@ class AuthorizationEngine:
                 else:
                     ignored.append(str(getattr(policy, "name", type(policy).__name__)))
                 continue
+            if steps is not None:
+                steps[policy.name] = (
+                    PolicyStep(policy.name, StepOutcome.ABSTAIN)
+                    if decision is None
+                    else PolicyStep(
+                        policy.name,
+                        StepOutcome.ALLOW if decision.effect is Effect.ALLOW else StepOutcome.DENY,
+                        decision.reason,
+                    )
+                )
             if decision is not None:
                 decisions.append(decision)
 
@@ -139,7 +183,7 @@ class AuthorizationEngine:
                 policy="access_gate.strategy",
                 metadata={"error_type": type(error).__name__},
             )
-        return self._record(request, self._annotate(final, ignored_policy_errors=ignored))
+        return self._annotate(final, ignored_policy_errors=ignored)
 
     def decide_many(self, requests: Iterable[AuthorizationRequest]) -> tuple[Decision, ...]:
         """Evaluate a batch while preserving request order and audit behavior."""
