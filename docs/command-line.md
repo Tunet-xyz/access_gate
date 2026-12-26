@@ -1,0 +1,238 @@
+# The `accessgate` command and editor support
+
+`accessgate` checks policy files without writing any Python: in a terminal
+while you draft them, and in CI before they ship. It is installed with the
+package.
+
+```text
+accessgate validate FILE...
+accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--json]
+accessgate explain --policies FILE... --request REQUEST.json [--json]
+accessgate fingerprint [--json] FILE...
+accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N ...] FILE...
+accessgate verify --public-key PUB.pem --key-id ID [--minimum-sequence N] [--audience NAME] FILE
+accessgate schema [policy|policy-file|cases]
+```
+
+A policy `FILE` holds one `access_gate.policy.v1` object or a JSON array of
+them ([policy format](policy-format.md)). A file named `-` is read from
+standard input. Files are loaded with the library's own loader, so the command
+accepts exactly what your application accepts.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | The check failed: an invalid policy, a failing test case, or a signature or release that does not verify |
+| `2` | A usage error, or input that could not be read |
+
+Error messages name the file and the field. They never print a file's contents
+or any key material.
+
+## Validate
+
+```console
+$ accessgate validate policies.json
+policies.json: 1 policy(ies) valid
+```
+
+Every problem in every file is reported, not just the first. Two policies with
+the same name across the files are refused.
+
+## Test
+
+A cases file is a table of requests and the decision each must get:
+
+```json
+{
+  "cases": [
+    {
+      "name": "finance reads",
+      "subject": {"identifier": "user-1", "attributes": {"department": "finance"}},
+      "action": "report.read",
+      "expect": "allow",
+      "policy": "finance_reads_reports"
+    },
+    {
+      "name": "sales does not",
+      "subject": {"identifier": "user-2", "attributes": {"department": "sales"}},
+      "action": "report.read",
+      "expect": "deny"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `subject` | Required. `identifier` (required), `authenticated` (default `true`), `roles`, `attributes` |
+| `action` | Required |
+| `expect` | Required: `"allow"` or `"deny"` |
+| `resource` | `kind` (required), `identifier`, `attributes` |
+| `context`, `action_attributes` | Objects, as your application passes them |
+| `policy` | The name of the policy that must make the decision |
+| `name` | Shown when the case fails |
+
+An unknown field is an error, so a typo such as `"expects"` cannot turn a case
+into one that checks nothing.
+
+```console
+$ accessgate test --policies policies.json --cases cases.json
+2 case(s), 1 failure(s).
+Case 2 (sales does not): expected allow, but the request was denied: The attribute condition did not match.
+  DENY report.read: The attribute condition did not match. [finance_reads_reports]
+    deny           finance_reads_reports: The attribute condition did not match.
+```
+
+A failure shows what every policy did with the request. `--require-exercised`
+also fails when no case made some policy allow or deny, so a new policy cannot
+ship untested. `--json` prints the report as JSON.
+
+The command runs `access_gate.testing.run_policy_cases`; see
+[testing and explaining policies](testing-policies.md) for the Python form.
+
+## Explain
+
+```console
+$ accessgate explain --policies policies.json --request request.json
+DENY report.read: The attribute condition did not match. [finance_reads_reports]
+  deny           finance_reads_reports: The attribute condition did not match.
+```
+
+`REQUEST.json` is one request with the same fields as a case, without `expect`,
+`policy` and `name`. The exit status is `0` whether the request is allowed or
+denied: this is a diagnostic, not a check.
+
+## Fingerprint
+
+```console
+$ accessgate fingerprint policies.json
+sha256:2009a1646eb087ba48df2e6f04800d8c9e3a665529c6d89ca82dde7b4e60b6ff  policy set of 1, in this order
+sha256:8199e488b727ddbd0086fb519669b8fe0faf8360c022696119c92c91fe5df8d7  finance_reads_reports
+```
+
+The first line is the fingerprint of the whole set in the order given, which is
+the `policy_set_id` the engine puts in decision metadata. Compare it with what
+production reports to confirm which policies are live.
+
+## Sign and verify
+
+Signing needs the `signing` extra, which installs `cryptography`:
+
+```bash
+pip install "AccessGate[signing]"
+```
+
+The command signs with one Ed25519 key in an unencrypted PEM file. Create a key
+pair with OpenSSL:
+
+```bash
+openssl genpkey -algorithm ed25519 -out release.key
+openssl pkey -in release.key -pubout -out release.pub
+```
+
+Sign the files as one policy set, a numbered release that expires:
+
+```console
+$ accessgate sign --private-key release.key --key-id release-2027 \
+    --set --sequence 12 --expires-in 2592000 --audience billing-api \
+    --output policies.signed.json policies.json
+policies.signed.json: signed policy set written
+  key id       release-2027
+  algorithm    ed25519
+  fingerprint  sha256:2009a1646eb087ba48df2e6f04800d8c9e3a665529c6d89ca82dde7b4e60b6ff
+  sequence     12
+  ...
+```
+
+Verify it where it is deployed:
+
+```console
+$ accessgate verify --public-key release.pub --key-id release-2027 \
+    --minimum-sequence 12 --audience billing-api policies.signed.json
+policies.signed.json: signed policy set verified
+```
+
+`--minimum-sequence` is the sequence of the release you last accepted (`0`
+before the first). It is required for a policy set, because without it an
+older release, validly signed, could be put back:
+
+```console
+$ accessgate verify ... --minimum-sequence 13 ... policies.signed.json
+policies.signed.json: The signed policy set is older than the minimum accepted sequence.
+```
+
+Without `--set`, `sign` writes a single signed policy, which has no sequence or
+expiry. `verify` refuses a single signed policy when `--minimum-sequence` or
+`--audience` is given, so it cannot stand in for a release.
+
+What the command does to protect the key:
+
+- The key is read from a file. It is never accepted on the command line or from
+  standard input, and never printed.
+- Only Ed25519 keys are accepted, and `verify` accepts only the algorithm
+  `ed25519` and the one key id you name.
+- `sign` does not overwrite an existing output file unless you pass `--force`.
+
+The command does not manage keys. Keep the private key where only your release
+process can read it: a CI secret written to a temporary file, or a key
+management service. If your keys live in a KMS or HSM, or you sign with a
+hybrid post-quantum signature, implement `PolicySigner` in Python instead
+([policy format](policy-format.md)); the application loads either with
+`loads_signed_policy_set`.
+
+## In CI
+
+```yaml
+- run: pip install AccessGate
+- run: accessgate validate policies/*.json
+- run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised
+```
+
+## Editor support
+
+AccessGate ships JSON Schemas so an editor can complete field names, show the
+allowed values, and underline mistakes while you type.
+
+| Schema | Describes | Print it |
+| --- | --- | --- |
+| `policy` | One policy object | `accessgate schema` |
+| `policy-file` | What the command reads: one policy, or an array | `accessgate schema policy-file` |
+| `cases` | A cases file for `accessgate test` | `accessgate schema cases` |
+
+Each schema is one file with no references to other files, so it also works
+offline. Write them next to your policies:
+
+```bash
+mkdir -p .schemas
+accessgate schema policy-file > .schemas/accessgate-policy-file.json
+accessgate schema cases > .schemas/accessgate-cases.json
+```
+
+**Visual Studio Code.** In `.vscode/settings.json`:
+
+```json
+{
+  "json.schemas": [
+    {"fileMatch": ["policies/*.json", "!policies/cases.json"], "url": "./.schemas/accessgate-policy-file.json"},
+    {"fileMatch": ["policies/cases.json"], "url": "./.schemas/accessgate-cases.json"}
+  ]
+}
+```
+
+**JetBrains IDEs.** Settings, Languages & Frameworks, Schemas and DTDs, JSON
+Schema Mappings: add each schema file and the file pattern it applies to.
+
+**Any editor that reads `$schema`.** A cases file may name its schema; the
+command ignores the key:
+
+```json
+{"$schema": "./.schemas/accessgate-cases.json", "cases": []}
+```
+
+A policy file may not: a policy document accepts no unknown fields, because its
+fingerprint and signature cover every byte of meaning in it. Map policy files
+by file name instead.
+
+The schemas describe structure. The command and the loader also check what a
+schema cannot express, such as operator arity and size limits, so keep
+`accessgate validate` in CI.

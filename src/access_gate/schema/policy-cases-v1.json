@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tunet-xyz/access_gate/schema/policy-cases-v1.json",
+  "title": "AccessGate policy test cases v1",
+  "description": "Test cases for `accessgate test --cases`: each is a request and the decision it must get.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cases"
+      ],
+      "properties": {
+        "$schema": {
+          "type": "string",
+          "description": "Ignored by accessgate; lets an editor find this schema."
+        },
+        "cases": {
+          "$ref": "#/$defs/cases"
+        }
+      }
+    },
+    {
+      "$ref": "#/$defs/cases"
+    }
+  ],
+  "$defs": {
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/case"
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "action",
+        "expect"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Shown when the case fails."
+        },
+        "subject": {
+          "$ref": "#/$defs/subject"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The action being attempted, for example \"report.read\"."
+        },
+        "resource": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/resource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "type": "object",
+          "description": "Request context, for example the session assurance evidence."
+        },
+        "action_attributes": {
+          "type": "object",
+          "description": "Attributes of the action itself."
+        },
+        "expect": {
+          "enum": [
+            "allow",
+            "deny"
+          ],
+          "description": "The decision this request must get."
+        },
+        "policy": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional: the name of the policy that must decide it."
+        }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "action"
+      ],
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/subject"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The action being attempted, for example \"report.read\"."
+        },
+        "resource": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/resource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "type": "object",
+          "description": "Request context, for example the session assurance evidence."
+        },
+        "action_attributes": {
+          "type": "object",
+          "description": "Attributes of the action itself."
+        }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identifier"
+      ],
+      "properties": {
+        "identifier": {
+          "type": "string",
+          "description": "The subject's stable identifier. Empty only for an anonymous subject."
+        },
+        "authenticated": {
+          "type": "boolean",
+          "default": true
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "attributes": {
+          "type": "object",
+          "description": "Any JSON object. Policies read it with attribute references."
+        }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "identifier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attributes": {
+          "type": "object",
+          "description": "Any JSON object. Policies read it with attribute references."
+        }
+      }
+    }
+  }
+}

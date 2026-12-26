@@ -1,0 +1,975 @@
+"""The ``accessgate`` command: check, test, explain, sign and verify policy files.
+
+Every subcommand ends with the same exit status:
+
+* ``0``: success.
+* ``1``: the check failed: an invalid policy, a failing test case, or a
+  signature or release that does not verify.
+* ``2``: a usage error, or input that could not be read: a missing file, text
+  that is not JSON, a file that is too large, a missing optional dependency or
+  an unreadable key.
+
+Policy files hold one ``access_gate.policy.v1`` object or a JSON array of them.
+A file named ``-`` is read from standard input. Signing and verifying use
+Ed25519 keys through the ``cryptography`` package, which is imported only by
+those two subcommands (``pip install 'AccessGate[signing]'``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from importlib.resources import files
+from typing import TYPE_CHECKING, TextIO, cast
+
+from . import __version__
+from .abac import AttributePolicy, PolicySchemaError, attribute_policy_from_dict, loads_policy
+from .engine import AuthorizationEngine
+from .integrity import (
+    MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS,
+    SIGNED_POLICY_ENVELOPE_VERSION,
+    SIGNED_POLICY_SET_ENVELOPE_VERSION,
+    dumps_signed_policy,
+    dumps_signed_policy_set,
+    loads_signed_policy,
+    loads_signed_policy_set,
+    policy_fingerprint,
+    policy_set_fingerprint,
+)
+from .testing import PolicyCase, run_policy_cases
+from .types import AuthorizationRequest, Resource, Subject
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+
+#: The largest policy, cases or request file the command reads: 1 MiB.
+MAX_INPUT_FILE_BYTES = 1_048_576
+#: A PEM Ed25519 key is a few hundred bytes; nothing larger is read as a key.
+MAX_KEY_FILE_BYTES = 65_536
+#: A signed document is bounded in characters by the library; UTF-8 needs at
+#: most four bytes for each.
+MAX_SIGNED_FILE_BYTES = 4 * MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS
+ED25519_ALGORITHM = "ed25519"
+
+_STDIN = "-"
+_MAX_MESSAGE_CHARS = 1_000
+# Everything a terminal could act on, and the characters that start a new line.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
+# The same identifier rule the library applies to key ids.
+_KEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")
+_MAX_KEY_ID_CHARS = 512
+_MAX_SAFE_INTEGER = 2**53 - 1
+_SUBJECT_FIELDS = frozenset({"identifier", "authenticated", "roles", "attributes"})
+_RESOURCE_FIELDS = frozenset({"kind", "identifier", "attributes"})
+_REQUEST_FIELDS = frozenset({"subject", "action", "resource", "context", "action_attributes"})
+_CASE_FIELDS = _REQUEST_FIELDS | {"name", "expect", "policy"}
+_SIGNING_EXTRA = (
+    "Signing and verifying need the cryptography package. "
+    "Install it with: pip install 'AccessGate[signing]'"
+)
+
+
+class _Exit(Exception):
+    """Stop the command with an exit status and the lines to print on stderr."""
+
+    def __init__(self, status: int, *messages: str) -> None:
+        super().__init__(*messages)
+        self.status = status
+        self.messages = messages
+
+
+def _printable(text: str) -> str:
+    """Return one line of text with every control character replaced."""
+
+    return _CONTROL_CHARACTERS.sub("?", text)
+
+
+@dataclass
+class _Streams:
+    """The three streams of one run, and whether standard input was consumed."""
+
+    stdin: TextIO
+    stdout: TextIO
+    stderr: TextIO
+    stdin_read: bool = False
+
+    def out(self, text: str) -> None:
+        self.stdout.write(_printable(text) + "\n")
+
+    def out_lines(self, text: str) -> None:
+        for line in text.split("\n"):
+            self.out(line)
+
+    def err(self, text: str) -> None:
+        self.stderr.write(_printable(text)[:_MAX_MESSAGE_CHARS] + "\n")
+
+    def out_json(self, value: object) -> None:
+        # ASCII-only output: a name in a policy cannot reach the terminal raw.
+        self.stdout.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def _display(name: str) -> str:
+    return "<stdin>" if name == _STDIN else name
+
+
+def _read_bytes(name: str, streams: _Streams, *, limit: int) -> bytes:
+    """Read at most ``limit`` bytes of a file, or of standard input for ``-``."""
+
+    shown = _display(name)
+    try:
+        if name == _STDIN:
+            if streams.stdin_read:
+                raise _Exit(EXIT_USAGE, "accessgate: standard input (-) can be read only once.")
+            streams.stdin_read = True
+            text = streams.stdin.read(limit + 1)
+            data = text.encode("utf-8")
+        else:
+            with open(name, "rb") as handle:
+                data = handle.read(limit + 1)
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise _Exit(EXIT_USAGE, f"{shown}: could not be read: {reason}.") from None
+    except UnicodeError:
+        raise _Exit(EXIT_USAGE, f"{shown}: is not UTF-8 text.") from None
+    if len(data) > limit:
+        raise _Exit(EXIT_USAGE, f"{shown}: is larger than the limit of {limit} bytes.")
+    return data
+
+
+def _read_text(name: str, streams: _Streams, *, limit: int = MAX_INPUT_FILE_BYTES) -> str:
+    data = _read_bytes(name, streams, limit=limit)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _Exit(EXIT_USAGE, f"{_display(name)}: is not UTF-8 text.") from None
+
+
+class _JsonRefused(ValueError):
+    """Raised for JSON the library's own loader refuses as well."""
+
+
+def _refuse_constant(value: str) -> None:
+    raise _JsonRefused("it uses NaN or Infinity, which JSON does not define")
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            # The key is not repeated here: the message never quotes the file.
+            raise _JsonRefused("an object repeats a key")
+        value[key] = item
+    return value
+
+
+def _parse_json(name: str, text: str) -> object:
+    """Parse as strictly as the policy loader: no duplicate keys, no NaN."""
+
+    shown = _display(name)
+    try:
+        return json.loads(text, parse_constant=_refuse_constant, object_pairs_hook=_unique_object)
+    except json.JSONDecodeError as error:
+        raise _Exit(
+            EXIT_USAGE,
+            f"{shown}: is not valid JSON (line {error.lineno}, column {error.colno}).",
+        ) from None
+    except _JsonRefused as error:
+        raise _Exit(EXIT_USAGE, f"{shown}: is not valid JSON: {error}.") from None
+    except RecursionError:
+        raise _Exit(EXIT_USAGE, f"{shown}: is not valid JSON: it is nested too deeply.") from None
+
+
+def _load_policy_file(name: str, streams: _Streams) -> tuple[AttributePolicy, ...]:
+    """Load one policy file with the library's loader, or stop with its message."""
+
+    shown = _display(name)
+    text = _read_text(name, streams)
+    value = _parse_json(name, text)
+    if isinstance(value, dict):
+        try:
+            return (loads_policy(text),)
+        except PolicySchemaError as error:
+            raise _Exit(EXIT_FAILED, f"{shown}: {error}") from None
+    if not isinstance(value, list):
+        raise _Exit(EXIT_FAILED, f"{shown}: must hold a policy object or an array of them.")
+    if not value:
+        raise _Exit(EXIT_FAILED, f"{shown}: holds no policies.")
+    policies: list[AttributePolicy] = []
+    problems: list[str] = []
+    for index, item in enumerate(value):
+        try:
+            if not isinstance(item, dict):
+                raise PolicySchemaError("a policy must be an object.")
+            policies.append(attribute_policy_from_dict(cast("Mapping[str, object]", item)))
+        except PolicySchemaError as error:
+            problems.append(f"{shown}: policy at index {index}: {error}")
+    if problems:
+        raise _Exit(EXIT_FAILED, *problems)
+    return tuple(policies)
+
+
+def _load_policy_files(
+    names: Sequence[str], streams: _Streams
+) -> tuple[list[tuple[str, tuple[AttributePolicy, ...]]], list[_Exit]]:
+    """Load every file, so one run reports the problems of all of them."""
+
+    loaded: list[tuple[str, tuple[AttributePolicy, ...]]] = []
+    problems: list[_Exit] = []
+    defined_in: dict[str, str] = {}
+    for name in names:
+        shown = _display(name)
+        try:
+            policies = _load_policy_file(name, streams)
+        except _Exit as problem:
+            problems.append(problem)
+            continue
+        repeated: list[str] = []
+        for policy in policies:
+            if policy.name in defined_in:
+                repeated.append(
+                    f"{shown}: the policy name {policy.name!r} is already used in "
+                    f"{defined_in[policy.name]}; names must be unique."
+                )
+            else:
+                defined_in[policy.name] = shown
+        if repeated:
+            problems.append(_Exit(EXIT_FAILED, *repeated))
+        else:
+            loaded.append((shown, policies))
+    return loaded, problems
+
+
+def _combined(problems: Sequence[_Exit]) -> _Exit:
+    return _Exit(
+        max(problem.status for problem in problems),
+        *(message for problem in problems for message in problem.messages),
+    )
+
+
+def _policies(names: Sequence[str], streams: _Streams) -> tuple[AttributePolicy, ...]:
+    loaded, problems = _load_policy_files(names, streams)
+    if problems:
+        raise _combined(problems)
+    return tuple(policy for _, policies in loaded for policy in policies)
+
+
+# --- synthetic requests and test cases -------------------------------------------------
+
+
+class _Shape(ValueError):
+    """A cases or request file whose JSON is not in the documented shape."""
+
+
+def _object(value: object, where: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise _Shape(f"{where} must be an object.")
+    return cast("dict[str, object]", value)
+
+
+def _only_known_fields(document: Mapping[str, object], known: frozenset[str], where: str) -> None:
+    unknown = sorted(set(document) - known)
+    if unknown:
+        raise _Shape(f"{where} has unknown fields: {', '.join(unknown)}.")
+
+
+def _attributes(document: Mapping[str, object], field: str, where: str) -> dict[str, object]:
+    if field not in document:
+        return {}
+    return _object(document[field], f"{where}.{field}")
+
+
+def _subject(value: object, where: str) -> Subject:
+    document = _object(value, where)
+    _only_known_fields(document, _SUBJECT_FIELDS, where)
+    identifier = document.get("identifier")
+    if not isinstance(identifier, str):
+        raise _Shape(f"{where}.identifier is required and must be a string.")
+    authenticated = document.get("authenticated", True)
+    if not isinstance(authenticated, bool):
+        raise _Shape(f"{where}.authenticated must be true or false.")
+    roles = document.get("roles", [])
+    if not isinstance(roles, list) or not all(isinstance(role, str) and role for role in roles):
+        raise _Shape(f"{where}.roles must be an array of non-empty strings.")
+    return Subject(
+        identifier,
+        authenticated=authenticated,
+        roles=frozenset(roles),
+        attributes=_attributes(document, "attributes", where),
+    )
+
+
+def _resource(value: object, where: str) -> Resource | None:
+    if value is None:
+        return None
+    document = _object(value, where)
+    _only_known_fields(document, _RESOURCE_FIELDS, where)
+    kind = document.get("kind")
+    if not isinstance(kind, str) or not kind:
+        raise _Shape(f"{where}.kind is required and must be a non-empty string.")
+    identifier = document.get("identifier")
+    if identifier is not None and not isinstance(identifier, str):
+        raise _Shape(f"{where}.identifier must be a string or null.")
+    return Resource(kind, identifier, _attributes(document, "attributes", where))
+
+
+def _request(document: Mapping[str, object], where: str) -> AuthorizationRequest:
+    """Build one synthetic request from its JSON object, checking every field."""
+
+    if "subject" not in document:
+        raise _Shape(f"{where}.subject is required.")
+    action = document.get("action")
+    if not isinstance(action, str) or not action:
+        raise _Shape(f"{where}.action is required and must be a non-empty string.")
+    try:
+        return AuthorizationRequest(
+            _subject(document["subject"], f"{where}.subject"),
+            action,
+            _resource(document.get("resource"), f"{where}.resource"),
+            context=_attributes(document, "context", where),
+            action_attributes=_attributes(document, "action_attributes", where),
+        )
+    except _Shape:
+        raise
+    except (TypeError, ValueError) as error:
+        # The value objects refuse some input themselves, for example an
+        # authenticated subject without an identifier.
+        raise _Shape(f"{where}: {error}") from None
+
+
+def _case(value: object, where: str) -> PolicyCase:
+    document = _object(value, where)
+    # An unknown key is an error, so a typo such as "expects" cannot pass.
+    _only_known_fields(document, _CASE_FIELDS, where)
+    expect = document.get("expect")
+    if expect not in ("allow", "deny"):
+        raise _Shape(f'{where}.expect is required and must be "allow" or "deny".')
+    name = document.get("name", "")
+    if not isinstance(name, str):
+        raise _Shape(f"{where}.name must be a string.")
+    policy = document.get("policy")
+    if policy is not None and (not isinstance(policy, str) or not policy):
+        raise _Shape(f"{where}.policy must be a non-empty string.")
+    return PolicyCase(_request(document, where), expect == "allow", policy, name)
+
+
+def _load_cases(name: str, streams: _Streams) -> list[PolicyCase]:
+    shown = _display(name)
+    value = _parse_json(name, _read_text(name, streams))
+    try:
+        if isinstance(value, dict):
+            # "$schema" is for editors (accessgate schema cases) and is not read.
+            _only_known_fields(value, frozenset({"cases", "$schema"}), "the cases file")
+            value = value.get("cases")
+        if not isinstance(value, list):
+            raise _Shape('must hold {"cases": [...]} or an array of cases.')
+        if not value:
+            # No cases would pass without testing anything.
+            raise _Shape("holds no cases.")
+        return [_case(item, f"cases[{index}]") for index, item in enumerate(value)]
+    except _Shape as error:
+        raise _Exit(EXIT_USAGE, f"{shown}: {error}") from None
+
+
+def _load_request(name: str, streams: _Streams) -> AuthorizationRequest:
+    shown = _display(name)
+    value = _parse_json(name, _read_text(name, streams))
+    try:
+        document = _object(value, "the request")
+        _only_known_fields(document, _REQUEST_FIELDS, "request")
+        return _request(document, "request")
+    except _Shape as error:
+        raise _Exit(EXIT_USAGE, f"{shown}: {error}") from None
+
+
+# --- Ed25519 keys ------------------------------------------------------------------------
+
+
+def _read_key(name: str, streams: _Streams) -> bytes:
+    if name == _STDIN:
+        raise _Exit(
+            EXIT_USAGE, "accessgate: a key is read from a file, never from standard input (-)."
+        )
+    return _read_bytes(name, streams, limit=MAX_KEY_FILE_BYTES)
+
+
+class _Ed25519Signer:
+    """A ``PolicySigner`` over one Ed25519 private key."""
+
+    algorithm = ED25519_ALGORITHM
+
+    def __init__(self, private_key: Ed25519PrivateKey, key_id: str) -> None:
+        self._private_key = private_key
+        self.key_id = key_id
+
+    def sign(self, payload: bytes) -> bytes:
+        return self._private_key.sign(payload)
+
+
+class _Ed25519Verifier:
+    """A ``PolicySignatureVerifier`` that trusts one Ed25519 public key under one key id."""
+
+    def __init__(self, public_key: Ed25519PublicKey, key_id: str) -> None:
+        self._public_key = public_key
+        self._key_id = key_id
+
+    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+        from cryptography.exceptions import InvalidSignature
+
+        if key_id != self._key_id or algorithm != ED25519_ALGORITHM:
+            return False
+        try:
+            self._public_key.verify(signature, payload)
+        except InvalidSignature:
+            return False
+        return True
+
+
+def _load_signer(name: str, key_id: str, streams: _Streams) -> _Ed25519Signer:
+    """Read an unencrypted PEM Ed25519 private key. Its bytes never leave this function."""
+
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    except ImportError:
+        raise _Exit(EXIT_USAGE, f"accessgate: {_SIGNING_EXTRA}") from None
+    data = _read_key(name, streams)
+    # No library error text is passed on: it may describe the key.
+    try:
+        key = load_pem_private_key(data, password=None)
+    except TypeError:
+        raise _Exit(
+            EXIT_USAGE,
+            f"{name}: the private key is encrypted. This command reads only an unencrypted key.",
+        ) from None
+    except (ValueError, UnsupportedAlgorithm):
+        raise _Exit(EXIT_USAGE, f"{name}: is not an unencrypted PEM private key.") from None
+    if not isinstance(key, Ed25519PrivateKey):
+        raise _Exit(EXIT_USAGE, f"{name}: is not an Ed25519 private key.")
+    return _Ed25519Signer(key, key_id)
+
+
+def _load_verifier(name: str, key_id: str, streams: _Streams) -> _Ed25519Verifier:
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except ImportError:
+        raise _Exit(EXIT_USAGE, f"accessgate: {_SIGNING_EXTRA}") from None
+    data = _read_key(name, streams)
+    try:
+        key = load_pem_public_key(data)
+    except (ValueError, UnsupportedAlgorithm):
+        raise _Exit(EXIT_USAGE, f"{name}: is not a PEM public key.") from None
+    if not isinstance(key, Ed25519PublicKey):
+        raise _Exit(EXIT_USAGE, f"{name}: is not an Ed25519 public key.")
+    return _Ed25519Verifier(key, key_id)
+
+
+# --- subcommands -------------------------------------------------------------------------
+
+
+def _validate(args: argparse.Namespace, streams: _Streams) -> int:
+    loaded, problems = _load_policy_files(args.files, streams)
+    for shown, policies in loaded:
+        streams.out(f"{shown}: {len(policies)} policy(ies) valid")
+    if problems:
+        raise _combined(problems)
+    return EXIT_OK
+
+
+def _fingerprint(args: argparse.Namespace, streams: _Streams) -> int:
+    policies = _policies(args.files, streams)
+    set_fingerprint = policy_set_fingerprint(policies)
+    fingerprints = [(policy.name, policy_fingerprint(policy)) for policy in policies]
+    if args.json:
+        streams.out_json(
+            {
+                "policy_set_fingerprint": set_fingerprint,
+                "policies": [
+                    {"name": name, "fingerprint": fingerprint}
+                    for name, fingerprint in fingerprints
+                ],
+            }
+        )
+        return EXIT_OK
+    streams.out(f"{set_fingerprint}  policy set of {len(policies)}, in this order")
+    for name, fingerprint in fingerprints:
+        streams.out(f"{fingerprint}  {name}")
+    return EXIT_OK
+
+
+def _test(args: argparse.Namespace, streams: _Streams) -> int:
+    policies = _policies(args.policies, streams)
+    cases = _load_cases(args.cases, streams)
+    report = run_policy_cases(AuthorizationEngine(policies), cases)
+    failed = bool(report.failures) or (args.require_exercised and bool(report.unexercised))
+    if args.json:
+        streams.out_json(
+            {
+                "ok": not failed,
+                "cases": report.cases,
+                "failures": [
+                    {
+                        "index": failure.index,
+                        "case": failure.case.label,
+                        "message": failure.message,
+                        "trace": failure.trace.to_dict(),
+                    }
+                    for failure in report.failures
+                ],
+                "unexercised": list(report.unexercised),
+                "outcomes": {
+                    name: sorted(outcomes) for name, outcomes in report.outcomes.items()
+                },
+            }
+        )
+    else:
+        streams.out_lines(report.describe())
+    return EXIT_FAILED if failed else EXIT_OK
+
+
+def _explain(args: argparse.Namespace, streams: _Streams) -> int:
+    policies = _policies(args.policies, streams)
+    request = _load_request(args.request, streams)
+    trace = AuthorizationEngine(policies).explain(request)
+    if args.json:
+        streams.out_json(trace.to_dict())
+    else:
+        streams.out_lines(trace.describe())
+    return EXIT_OK
+
+
+def _timestamp(seconds: int) -> str:
+    try:
+        moment = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return str(seconds)
+    return f"{moment:%Y-%m-%dT%H:%M:%SZ} ({seconds})"
+
+
+def _describe_signed(
+    *,
+    key_id: str,
+    fingerprint: str,
+    names: Sequence[str],
+    release: tuple[int, int, int | None, str | None] | None = None,
+) -> list[str]:
+    lines = [
+        f"  key id       {key_id}",
+        f"  algorithm    {ED25519_ALGORITHM}",
+        f"  fingerprint  {fingerprint}",
+    ]
+    if release is not None:
+        sequence, issued_at, expires_at, audience = release
+        lines += [
+            f"  sequence     {sequence}",
+            f"  issued       {_timestamp(issued_at)}",
+            f"  expires      {'never' if expires_at is None else _timestamp(expires_at)}",
+            f"  audience     {'none' if audience is None else audience}",
+        ]
+    lines += [f"  policy       {name}" for name in names]
+    return lines
+
+
+def _sign(args: argparse.Namespace, streams: _Streams) -> int:
+    if args.set and args.sequence is None:
+        raise _Exit(EXIT_USAGE, "accessgate sign: --set needs --sequence N.")
+    if not args.set:
+        for option, value in (
+            ("--sequence", args.sequence),
+            ("--expires-in", args.expires_in),
+            ("--audience", args.audience),
+        ):
+            if value is not None:
+                raise _Exit(EXIT_USAGE, f"accessgate sign: {option} is only for --set.")
+    output: str = args.output
+    # Checked before the key is read; mode "x" settles it again at the write.
+    mode = "w" if args.force else "x"
+    if not args.force and os.path.lexists(output):
+        raise _Exit(EXIT_USAGE, f"{output}: already exists. Pass --force to overwrite it.")
+    policies = _policies(args.files, streams)
+    if not args.set and len(policies) != 1:
+        raise _Exit(
+            EXIT_USAGE,
+            f"accessgate sign: {len(policies)} policies were given. Pass --set --sequence N "
+            "to sign them as one policy set.",
+        )
+    signer = _load_signer(args.private_key, args.key_id, streams)
+    try:
+        if args.set:
+            issued_at = int(time.time())
+            expires_at = None if args.expires_in is None else issued_at + args.expires_in
+            document = dumps_signed_policy_set(
+                policies,
+                signer,
+                sequence=args.sequence,
+                issued_at=issued_at,
+                expires_at=expires_at,
+                audience=args.audience,
+            )
+            kind = "signed policy set"
+            lines = _describe_signed(
+                key_id=signer.key_id,
+                fingerprint=policy_set_fingerprint(policies),
+                names=[policy.name for policy in policies],
+                release=(args.sequence, issued_at, expires_at, args.audience),
+            )
+        else:
+            document = dumps_signed_policy(policies[0], signer)
+            kind = "signed policy"
+            lines = _describe_signed(
+                key_id=signer.key_id,
+                fingerprint=policy_fingerprint(policies[0]),
+                names=[policies[0].name],
+            )
+    except (TypeError, ValueError) as error:
+        raise _Exit(EXIT_USAGE, f"accessgate sign: {error}") from None
+    try:
+        with open(output, mode, encoding="utf-8", newline="\n") as handle:
+            handle.write(document + "\n")
+    except FileExistsError:
+        raise _Exit(
+            EXIT_USAGE, f"{output}: already exists. Pass --force to overwrite it."
+        ) from None
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise _Exit(EXIT_USAGE, f"{output}: could not be written: {reason}.") from None
+    streams.out(f"{output}: {kind} written")
+    for line in lines:
+        streams.out(line)
+    return EXIT_OK
+
+
+def _verify(args: argparse.Namespace, streams: _Streams) -> int:
+    name: str = args.file
+    shown = _display(name)
+    text = _read_text(name, streams, limit=MAX_SIGNED_FILE_BYTES)
+    envelope = _parse_json(name, text)
+    # The version is unsigned, so it only chooses which check runs: each loader
+    # then accepts nothing but its own version, under the signature.
+    version = envelope.get("envelope_version") if isinstance(envelope, dict) else None
+    if version == SIGNED_POLICY_SET_ENVELOPE_VERSION:
+        is_set = True
+    elif version == SIGNED_POLICY_ENVELOPE_VERSION:
+        is_set = False
+    else:
+        raise _Exit(EXIT_FAILED, f"{shown}: is not a signed policy or a signed policy set.")
+    if is_set and args.minimum_sequence is None:
+        raise _Exit(
+            EXIT_USAGE,
+            "accessgate verify: a signed policy set needs --minimum-sequence N, the sequence "
+            "of the release you last accepted (0 before the first). Without it an older "
+            "release could be put back.",
+        )
+    if not is_set and (args.minimum_sequence is not None or args.audience is not None):
+        # A single signed policy must not pass where a release was asked for.
+        raise _Exit(
+            EXIT_FAILED,
+            f"{shown}: is a single signed policy, which has no sequence or audience to "
+            "check. --minimum-sequence and --audience need a signed policy set.",
+        )
+    verifier = _load_verifier(args.public_key, args.key_id, streams)
+    algorithms = {ED25519_ALGORITHM}
+    key_ids = {cast(str, args.key_id)}
+    try:
+        if is_set:
+            release = loads_signed_policy_set(
+                text,
+                verifier,
+                minimum_sequence=args.minimum_sequence,
+                audience=args.audience,
+                algorithms=algorithms,
+                key_ids=key_ids,
+            )
+            kind = "signed policy set"
+            lines = _describe_signed(
+                key_id=release.key_id,
+                fingerprint=release.fingerprint,
+                names=[policy.name for policy in release.policies],
+                release=(
+                    release.sequence,
+                    release.issued_at,
+                    release.expires_at,
+                    release.audience,
+                ),
+            )
+        else:
+            policy = loads_signed_policy(
+                text, verifier, algorithms=algorithms, key_ids=key_ids
+            )
+            kind = "signed policy"
+            lines = _describe_signed(
+                key_id=args.key_id,
+                fingerprint=policy_fingerprint(policy),
+                names=[policy.name],
+            )
+    except PolicySchemaError as error:
+        raise _Exit(EXIT_FAILED, f"{shown}: {error}") from None
+    except (TypeError, ValueError) as error:
+        raise _Exit(EXIT_USAGE, f"accessgate verify: {error}") from None
+    streams.out(f"{shown}: {kind} verified")
+    for line in lines:
+        streams.out(line)
+    return EXIT_OK
+
+
+_SCHEMA_FILES = {
+    "policy": "abac-policy-v1.json",
+    "policy-file": "abac-policy-file-v1.json",
+    "cases": "policy-cases-v1.json",
+}
+
+
+def _schema(args: argparse.Namespace, streams: _Streams) -> int:
+    name = _SCHEMA_FILES[args.kind]
+    text = files("access_gate").joinpath(f"schema/{name}").read_text(encoding="utf-8")
+    streams.stdout.write(text if text.endswith("\n") else text + "\n")
+    return EXIT_OK
+
+
+# --- the parser ----------------------------------------------------------------------------
+
+
+def _key_id(value: str) -> str:
+    if len(value) > _MAX_KEY_ID_CHARS or _KEY_ID.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            "a key id starts with a letter or digit and holds only letters, digits "
+            "and . _ : / + @ -"
+        )
+    return value
+
+
+def _non_negative_integer(value: str) -> int:
+    try:
+        number = int(value, 10)
+    except ValueError:
+        number = -1
+    if not 0 <= number <= _MAX_SAFE_INTEGER:
+        raise argparse.ArgumentTypeError("must be a whole number, 0 or more")
+    return number
+
+
+def _positive_integer(value: str) -> int:
+    number = _non_negative_integer(value)
+    if number == 0:
+        raise argparse.ArgumentTypeError("must be a whole number, 1 or more")
+    return number
+
+
+_Handler = Callable[[argparse.Namespace, _Streams], int]
+
+_EPILOG = """\
+exit status:
+  0  success
+  1  the check failed: an invalid policy, a failing test case, or a signature
+     or release that does not verify
+  2  a usage error, or input that could not be read
+
+A policy FILE holds one access_gate.policy.v1 object or a JSON array of them.
+A FILE named - is read from standard input.
+"""
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="accessgate",
+        description="Check, test, explain, sign and verify AccessGate policy files.",
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"accessgate {__version__}")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+
+    def command(
+        name: str, handler: _Handler, summary: str, detail: str = ""
+    ) -> argparse.ArgumentParser:
+        sub = commands.add_parser(
+            name,
+            help=summary,
+            description=f"{summary}\n\n{detail}".strip(),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        sub.set_defaults(handler=handler)
+        return sub
+
+    validate = command(
+        "validate",
+        _validate,
+        "Check that every policy in the files is valid.",
+        "Prints one line for each valid file. Every problem is reported, not only the first.",
+    )
+    validate.add_argument("files", nargs="+", metavar="FILE", help="a policy file")
+
+    fingerprint = command(
+        "fingerprint",
+        _fingerprint,
+        "Print the fingerprint of the policy set and of each policy.",
+        "The policy set fingerprint covers the policies in the order given, because\n"
+        "order can change which policy a decision names.",
+    )
+    fingerprint.add_argument("files", nargs="+", metavar="FILE", help="a policy file")
+    fingerprint.add_argument("--json", action="store_true", help="print a JSON object")
+
+    test = command(
+        "test",
+        _test,
+        "Run a table of test cases against the policies.",
+        'CASES.json holds {"cases": [...]} or an array of cases. A case is\n'
+        '  {"name"?: str, "subject": {"identifier": str, "authenticated"?: bool,\n'
+        '   "roles"?: [str], "attributes"?: {}}, "action": str,\n'
+        '   "resource"?: {"kind": str, "identifier"?: str, "attributes"?: {}},\n'
+        '   "context"?: {}, "action_attributes"?: {},\n'
+        '   "expect": "allow" | "deny", "policy"?: str}\n'
+        "where policy names the policy that must decide the case. An unknown field\n"
+        "is an error.",
+    )
+    test.add_argument(
+        "--policies", nargs="+", required=True, metavar="FILE", help="the policy files"
+    )
+    test.add_argument("--cases", required=True, metavar="CASES.json", help="the test cases")
+    test.add_argument(
+        "--require-exercised",
+        action="store_true",
+        help="also fail when no case made a policy allow or deny",
+    )
+    test.add_argument("--json", action="store_true", help="print a JSON object")
+
+    explain = command(
+        "explain",
+        _explain,
+        "Show the decision for one request and what every policy did.",
+        "REQUEST.json holds one request: subject, action, and optionally resource,\n"
+        "context and action_attributes, as in a test case. The exit status is 0\n"
+        "whether the request is allowed or denied: this is a diagnostic.",
+    )
+    explain.add_argument(
+        "--policies", nargs="+", required=True, metavar="FILE", help="the policy files"
+    )
+    explain.add_argument("--request", required=True, metavar="REQUEST.json", help="the request")
+    explain.add_argument("--json", action="store_true", help="print a JSON object")
+
+    sign = command(
+        "sign",
+        _sign,
+        "Sign one policy, or a policy set, with an Ed25519 private key.",
+        "With one policy and no --set, writes a signed policy. With --set, writes all\n"
+        "the policies as one numbered release that readers can refuse when it is\n"
+        "older than the one they last accepted.\n\n"
+        "The key is read from an unencrypted PEM file and is never printed. Create\n"
+        "one with: openssl genpkey -algorithm ed25519 -out KEY.pem",
+    )
+    sign.add_argument(
+        "--private-key", required=True, metavar="KEY.pem", help="the Ed25519 private key file"
+    )
+    sign.add_argument(
+        "--key-id", required=True, type=_key_id, metavar="ID", help="the name readers pin"
+    )
+    sign.add_argument("--output", required=True, metavar="OUT", help="the file to write")
+    sign.add_argument("--force", action="store_true", help="overwrite OUT when it exists")
+    sign.add_argument("--set", action="store_true", help="sign a policy set release")
+    sign.add_argument(
+        "--sequence",
+        type=_non_negative_integer,
+        metavar="N",
+        help="the release number of the set; it must grow with every release",
+    )
+    sign.add_argument(
+        "--expires-in",
+        type=_positive_integer,
+        metavar="SECONDS",
+        help="how long readers may trust the set from now",
+    )
+    sign.add_argument("--audience", metavar="NAME", help="the deployment the set is for")
+    sign.add_argument("files", nargs="+", metavar="POLICYFILE", help="a policy file")
+
+    verify = command(
+        "verify",
+        _verify,
+        "Verify a signed policy or a signed policy set with an Ed25519 public key.",
+        "Only the algorithm ed25519 and the key id given are accepted. A policy set\n"
+        "needs --minimum-sequence: the sequence of the release you last accepted, or\n"
+        "0 before the first.\n\n"
+        "Get the public key with: openssl pkey -in KEY.pem -pubout -out PUB.pem",
+    )
+    verify.add_argument(
+        "--public-key", required=True, metavar="PUB.pem", help="the Ed25519 public key file"
+    )
+    verify.add_argument(
+        "--key-id", required=True, type=_key_id, metavar="ID", help="the only key id accepted"
+    )
+    verify.add_argument(
+        "--minimum-sequence",
+        type=_non_negative_integer,
+        metavar="N",
+        help="refuse a policy set with a lower sequence",
+    )
+    verify.add_argument(
+        "--audience", metavar="NAME", help="the audience the policy set must be signed for"
+    )
+    verify.add_argument("file", metavar="FILE", help="the signed file")
+
+    schema = command(
+        "schema",
+        _schema,
+        "Print a JSON Schema, for an editor to complete and check your files.",
+        "policy is one policy object. policy-file is what the other commands read: one\n"
+        "policy or an array of them. cases is the file for `accessgate test --cases`.",
+    )
+    schema.add_argument(
+        "kind",
+        nargs="?",
+        default="policy",
+        choices=sorted(_SCHEMA_FILES),
+        help="which schema to print (default: policy)",
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Run the ``accessgate`` command and return its exit status."""
+
+    streams = _Streams(
+        sys.stdin if stdin is None else stdin,
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    )
+    parser = _build_parser()
+    try:
+        # argparse writes help and usage errors to the process streams.
+        with redirect_stdout(streams.stdout), redirect_stderr(streams.stderr):
+            args = parser.parse_args(argv)
+    except SystemExit as stop:
+        return stop.code if isinstance(stop.code, int) else EXIT_USAGE
+    handler = cast("_Handler", args.handler)
+    try:
+        return handler(args, streams)
+    except _Exit as failure:
+        for message in failure.messages:
+            streams.err(message)
+        return failure.status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
