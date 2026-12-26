@@ -3,7 +3,9 @@
 This directory holds AccessGate's public agent contract and a launcher for the
 packaged stdio MCP server. Agents can use it to read the
 `access_gate.policy.v1` JSON Schema and the built-in operators, validate policy
-documents, and get guidance for designing integrations and policies. The server
+documents, decide synthetic requests against drafted policies, fingerprint a
+policy set, inspect a signed envelope, look up denial reasons and runnable
+recipes, and get guidance for designing integrations and policies. The server
 runs locally under the caller's control, makes no network connections, and
 needs no credentials or account. There is no hosted AccessGate MCP service, and
 nothing here gives access to the owner's agents, accounts, or
@@ -38,10 +40,12 @@ The server implements `initialize`, `ping`, `resources/list`,
 `resources/read`, `tools/list`, `tools/call`, `prompts/list`, and
 `prompts/get`.
 
-`get_policy_schema`, `list_builtin_operators`, and `validate_policy_document`
-compute their results. The other tools return the contract's guidance for the
-task, with the arguments you passed and the contract's access and safety
-rules; the calling agent writes any design, for a person to review.
+Seven tools compute their results with the installed package:
+`get_policy_schema`, `list_builtin_operators`, `validate_policy_document`,
+`evaluate_policy`, `fingerprint_policies`, `inspect_signed_policy`, and
+`get_reference`. The other tools return the contract's guidance for the task,
+with the arguments you passed and the contract's access and safety rules; the
+calling agent writes any design, for a person to review.
 
 | Tool | Result |
 | --- | --- |
@@ -50,11 +54,62 @@ rules; the calling agent writes any design, for a person to review.
 | `get_policy_schema` | Returns the packaged `access_gate.policy.v1` JSON Schema. |
 | `list_builtin_operators` | Returns the exact built-in operator names. |
 | `validate_policy_document` | Parses and normalizes a policy document, or says why it is invalid. Nothing is evaluated against real identities or resources. |
+| `evaluate_policy` | Decides up to 32 synthetic requests against up to 16 policy documents with the real engine, default deny, and reports each effect, reason, and deciding policy. An `expect` of `allow` or `deny` on a request turns it into a test. |
+| `fingerprint_policies` | Returns each policy's fingerprint and the ordered set's fingerprint, the value for the engine's `policy_set_id`. |
+| `inspect_signed_policy` | Describes a signed policy or signed policy set as declared: kind, algorithm, key identifier, hybrid components, sequence, dates, audience, and policy names. It verifies nothing and says so. |
+| `get_reference` | Returns a reference topic or one entry: `recipes`, `denial-reasons`, `error-modes`, `signed-policies`, `quantum-readiness`. |
 | `map_integration` | Guidance for mapping a framework, identity source, resources, actions, context, audit sink, and rollout. |
 | `draft_policy` | Guidance for a reviewed RBAC or ABAC policy design with synthetic attributes and explicit failure behavior. |
 
 Resources: `overview`, `authorization-models`, `abac-semantics`, `workflows`,
-and `security-and-audit`. Prompts: `agent_onboarding` and `policy_review`.
+`security-and-audit`, and `reference`. Prompts: `agent_onboarding` and
+`policy_review`.
+
+### Testing a policy
+
+```json
+{
+  "name": "evaluate_policy",
+  "arguments": {
+    "policies": [{"schema_version": "access_gate.policy.v1", "...": "..."}],
+    "requests": [
+      {
+        "subject": {"identifier": "user-1", "roles": ["analyst"], "attributes": {"department": "finance"}},
+        "action": "document.read",
+        "resource": {"kind": "document", "identifier": "DOC-1", "attributes": {"department": "finance"}},
+        "context": {"device": {"trusted": true}},
+        "expect": "allow"
+      },
+      {"subject": {"identifier": "user-1"}, "action": "document.read", "expect": "deny"}
+    ]
+  }
+}
+```
+
+The result lists `effect`, `reason`, `policy`, and `matchesExpectation` for each
+request, and `allMatchExpectations` for the run. It shows what the policies
+decide for those inputs. It does not show that the application's resolvers
+supply such inputs, and it covers declarative `access_gate.policy.v1` policies
+only, not application-defined policy classes.
+
+### Recipes and reference
+
+`get_reference` with `{"topic": "recipes"}` lists the recipes; add
+`"name": "signed_policy_set_release"` for one. Each recipe is a complete
+program that the test suite runs against the package, so an agent can start
+from working code:
+
+| Recipe | Shows |
+| --- | --- |
+| `rbac_with_tenant_boundary` | A role grant behind a tenant boundary, and default deny |
+| `abac_policy_document` | A declarative policy serialized, loaded, and fingerprinted |
+| `session_step_up` | Recent, bound SessionArmor evidence for a sensitive action |
+| `signed_policy_set_release` | A numbered, expiring, audience-bound release, and a refused rollback |
+| `hybrid_post_quantum_signing` | Ed25519 and ML-DSA-65 signing one envelope together |
+| `django_view_authorization` | `DjangoAuthorizer.require()` and `check()` |
+
+`denial-reasons` maps every built-in denial reason and every
+`assurance_failure` code to its meaning and fix.
 
 ## Limits
 
@@ -67,12 +122,17 @@ undeclared, missing, or non-string arguments; `tools/call` checks each tool's
 required arguments, types, and allowed values; JSON-RPC error details are cut
 to 200 characters. Policy validation applies the core nesting and
 condition-count limits, and the 1,000,000-character document limit to policies
-passed as JSON strings.
+passed as JSON strings. `evaluate_policy` and `fingerprint_policies` take at
+most 16 policies, and `evaluate_policy` at most 32 requests.
 
 ## Boundaries
 
 - The server never authenticates callers, queries production permissions, or
-  changes application policy. Policy validation is local and read-only.
+  changes application policy. Policy validation and evaluation are local and
+  read-only.
+- The server holds no keys. `inspect_signed_policy` never verifies a signature
+  and never reports a document as trusted; do not give it, or any agent, a
+  signing key.
 - Treat real identity, tenant, resource, and context attributes as sensitive,
   and prefer synthetic examples.
 - Agents work from published package APIs, public documentation, and this

@@ -347,7 +347,12 @@ accessgate-mcp
 `python -m access_gate.mcp` starts the same server. From a source checkout, run
 `python mcp/server.py`. The server exposes package
 capabilities, authorization-model guidance, the ABAC JSON Schema, exact built-in
-operator discovery, and read-only policy validation. It does not authenticate
+operator discovery, and read-only policy validation. `evaluate_policy` decides
+synthetic requests against drafted policies with the real engine,
+`fingerprint_policies` returns the `policy_set_id` for a policy set,
+`inspect_signed_policy` describes a signed envelope without verifying it, and
+`get_reference` returns denial reasons with their fixes and complete recipes
+that the test suite runs. It does not authenticate
 users, evaluate production identity data, or change application policy. It runs locally
 under the caller's control, makes no network connections, and needs no
 credentials or account. See [mcp/README.md](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md) for its

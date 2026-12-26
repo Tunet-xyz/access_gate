@@ -18,12 +18,23 @@ from ..abac import (
     load_policy_schema,
     loads_policy,
 )
+from ..engine import AuthorizationEngine
+from ..integrity import (
+    HYBRID_SIGNATURE_SEPARATOR,
+    SIGNED_POLICY_ENVELOPE_VERSION,
+    SIGNED_POLICY_SET_ENVELOPE_VERSION,
+    policy_fingerprint,
+    policy_set_fingerprint,
+)
+from ..types import AuthorizationRequest, Resource, Subject
 
 PROTOCOL_VERSION = "2025-06-18"
 CONTRACT_PATH = Path(__file__).with_name("agent-contract.json")
 MAX_MESSAGE_CHARS = 1_100_000
 MAX_JSON_NUMBER_CHARS = 256
 MAX_ERROR_DETAIL_CHARS = 200
+MAX_TOOL_POLICIES = 16
+MAX_TOOL_REQUESTS = 32
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 JSON_TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -279,6 +290,296 @@ def _validation_result(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_error(message: str) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": message}],
+        "structuredContent": {"errors": [message]},
+        "isError": True,
+    }
+
+
+def _tool_policies(arguments: Mapping[str, Any]) -> tuple[AttributePolicy, ...]:
+    """Parse the ``policies`` argument: one to sixteen v1 objects or JSON strings."""
+
+    values = arguments.get("policies")
+    if not isinstance(values, list) or not 0 < len(values) <= MAX_TOOL_POLICIES:
+        raise PolicySchemaError(
+            f"policies must be a list of 1 to {MAX_TOOL_POLICIES} policy documents."
+        )
+    policies = []
+    for index, value in enumerate(values):
+        try:
+            if isinstance(value, str):
+                policies.append(loads_policy(value))
+            elif isinstance(value, Mapping):
+                policies.append(AttributePolicy.from_dict(cast(Mapping[str, object], value)))
+            else:
+                raise PolicySchemaError("a policy must be a JSON object or JSON string.")
+        except PolicySchemaError as error:
+            raise PolicySchemaError(f"policies[{index}]: {error}") from error
+    return tuple(policies)
+
+
+def _optional_mapping(value: object, where: str) -> Mapping[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{where} must be an object.")
+    return cast(Mapping[str, object], value)
+
+
+def _tool_request(value: object, where: str) -> tuple[AuthorizationRequest, str | None]:
+    """Build one synthetic request, and the effect the caller expects for it."""
+
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{where} must be an object.")
+    unknown = set(value) - {
+        "subject", "action", "resource", "context", "action_attributes", "expect",
+    }
+    if unknown:
+        raise ValueError(f"{where} has unknown fields: {_shorten(', '.join(sorted(unknown)))}")
+    raw_subject = value.get("subject")
+    if not isinstance(raw_subject, Mapping):
+        raise TypeError(f"{where}.subject must be an object.")
+    roles = raw_subject.get("roles", [])
+    if not isinstance(roles, list):
+        raise TypeError(f"{where}.subject.roles must be a list of role names.")
+    subject = Subject(
+        cast(str, raw_subject.get("identifier", "")),
+        authenticated=cast(bool, raw_subject.get("authenticated", True)),
+        roles=frozenset(roles),
+        attributes=_optional_mapping(raw_subject.get("attributes"), f"{where}.subject.attributes"),
+    )
+    raw_resource = value.get("resource")
+    resource = None
+    if raw_resource is not None:
+        if not isinstance(raw_resource, Mapping):
+            raise TypeError(f"{where}.resource must be an object.")
+        resource = Resource(
+            cast(str, raw_resource.get("kind", "")),
+            cast("str | None", raw_resource.get("identifier")),
+            _optional_mapping(raw_resource.get("attributes"), f"{where}.resource.attributes"),
+        )
+    expect = value.get("expect")
+    if expect is not None and expect not in ("allow", "deny"):
+        raise ValueError(f"{where}.expect must be 'allow' or 'deny'.")
+    request = AuthorizationRequest(
+        subject,
+        cast(str, value.get("action", "")),
+        resource,
+        context=_optional_mapping(value.get("context"), f"{where}.context"),
+        action_attributes=_optional_mapping(
+            value.get("action_attributes"), f"{where}.action_attributes"
+        ),
+    )
+    return request, cast("str | None", expect)
+
+
+def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Decide synthetic requests against declarative policies, default deny."""
+
+    requests = arguments.get("requests")
+    try:
+        policies = _tool_policies(arguments)
+        if not isinstance(requests, list) or not 0 < len(requests) <= MAX_TOOL_REQUESTS:
+            raise ValueError(f"requests must be a list of 1 to {MAX_TOOL_REQUESTS} requests.")
+        prepared = [
+            _tool_request(value, f"requests[{index}]") for index, value in enumerate(requests)
+        ]
+        engine = AuthorizationEngine(policies, policy_set_id=policy_set_fingerprint(policies))
+    except (PolicySchemaError, TypeError, ValueError) as error:
+        return _tool_error(f"Policy evaluation was not run: {_shorten(error)}")
+    results = []
+    for request, expect in prepared:
+        decision = engine.decide(request)
+        effect = "allow" if decision.allowed else "deny"
+        results.append(
+            {
+                "action": request.action,
+                "effect": effect,
+                "reason": decision.reason,
+                "policy": decision.policy,
+                "expected": expect,
+                "matchesExpectation": None if expect is None else expect == effect,
+            }
+        )
+    mismatches = sum(1 for item in results if item["matchesExpectation"] is False)
+    allowed = sum(1 for item in results if item["effect"] == "allow")
+    text = (
+        f"Evaluated {len(results)} synthetic request(s) against {len(policies)} policy(ies): "
+        f"{allowed} allowed, {len(results) - allowed} denied"
+        + (f", {mismatches} not as expected." if mismatches else ".")
+        + " Default deny applies. This shows what the policies decide for these inputs; it "
+        "does not show that the application supplies such inputs."
+    )
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {
+            "policySetFingerprint": engine.policy_set_id,
+            "results": results,
+            "allMatchExpectations": mismatches == 0,
+            "errors": [],
+        },
+        "isError": False,
+    }
+
+
+def _fingerprint_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    try:
+        policies = _tool_policies(arguments)
+        set_fingerprint = policy_set_fingerprint(policies)
+    except PolicySchemaError as error:
+        return _tool_error(f"Fingerprinting failed: {_shorten(error)}")
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": f"Policy set fingerprint (order matters): {set_fingerprint}",
+            }
+        ],
+        "structuredContent": {
+            "policySetFingerprint": set_fingerprint,
+            "policies": [
+                {"name": policy.name, "fingerprint": policy_fingerprint(policy)}
+                for policy in policies
+            ],
+            "errors": [],
+        },
+        "isError": False,
+    }
+
+
+def _policy_names(value: object) -> list[str]:
+    documents = value if isinstance(value, list) else [value]
+    return [
+        _shorten(document.get("name"))
+        for document in documents
+        if isinstance(document, Mapping) and isinstance(document.get("name"), str)
+    ]
+
+
+def _inspection_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Describe a signed envelope's declared fields. Nothing is verified."""
+
+    document = arguments.get("document")
+    try:
+        envelope = parse_message(cast(str, document))
+    except (TypeError, ValueError) as error:
+        return _tool_error(f"The document is not a signed policy envelope: {_shorten(error)}")
+    if not isinstance(envelope, Mapping):
+        return _tool_error("The document is not a signed policy envelope: it is not an object.")
+    version = envelope.get("envelope_version")
+    kinds = {
+        SIGNED_POLICY_ENVELOPE_VERSION: "policy",
+        SIGNED_POLICY_SET_ENVELOPE_VERSION: "policy_set",
+    }
+    kind = kinds.get(version) if isinstance(version, str) else None
+    if kind is None:
+        return _tool_error("The document has no supported signed policy envelope_version.")
+    algorithm = envelope.get("algorithm")
+    key_id = envelope.get("key_id")
+    algorithms = algorithm.split(HYBRID_SIGNATURE_SEPARATOR) if isinstance(algorithm, str) else []
+    key_ids = key_id.split(HYBRID_SIGNATURE_SEPARATOR) if isinstance(key_id, str) else []
+    signature = envelope.get("signature")
+    notes = [
+        "NOT VERIFIED: this tool holds no keys. Only loads_signed_policy() or "
+        "loads_signed_policy_set() with your verifier can accept this document.",
+        "Every field shown was written by whoever produced the document.",
+    ]
+    if kind == "policy":
+        notes.append(
+            "A single-policy envelope has no sequence or expiry: an older signed policy can "
+            "be put back. Use a signed policy set where rollback matters."
+        )
+    if len(algorithms) < 2:
+        notes.append(
+            "One signature algorithm. If it is RSA, ECDSA or Ed25519, a large quantum "
+            "computer could forge it; a hybrid signature adds a post-quantum algorithm."
+        )
+    structured: dict[str, Any] = {
+        "verified": False,
+        "kind": kind,
+        "envelopeVersion": version,
+        "canonicalization": _shorten(envelope.get("canonicalization")),
+        "algorithm": _shorten(algorithm),
+        "keyId": _shorten(key_id),
+        "hybrid": len(algorithms) > 1,
+        "components": [
+            {"algorithm": _shorten(name), "keyId": _shorten(key)}
+            for name, key in zip(algorithms, key_ids, strict=False)
+        ],
+        "signatureChars": len(signature) if isinstance(signature, str) else None,
+        "policyNames": _policy_names(
+            envelope.get("policies" if kind == "policy_set" else "policy")
+        ),
+        "notes": notes,
+        "errors": [],
+    }
+    if kind == "policy_set":
+        for field, key in (
+            ("sequence", "sequence"),
+            ("issued_at", "issuedAt"),
+            ("expires_at", "expiresAt"),
+            ("audience", "audience"),
+        ):
+            value = envelope.get(field)
+            structured[key] = _shorten(value) if isinstance(value, str) else value
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": f"Unverified signed {kind.replace('_', ' ')} envelope, algorithm "
+                f"{structured['algorithm']}. {notes[0]}",
+            }
+        ],
+        "structuredContent": structured,
+        "isError": False,
+    }
+
+
+def _reference(contract: Mapping[str, Any]) -> Mapping[str, Any]:
+    offering_id = contract["offering"]["id"]
+    for resource in contract.get("resources", []):
+        if resource.get("uri") == f"opensource://{offering_id}/reference":
+            return cast(Mapping[str, Any], resource.get("data", {}))
+    return {}
+
+
+def _reference_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """Look up one topic, or one entry of it, in the contract's reference tables."""
+
+    reference = _reference(contract)
+    topic = arguments.get("topic")
+    entries = reference.get(topic) if isinstance(topic, str) else None
+    if not isinstance(entries, Mapping):
+        raise ValueError(f"topic must be one of {', '.join(sorted(reference))}")
+    name = arguments.get("name")
+    if name is None:
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"{topic}: {', '.join(entries)}. Pass name for one entry.",
+                }
+            ],
+            "structuredContent": {"topic": topic, "names": list(entries), "entries": entries},
+            "isError": False,
+        }
+    entry = entries.get(name)
+    if entry is None:
+        return _tool_error(
+            f"No {topic} entry named {_shorten(name)}. Known names: {', '.join(entries)}"
+        )
+    text = entry if isinstance(entry, str) else pretty_json(entry)
+    if isinstance(entry, Mapping) and isinstance(entry.get("code"), str):
+        text = f"{entry.get('summary', name)}\n\n{entry['code']}"
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"topic": topic, "name": name, "entry": entry},
+        "isError": False,
+    }
+
+
 def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     configured = next(
         (tool for tool in contract.get("tools", []) if tool.get("name") == name),
@@ -289,6 +590,14 @@ def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) ->
     check_tool_arguments(configured, arguments)
     if name == "validate_policy_document":
         return _validation_result(arguments)
+    if name == "evaluate_policy":
+        return _evaluation_result(arguments)
+    if name == "fingerprint_policies":
+        return _fingerprint_result(arguments)
+    if name == "inspect_signed_policy":
+        return _inspection_result(arguments)
+    if name == "get_reference":
+        return _reference_result(contract, arguments)
     if name == "list_builtin_operators":
         names = OperatorRegistry().names
         return {

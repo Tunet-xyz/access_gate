@@ -41,6 +41,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the engine's `policy_set_id`, and whose `is_expired()` lets a running
   process notice a release that lapsed after it was loaded. Pins and hybrid
   signatures work as they do for a single policy.
+- MCP server: four tools that compute with the installed package.
+  `evaluate_policy` decides up to 32 synthetic requests against up to 16
+  `access_gate.policy.v1` documents with the real engine and reports each
+  effect, reason and deciding policy, with an optional expected effect per
+  request. `fingerprint_policies` returns each policy's fingerprint and the
+  ordered set's. `inspect_signed_policy` describes a signed policy or policy
+  set as declared, and never reports it as verified. `get_reference` returns
+  denial reasons and `assurance_failure` codes with their fixes, error modes,
+  the signed formats, quantum-readiness guidance, and six complete recipes.
+  A `reference` resource holds the same tables. The test suite runs every
+  recipe and checks the reason table against the source.
 - `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
   SessionArmor evidence contract (`session-armor.assurance/v1`,
   `session_assurance`) that `SessionAssurancePolicy` and the Django adapter

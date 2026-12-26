@@ -212,6 +212,22 @@ def valid_arguments(tool: dict[str, Any]) -> dict[str, object]:
     for name, spec in tool["inputSchema"].get("properties", {}).items():
         if name == "policy":
             arguments[name] = valid_policy()
+        elif name == "policies":
+            arguments[name] = [valid_policy()]
+        elif name == "requests":
+            arguments[name] = [{"subject": {"identifier": "user-1"}, "action": "document.read"}]
+        elif name == "document":
+            arguments[name] = json.dumps(
+                {
+                    "envelope_version": "access_gate.signed_policy.v1",
+                    "algorithm": "ed25519",
+                    "key_id": "key-1",
+                    "policy": valid_policy(),
+                    "signature": "AAAA",
+                }
+            )
+        elif tool["name"] == "get_reference" and name == "name":
+            arguments[name] = "session_too_old"
         elif "enum" in spec:
             arguments[name] = spec["enum"][0]
         elif spec.get("type") == "array":

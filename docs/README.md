@@ -11,7 +11,7 @@ Django adapter. These documents go further.
 | [Attribute-based access control](abac.md) | Condition outcomes, operators, grant and boundary policies, custom operators, and rollout |
 | [Customization](customization.md) | Identity and resource mapping, policies, decision strategies, audit sinks, and adapters |
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |
-| [MCP server](../mcp/README.md) | The local stdio server: methods, tools, limits, and boundaries |
+| [MCP server](../mcp/README.md) | The local stdio server: policy validation and evaluation, fingerprints, envelope inspection, reference tables, recipes, limits, and boundaries |
 
 ## Security
 

@@ -24,17 +24,36 @@
     "documentationUrl": "https://github.com/Tunet-xyz/access_gate/tree/main/mcp",
     "hostedEndpoint": null
   },
-  "instructions": "Use AccessGate to design and validate authorization policies, not to authenticate callers or infer permissions from unverified data. Prefer synthetic examples, preserve exact action and attribute matching, and require review before production rollout.",
+  "instructions": "Use AccessGate to design and validate authorization policies, not to authenticate callers or infer permissions from unverified data. Prefer synthetic examples, preserve exact action and attribute matching, and require review before production rollout. Test a drafted policy with evaluate_policy before proposing it, start code from get_reference recipes instead of writing it from memory, and look up a denial reason before suggesting a fix. Never ask for signing keys; inspect_signed_policy describes an envelope without verifying it.",
   "publicAccess": {
     "mcpEndpoint": "accessgate-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install AccessGate",
     "pythonApi": [
       "AuthorizationEngine",
+      "ErrorMode",
+      "Subject",
+      "Resource",
+      "AuthorizationRequest",
+      "Decision",
       "RolePolicy",
-      "AttributePolicy",
-      "TenantBoundaryPolicy",
       "OwnerPolicy",
-      "OperatorRegistry"
+      "TenantBoundaryPolicy",
+      "AuthenticatedPolicy",
+      "FunctionPolicy",
+      "SessionAssurancePolicy",
+      "AttributePolicy",
+      "OperatorRegistry",
+      "dumps_policy",
+      "loads_policy",
+      "policy_fingerprint",
+      "policy_set_fingerprint",
+      "dumps_signed_policy",
+      "loads_signed_policy",
+      "dumps_signed_policy_set",
+      "loads_signed_policy_set",
+      "PolicySetRelease",
+      "HybridPolicySigner",
+      "HybridPolicySignatureVerifier"
     ],
     "djangoAdapter": "pip install \"AccessGate[django]\"; from access_gate.adapters.django import DjangoAuthorizer",
     "cli": [
@@ -190,6 +209,31 @@
           "id": "rollout",
           "goal": "Prepare shadow evaluation, decision comparison, monitoring, rollback, and enforcement.",
           "approval": "required before enforcement"
+        },
+        {
+          "id": "test_policy",
+          "goal": "Decide synthetic requests against drafted policies with evaluate_policy and compare with the expected effects.",
+          "approval": "none; read-only, synthetic inputs only"
+        },
+        {
+          "id": "release_policies",
+          "goal": "Ship policies as a signed, numbered, expiring policy set and pin algorithms and keys at the reader.",
+          "approval": "required: key custody, the stored minimum sequence and expiry renewal are operational decisions"
+        },
+        {
+          "id": "post_quantum_migration",
+          "goal": "Move policy signatures to a hybrid classical and post-quantum signature.",
+          "approval": "required before retiring a key"
+        },
+        {
+          "id": "step_up_session",
+          "goal": "Require recent, bound SessionArmor evidence for sensitive actions with SessionAssurancePolicy.",
+          "approval": "security review of which actions step up"
+        },
+        {
+          "id": "explain_denial",
+          "goal": "Look up a denial reason or assurance_failure code and its fix with get_reference.",
+          "approval": "none; read-only"
         }
       ]
     },
@@ -221,6 +265,191 @@
           "redacted decision reasons",
           "synthetic MCP examples preferred"
         ]
+      }
+    },
+    {
+      "uri": "opensource://access_gate/reference",
+      "name": "reference",
+      "title": "Reference Tables And Recipes",
+      "description": "Denial reasons with fixes, error modes, signed policy formats, quantum readiness, and runnable recipes. The get_reference tool reads one entry.",
+      "mimeType": "application/json",
+      "data": {
+        "recipes": {
+          "rbac_with_tenant_boundary": {
+            "summary": "Role grant behind a tenant boundary. The boundary only denies; the role policy grants.",
+            "requires": "AccessGate",
+            "code": "from access_gate import (\n    AuthorizationEngine,\n    Resource,\n    RolePolicy,\n    Subject,\n    TenantBoundaryPolicy,\n)\n\nengine = AuthorizationEngine(\n    [\n        TenantBoundaryPolicy(actions={\"incident.read\"}),\n        RolePolicy({\"incident_manager\"}, actions={\"incident.read\"}),\n    ]\n)\n\nmanager = Subject(\n    \"user-42\",\n    roles=frozenset({\"incident_manager\"}),\n    attributes={\"tenant_id\": \"acme\"},\n)\nown_tenant = Resource(\"incident\", \"INC-123\", {\"tenant_id\": \"acme\"})\nother_tenant = Resource(\"incident\", \"INC-999\", {\"tenant_id\": \"globex\"})\n\nassert engine.authorize(manager, \"incident.read\", own_tenant).allowed\nassert not engine.authorize(manager, \"incident.read\", other_tenant).allowed\n# Default deny: an action no policy covers is refused.\nassert not engine.authorize(manager, \"incident.delete\", own_tenant).allowed\n"
+          },
+          "abac_policy_document": {
+            "summary": "Declarative ABAC policy, serialized to access_gate.policy.v1 and loaded back. A missing attribute never grants.",
+            "requires": "AccessGate",
+            "code": "from access_gate import (\n    AllOf,\n    AttributePolicy,\n    AuthorizationEngine,\n    ContextAttribute,\n    Resource,\n    ResourceAttribute,\n    Subject,\n    SubjectAttribute,\n    dumps_policy,\n    loads_policy,\n    policy_set_fingerprint,\n)\n\ndocument_access = AttributePolicy(\n    AllOf(\n        SubjectAttribute(\"department\").equals(ResourceAttribute(\"department\")),\n        SubjectAttribute(\"clearance\").greater_than_or_equal(ResourceAttribute(\"classification\")),\n        ContextAttribute(\"device.trusted\").equals(True),\n    ),\n    actions={\"document.read\"},\n    name=\"document_access\",\n)\n\n# Store or review the policy as JSON, then load it strictly.\nrestored = loads_policy(dumps_policy(document_access))\nengine = AuthorizationEngine([restored], policy_set_id=policy_set_fingerprint([restored]))\n\nanalyst = Subject(\"user-7\", attributes={\"department\": \"finance\", \"clearance\": 3})\nreport = Resource(\"document\", \"DOC-1\", {\"department\": \"finance\", \"classification\": 2})\n\nallowed = engine.authorize(\n    analyst, \"document.read\", report, context={\"device\": {\"trusted\": True}}\n)\nassert allowed.allowed\nassert allowed.metadata[\"policy_set_id\"].startswith(\"sha256:\")\n\n# The device attribute is missing: the condition is indeterminate, so nothing grants.\nassert not engine.authorize(analyst, \"document.read\", report).allowed\n"
+          },
+          "session_step_up": {
+            "summary": "Require fresh, recently established, IP-bound SessionArmor evidence for a sensitive action. The policy only denies; the role policy grants.",
+            "requires": "AccessGate (evidence comes from SessionArmor's request.session_assurance)",
+            "code": "import time\n\nfrom access_gate import (\n    SESSION_ASSURANCE_CONTEXT_KEY,\n    SESSION_ASSURANCE_SCHEMA,\n    AuthorizationEngine,\n    RolePolicy,\n    SessionAssurancePolicy,\n    Subject,\n)\n\nengine = AuthorizationEngine(\n    [\n        # Every action needs a trusted session verified in the last 30 seconds.\n        SessionAssurancePolicy(),\n        # Approving a payout also needs a sign-in in the last 15 minutes, bound to the IP.\n        SessionAssurancePolicy(\n            actions={\"payout.approve\"},\n            max_session_age=900,\n            required_binding_factors={\"ip\"},\n            name=\"payout_step_up\",\n        ),\n        RolePolicy({\"treasurer\"}, actions={\"payout.approve\", \"payout.read\"}),\n    ]\n)\n\nnow = time.time()\n\n\ndef evidence(established_seconds_ago: float) -> dict[str, object]:\n    # In Django this is request.session_assurance.to_authorization_context(); the\n    # adapter's default_context_resolver() puts it in the context for you.\n    return {\n        \"schema\": SESSION_ASSURANCE_SCHEMA,\n        \"status\": \"trusted\",\n        \"reason\": \"verified\",\n        \"subject_identifier\": \"user-42\",\n        \"session_identifier\": \"0\" * 64,\n        \"established_at\": now - established_seconds_ago,\n        \"verified_at\": now,\n        \"last_activity_at\": now,\n        \"binding_factors\": [\"ip\", \"user_agent\"],\n        \"claims_bound\": True,\n    }\n\n\ntreasurer = Subject(\"user-42\", roles=frozenset({\"treasurer\"}))\n\nrecent = engine.authorize(\n    treasurer, \"payout.approve\", context={SESSION_ASSURANCE_CONTEXT_KEY: evidence(60)}\n)\nassert recent.allowed\n\nold = engine.authorize(\n    treasurer, \"payout.approve\", context={SESSION_ASSURANCE_CONTEXT_KEY: evidence(3_600)}\n)\nassert not old.allowed\nassert old.metadata[\"assurance_failure\"] == \"session_too_old\"\n\n# The hour-old session may still read.\nassert engine.authorize(\n    treasurer, \"payout.read\", context={SESSION_ASSURANCE_CONTEXT_KEY: evidence(3_600)}\n).allowed\n"
+          },
+          "signed_policy_set_release": {
+            "summary": "Ship policies as a numbered, expiring, audience-bound release signed with Ed25519, and refuse a rollback.",
+            "requires": "AccessGate and the cryptography package (any maintained signature library or an HSM works)",
+            "code": "import time\nfrom dataclasses import dataclass\n\nfrom cryptography.exceptions import InvalidSignature\nfrom cryptography.hazmat.primitives.asymmetric import ed25519\n\nfrom access_gate import (\n    AttributePolicy,\n    AuthorizationEngine,\n    ContextAttribute,\n    PolicyIntegrityError,\n    dumps_signed_policy_set,\n    loads_signed_policy_set,\n)\n\n\n@dataclass\nclass Ed25519Signer:\n    key: ed25519.Ed25519PrivateKey\n    key_id: str\n    algorithm: str = \"ed25519\"\n\n    def sign(self, payload: bytes) -> bytes:\n        return self.key.sign(payload)\n\n\n@dataclass\nclass Ed25519Verifier:\n    keys: dict[str, ed25519.Ed25519PublicKey]\n\n    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:\n        public_key = self.keys.get(key_id)\n        if algorithm != \"ed25519\" or public_key is None:\n            return False\n        try:\n            public_key.verify(signature, payload)\n        except InvalidSignature:\n            return False\n        return True\n\n\ndef policy(name: str) -> AttributePolicy:\n    return AttributePolicy(\n        ContextAttribute(\"device.trusted\").equals(True), actions={\"document.read\"}, name=name\n    )\n\n\n# Release pipeline: the private key lives in the pipeline's key store, not the application.\nprivate_key = ed25519.Ed25519PrivateKey.generate()\nsigner = Ed25519Signer(private_key, \"policy-2026\")\nissued = int(time.time())\nrelease_41 = dumps_signed_policy_set([policy(\"v41\")], signer, sequence=41, audience=\"prod\")\nrelease_42 = dumps_signed_policy_set(\n    [policy(\"v42\")], signer, sequence=42, expires_at=issued + 30 * 86_400, audience=\"prod\"\n)\n\n# Application: trusts the public key only, and remembers the last sequence it accepted\n# somewhere the policy file's writer cannot change (a database row, a secret manager).\nverifier = Ed25519Verifier({\"policy-2026\": private_key.public_key()})\nlast_accepted_sequence = 41\n\nrelease = loads_signed_policy_set(\n    release_42,\n    verifier,\n    minimum_sequence=last_accepted_sequence,\n    audience=\"prod\",\n    algorithms={\"ed25519\"},\n    key_ids={\"policy-2026\"},\n)\nengine = AuthorizationEngine(release.policies, policy_set_id=release.fingerprint)\nlast_accepted_sequence = release.sequence\nassert engine.policy_set_id == release.fingerprint\n\n# Putting the genuine older release back is refused.\ntry:\n    loads_signed_policy_set(\n        release_41, verifier, minimum_sequence=last_accepted_sequence, audience=\"prod\"\n    )\nexcept PolicyIntegrityError as error:\n    assert \"older than the minimum accepted sequence\" in str(error)\nelse:\n    raise AssertionError(\"the rollback was accepted\")\n"
+          },
+          "hybrid_post_quantum_signing": {
+            "summary": "Sign a policy with Ed25519 and ML-DSA-65 together. Both must verify, so the envelope survives a break of either.",
+            "requires": "AccessGate and cryptography 51 or later with ML-DSA support (or an HSM)",
+            "code": "from dataclasses import dataclass\nfrom typing import Any\n\nfrom cryptography.exceptions import InvalidSignature\nfrom cryptography.hazmat.primitives.asymmetric import ed25519, mldsa\n\nfrom access_gate import (\n    AttributePolicy,\n    ContextAttribute,\n    HybridPolicySignatureVerifier,\n    HybridPolicySigner,\n    dumps_signed_policy,\n    loads_signed_policy,\n)\n\n\n@dataclass\nclass KeySigner:\n    key: Any\n    key_id: str\n    algorithm: str\n\n    def sign(self, payload: bytes) -> bytes:\n        return bytes(self.key.sign(payload))\n\n\n@dataclass\nclass KeyVerifier:\n    keys: dict[str, Any]\n\n    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:\n        # The hybrid verifier fixes the algorithm for each component.\n        public_key = self.keys.get(key_id)\n        if public_key is None:\n            return False\n        try:\n            public_key.verify(signature, payload)\n        except InvalidSignature:\n            return False\n        return True\n\n\nclassical = ed25519.Ed25519PrivateKey.generate()\npost_quantum = mldsa.MLDSA65PrivateKey.generate()\n\nsigner = HybridPolicySigner(\n    [\n        KeySigner(classical, \"policy-2026-ed25519\", \"ed25519\"),\n        KeySigner(post_quantum, \"policy-2026-ml-dsa-65\", \"ml-dsa-65\"),\n    ]\n)\npolicy = AttributePolicy(\n    ContextAttribute(\"device.trusted\").equals(True), actions={\"document.read\"}, name=\"trusted_device\"\n)\ndocument = dumps_signed_policy(policy, signer)\n\nverifier = HybridPolicySignatureVerifier(\n    {\n        \"ed25519\": KeyVerifier({\"policy-2026-ed25519\": classical.public_key()}),\n        \"ml-dsa-65\": KeyVerifier({\"policy-2026-ml-dsa-65\": post_quantum.public_key()}),\n    }\n)\n# Pin the hybrid name: a classical-only envelope is refused before any key is consulted.\nrestored = loads_signed_policy(document, verifier, algorithms={verifier.algorithm})\nassert verifier.algorithm == \"ed25519+ml-dsa-65\"\nassert restored.to_dict() == policy.to_dict()\n"
+          },
+          "django_view_authorization": {
+            "summary": "Guard Django views with DjangoAuthorizer: a decorator for the action, check() for the object.",
+            "requires": "AccessGate[django]",
+            "code": "from django.core.exceptions import PermissionDenied\n\nfrom access_gate import (\n    AuthorizationEngine,\n    OwnerPolicy,\n    Resource,\n    RolePolicy,\n    SessionAssurancePolicy,\n)\nfrom access_gate.adapters.django import DjangoAuthorizer\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # With SessionArmor installed: deny unless the session is trusted and fresh.\n            SessionAssurancePolicy(),\n            RolePolicy({\"admin\"}, actions={\"users.list\"}),\n            OwnerPolicy(actions={\"invoice.update\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"users.list\")\ndef user_list(request):\n    ...\n\n\ndef invoice_update(request, invoice):\n    resource = Resource(\"invoice\", str(invoice.pk), {\"owner_id\": str(invoice.owner_id)})\n    decision = authorizer.check(request, \"invoice.update\", resource=resource)\n    # Test .allowed: a Decision object is truthy even when it denies.\n    if not decision.allowed:\n        raise PermissionDenied\n    ...\n"
+          }
+        },
+        "denial-reasons": {
+          "The subject lacks a required role.": {
+            "policy": "RolePolicy",
+            "meaning": "No role of the subject is in the policy's role set. RolePolicy abstains instead when the action is not one of its actions.",
+            "fix": "Map the verified role claim into Subject.roles in the subject resolver; roles match exactly, including case."
+          },
+          "The subject does not own the resource.": {
+            "policy": "OwnerPolicy",
+            "meaning": "The resource's owner attribute is missing or differs from the subject identifier.",
+            "fix": "Put the owner identifier, as a string equal to Subject.identifier, in the resource attributes the policy reads."
+          },
+          "Tenant scope is missing.": {
+            "policy": "TenantBoundaryPolicy",
+            "meaning": "The subject or the resource carries no tenant attribute. The boundary fails closed.",
+            "fix": "Resolve tenant_id for both from an authoritative source; do not default it."
+          },
+          "Tenant scope is invalid.": {
+            "policy": "TenantBoundaryPolicy",
+            "meaning": "A tenant attribute is not a non-empty string.",
+            "fix": "Normalize tenant identifiers to strings in the resolvers."
+          },
+          "Cross-tenant access is forbidden.": {
+            "policy": "TenantBoundaryPolicy",
+            "meaning": "Subject and resource tenants differ. Deny-overrides makes this final whatever else allows.",
+            "fix": "Expected for cross-tenant requests. For a support role, model it explicitly rather than weakening the boundary."
+          },
+          "Authentication is required.": {
+            "policy": "AuthenticatedPolicy",
+            "meaning": "Subject.authenticated is False.",
+            "fix": "Build the Subject only from a verified identity."
+          },
+          "unauthenticated_subject": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The subject is not authenticated, so no session can vouch for it.",
+            "fix": "Sign the user in before the protected action."
+          },
+          "missing": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "No evidence under the context key (default session_assurance).",
+            "fix": "Run SessionArmor's SessionSecurityMiddleware before the view and use default_context_resolver(), or pass request.session_assurance.to_authorization_context() in the context."
+          },
+          "unsupported_schema": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence is not a mapping with schema session-armor.assurance/v1.",
+            "fix": "Pass the evidence unchanged; upgrade whichever side is older."
+          },
+          "untrusted": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence status is not trusted: SessionArmor did not verify this session on this request (exempt path, unauthenticated, terminated).",
+            "fix": "Do not exempt the path from SessionSecurityMiddleware; read the evidence reason."
+          },
+          "subject_mismatch": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence names a different subject than the request's Subject.identifier.",
+            "fix": "Resolve the subject from the same attribute SessionArmor uses: user.sub, then pk, then id."
+          },
+          "missing_session_identifier": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "Trusted evidence carries no session identifier.",
+            "fix": "Use evidence produced by SessionArmor, not a hand-built record."
+          },
+          "invalid_verification_time": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "A timestamp is missing, not a finite number, or negative.",
+            "fix": "Pass the evidence unchanged."
+          },
+          "invalid_session_timeline": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "established_at, last_activity_at and verified_at are out of order.",
+            "fix": "Pass the evidence unchanged; check the hosts' clocks."
+          },
+          "future_verification": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "verified_at is later than now plus clock_skew.",
+            "fix": "Synchronize clocks between the hosts that verify sessions and those that authorize."
+          },
+          "stale_verification": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The session was verified longer ago than max_verification_age (default 30 seconds).",
+            "fix": "Authorize in the request SessionArmor verified; do not cache evidence across requests or queue it for later."
+          },
+          "session_too_old": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The session was established longer ago than max_session_age.",
+            "fix": "Ask the user to sign in again (step-up), then call SessionArmor's establish()."
+          },
+          "binding_required": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence names no continuity factor and require_binding is True.",
+            "fix": "Keep SESSION_ARMOR_BIND_IP or SESSION_ARMOR_BIND_USER_AGENT on, or add factors in get_fingerprint_factors()."
+          },
+          "binding_factor_required": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "A factor in required_binding_factors is not among the evidence's factors.",
+            "fix": "Bind the session to that factor in SessionArmor, or require only factors the deployment provides."
+          },
+          "claim_binding_required": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "claims_bound is False and require_claim_binding is True.",
+            "fix": "Leave SESSION_ARMOR_DETECT_CLAIM_DRIFT on."
+          }
+        },
+        "error-modes": {
+          "deny": "ErrorMode.DENY (default for policies): a policy that raises or returns an invalid value becomes a denial. Use this for anything security-relevant.",
+          "raise": "ErrorMode.RAISE: the exception propagates to the caller. Use it in tests and where a 500 is safer than a decision.",
+          "ignore": "ErrorMode.IGNORE: the failing policy is skipped and the rest decide; the final decision's metadata lists it under ignored_policy_errors. Never choose it for a boundary or deny policy: skipping one grants what it would have refused."
+        },
+        "signed-policies": {
+          "single_policy_envelope": {
+            "version": "access_gate.signed_policy.v1",
+            "write": "dumps_signed_policy(policy, signer)",
+            "read": "loads_signed_policy(document, verifier, algorithms={...}, key_ids={...})",
+            "protects": "envelope version, canonicalization, key_id, algorithm, the whole policy",
+            "doesNotProtect": "freshness: an older signed policy can be put back"
+          },
+          "policy_set_release": {
+            "version": "access_gate.signed_policy_set.v1",
+            "write": "dumps_signed_policy_set(policies, signer, sequence=N, expires_at=..., audience=...)",
+            "read": "loads_signed_policy_set(document, verifier, minimum_sequence=last_accepted, audience=..., algorithms={...}, key_ids={...}) -> PolicySetRelease",
+            "protects": "everything a single envelope does, plus policy order, sequence, issued_at, expires_at and audience",
+            "refuses": [
+              "sequence below minimum_sequence",
+              "issued_at later than now + clock_skew",
+              "expires_at earlier than now - clock_skew",
+              "audience different from the reader's, including one side having none"
+            ],
+            "hostMustDo": "keep the last accepted sequence where the policy file's writer cannot change it"
+          },
+          "pinning": "Pass algorithms and key_ids to the loader. An envelope naming anything else is refused before the verifier is called, so a verifier that dispatches on the envelope's fields cannot be steered to a weaker algorithm or another key.",
+          "limits": {
+            "signatureBytes": 65536,
+            "policiesPerSet": 256,
+            "clockSkewSecondsMax": 300,
+            "hybridComponents": "2 to 4"
+          }
+        },
+        "quantum-readiness": {
+          "what_is_exposed": "Only the signature on a signed policy envelope, and only when the caller's signer uses RSA, ECDSA or Ed25519. Fingerprints are SHA-256 and AccessGate has no other public-key cryptography.",
+          "what_to_do": "Sign with HybridPolicySigner (a classical algorithm and ML-DSA or SLH-DSA), verify with HybridPolicySignatureVerifier, pin algorithms to the hybrid name, re-sign the policies in use, then stop trusting the classical-only key.",
+          "why_hybrid": "Every component must verify, so the envelope stays unforgeable while any one algorithm does: the classical one covers a flaw in a young post-quantum scheme, the post-quantum one covers a quantum computer.",
+          "sizes": "ML-DSA signatures are up to 4,627 bytes and SLH-DSA up to 49,856; the 65,536-byte limit fits either next to a classical signature.",
+          "not_provided": "AccessGate implements no algorithm and holds no key. Take ML-DSA or SLH-DSA from a maintained cryptography library or an HSM.",
+          "recipe": "hybrid_post_quantum_signing"
+        }
       }
     }
   ],
@@ -313,6 +542,112 @@
         },
         "required": [
           "policy"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "evaluate_policy",
+      "title": "Evaluate Policies Against Synthetic Requests",
+      "description": "Decide up to 32 synthetic requests against up to 16 access_gate.policy.v1 documents with the real engine (default deny) and report each effect, reason and deciding policy. Give each request an expect of allow or deny to use it as a test. Use invented identifiers and attributes only.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "policies": {
+            "type": "array",
+            "description": "Policy objects or JSON strings, in evaluation order."
+          },
+          "requests": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Each: {subject: {identifier, authenticated?, roles?, attributes?}, action, resource?: {kind, identifier?, attributes?}, context?, action_attributes?, expect?: allow|deny}."
+          }
+        },
+        "required": [
+          "policies",
+          "requests"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "fingerprint_policies",
+      "title": "Fingerprint Policies",
+      "description": "Return the SHA-256 fingerprint of each policy and of the ordered policy set, the value to pass as the engine's policy_set_id and to compare across deployments.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "policies": {
+            "type": "array",
+            "description": "Policy objects or JSON strings, in evaluation order."
+          }
+        },
+        "required": [
+          "policies"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "inspect_signed_policy",
+      "title": "Inspect A Signed Policy Envelope",
+      "description": "Describe the declared fields of a signed policy or signed policy set: kind, algorithm, key identifier, hybrid components, sequence, dates, audience and policy names. Nothing is verified; the tool holds no keys and says so in its result.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "document": {
+            "type": "string",
+            "description": "The signed envelope JSON text."
+          }
+        },
+        "required": [
+          "document"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "get_reference",
+      "title": "Look Up Reference Entries And Recipes",
+      "description": "Return one reference topic, or one named entry of it: runnable recipes, denial reasons with their fixes, error modes, signed policy formats, and quantum readiness. Call it without name to list a topic's entries.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": [
+              "denial-reasons",
+              "error-modes",
+              "quantum-readiness",
+              "recipes",
+              "signed-policies"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "An entry name from the topic, such as a recipe name."
+          }
+        },
+        "required": [
+          "topic"
         ]
       },
       "annotations": {
@@ -432,6 +767,9 @@
     "No operator uses arbitrary eval or implicit string substring membership.",
     "Missing data and operator failures cannot be negated into access.",
     "MCP tools do not require production identity or resource data.",
-    "Rollout guidance includes shadow evaluation, monitoring, rollback, and human approval."
+    "Rollout guidance includes shadow evaluation, monitoring, rollback, and human approval.",
+    "Drafted policies can be decided against synthetic requests before review.",
+    "Every recipe the server returns runs against the installed package.",
+    "Signed policy inspection never reports an envelope as verified."
   ]
 }
