@@ -93,6 +93,7 @@ class AuthorizationEngine:
 
     def decide(self, request: AuthorizationRequest) -> Decision:
         decisions: list[Decision] = []
+        ignored: list[str] = []
         for policy in self._policies_for_action(request.action):
             try:
                 decision = policy.evaluate(request)
@@ -110,6 +111,8 @@ class AuthorizationEngine:
                             metadata={"error_type": type(error).__name__},
                         )
                     )
+                else:
+                    ignored.append(str(getattr(policy, "name", type(policy).__name__)))
                 continue
             if decision is not None:
                 decisions.append(decision)
@@ -132,7 +135,7 @@ class AuthorizationEngine:
                 policy="access_gate.strategy",
                 metadata={"error_type": type(error).__name__},
             )
-        return self._record(request, self._annotate(final))
+        return self._record(request, self._annotate(final, ignored_policy_errors=ignored))
 
     def decide_many(self, requests: Iterable[AuthorizationRequest]) -> tuple[Decision, ...]:
         """Evaluate a batch while preserving request order and audit behavior."""
@@ -209,11 +212,19 @@ class AuthorizationEngine:
                 )
         return decision
 
-    def _annotate(self, decision: Decision) -> Decision:
-        if self._policy_set_id is None:
+    def _annotate(
+        self, decision: Decision, *, ignored_policy_errors: Iterable[str] = ()
+    ) -> Decision:
+        ignored = tuple(ignored_policy_errors)
+        if self._policy_set_id is None and not ignored:
             return decision
         metadata = dict(decision.metadata)
-        metadata["policy_set_id"] = self._policy_set_id
+        if ignored:
+            # ErrorMode.IGNORE drops a failed policy from the decision, never
+            # from its record: the audit sink sees which policies did not run.
+            metadata["ignored_policy_errors"] = ignored
+        if self._policy_set_id is not None:
+            metadata["policy_set_id"] = self._policy_set_id
         return Decision(decision.effect, decision.reason, decision.policy, metadata)
 
     @staticmethod

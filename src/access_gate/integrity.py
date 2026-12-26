@@ -7,7 +7,7 @@ import binascii
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from inspect import isawaitable
 from typing import Protocol, cast
 
@@ -176,16 +176,46 @@ def _decode_signature(value: object) -> bytes:
     return signature
 
 
+def _accepted_identifiers(
+    values: Collection[str] | None, *, field_name: str, max_length: int
+) -> frozenset[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, str | bytes) or not isinstance(values, Collection):
+        raise TypeError(f"{field_name} must be a collection of identifiers, not a string.")
+    accepted = frozenset(values)
+    if not accepted:
+        # An empty allowlist would read as "no restriction" to a hurried reviewer.
+        raise ValueError(f"{field_name} must name at least one identifier, or be None.")
+    for value in accepted:
+        _validated_identifier(value, field_name=field_name, max_length=max_length)
+    return accepted
+
+
 def loads_signed_policy(
     document: str,
     verifier: PolicySignatureVerifier,
     *,
     operators: OperatorRegistry | None = None,
+    algorithms: Collection[str] | None = None,
+    key_ids: Collection[str] | None = None,
 ) -> AttributePolicy:
-    """Verify a signed envelope before constructing its policy."""
+    """Verify a signed envelope before constructing its policy.
+
+    The envelope's ``algorithm`` and ``key_id`` are read before anything is
+    verified, so they are chosen by whoever wrote the document. Pass
+    ``algorithms`` (and ``key_ids``) to pin what this deployment signs with: an
+    envelope naming anything else is refused before the verifier is called,
+    which keeps a verifier that dispatches on those fields from being steered
+    to a weaker algorithm or an unexpected key.
+    """
 
     if not isinstance(document, str):
         raise TypeError("signed policy document must be a string.")
+    accepted_algorithms = _accepted_identifiers(
+        algorithms, field_name="algorithms", max_length=128
+    )
+    accepted_key_ids = _accepted_identifiers(key_ids, field_name="key_ids", max_length=512)
     if len(document) > MAX_SIGNED_POLICY_DOCUMENT_CHARS:
         raise PolicyIntegrityError("The signed policy document exceeds the size limit.")
     try:
@@ -215,6 +245,10 @@ def loads_signed_policy(
         raise PolicyIntegrityError("The signed policy canonicalization is unsupported.")
     key_id = _validated_identifier(envelope["key_id"], field_name="key_id", max_length=512)
     algorithm = _validated_identifier(envelope["algorithm"], field_name="algorithm", max_length=128)
+    if accepted_algorithms is not None and algorithm not in accepted_algorithms:
+        raise PolicyIntegrityError("The signed policy algorithm is not accepted.")
+    if accepted_key_ids is not None and key_id not in accepted_key_ids:
+        raise PolicyIntegrityError("The signed policy key is not accepted.")
     raw_policy = envelope["policy"]
     if not isinstance(raw_policy, Mapping) or not all(isinstance(key, str) for key in raw_policy):
         raise PolicyIntegrityError("policy must be an object.")

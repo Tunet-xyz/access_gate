@@ -236,6 +236,52 @@ def test_ignore_modes_are_explicit_and_audit_raise_is_supported() -> None:
         ).decide(request())
 
 
+def test_an_ignored_policy_failure_is_named_in_the_audited_decision() -> None:
+    recorded: list[Decision] = []
+
+    class Sink:
+        def record(self, value: AuthorizationRequest, decision: Decision) -> None:
+            del value
+            recorded.append(decision)
+
+    boundary = FunctionPolicy("tenant_boundary", lambda value: 1 / 0)
+    flaky = FunctionPolicy("flaky", lambda value: [].pop())
+    allow = FunctionPolicy(
+        "allow", lambda value: Decision.allow("Allowed.", policy="allow", metadata={"k": 1})
+    )
+
+    decision = AuthorizationEngine(
+        [boundary, allow, flaky],
+        policy_error_mode=ErrorMode.IGNORE,
+        policy_set_id="set-1",
+        audit_sink=Sink(),
+    ).decide(request())
+
+    assert decision.allowed
+    assert decision.policy == "allow"
+    assert decision.metadata == {
+        "k": 1,
+        "ignored_policy_errors": ("tenant_boundary", "flaky"),
+        "policy_set_id": "set-1",
+    }
+    assert recorded == [decision]
+
+    # Nothing is added when every policy ran, or when failures deny.
+    clean = AuthorizationEngine([allow], policy_error_mode=ErrorMode.IGNORE).decide(request())
+    assert clean.metadata == {"k": 1}
+    denied = AuthorizationEngine([boundary, allow]).decide(request())
+    assert "ignored_policy_errors" not in denied.metadata
+
+
+def test_an_ignored_failure_is_named_on_the_default_denial_too() -> None:
+    broken = FunctionPolicy("broken", lambda value: 1 / 0)
+    decision = AuthorizationEngine([broken], policy_error_mode=ErrorMode.IGNORE).decide(request())
+
+    assert not decision.allowed
+    assert decision.policy == "access_gate.default_deny"
+    assert decision.metadata == {"ignored_policy_errors": ("broken",)}
+
+
 def test_remaining_error_mode_types_are_validated() -> None:
     with pytest.raises(TypeError, match="strategy_error_mode"):
         AuthorizationEngine([], strategy_error_mode="deny")  # type: ignore[arg-type]

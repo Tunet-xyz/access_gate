@@ -173,7 +173,10 @@ engine = AuthorizationEngine([document_access], policy_set_id=policy_set_id)
 
 `dumps_signed_policy()` and `loads_signed_policy()` accept application-supplied
 signer/verifier protocols. AccessGate deliberately does not choose algorithms,
-store keys, or implement a trust store. See
+store keys, or implement a trust store. Pin what the deployment signs with,
+`loads_signed_policy(document, verifier, algorithms={"ed25519"}, key_ids={...})`,
+so an envelope naming another algorithm or key is refused before the verifier
+runs. See
 [policy format guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md).
 
 See the [ABAC guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md) for the full data model, operator semantics,
@@ -285,7 +288,22 @@ package dependency. Missing, stale, malformed, future-dated, unbound, or
 subject-mismatched evidence denies; valid evidence never grants by itself.
 
 By default the policy also requires continuity and claim binding in the
-evidence (`require_binding=True`, `require_claim_binding=True`). See
+evidence (`require_binding=True`, `require_claim_binding=True`). For sensitive
+actions, `max_session_age` (seconds since the session was established) requires
+a recent sign-in, and `required_binding_factors` names factors the session must
+be bound to:
+
+```python
+SessionAssurancePolicy(
+    actions={"records.export"},
+    max_session_age=900,
+    required_binding_factors={"ip"},
+    name="session_assurance.export",
+)
+```
+
+`SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
+evidence contract the two libraries share. See
 SessionArmor's [AccessGate integration guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md).
 
 ## MCP server

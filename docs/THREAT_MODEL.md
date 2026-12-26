@@ -31,7 +31,9 @@ extension failures, abstention, and ambiguous results must not create access.
 | Missing, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
 | Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, rollback prevention, approval and distribution |
-| Policy or audit extension raises or returns an invalid value | Fail-closed error modes and result validation | Do not select permissive modes for security-critical extensions |
+| Signature algorithm or key confusion | `loads_signed_policy(algorithms=..., key_ids=...)` refuses an unpinned algorithm or key before the verifier runs | Pin both, and keep the verifier's own trust store strict |
+| Policy or audit extension raises or returns an invalid value | Fail-closed error modes and result validation; a failure ignored under `ErrorMode.IGNORE` is named in the audited decision | Do not select permissive modes for security-critical extensions |
+| Live but weak or old session reaches a sensitive action | `SessionAssurancePolicy` freshness, subject match, `max_session_age` and `required_binding_factors` | Configure them per action; SessionArmor must bind sessions at login |
 | Policy literals or supplied values leak through diagnostics | Safe reasons, immutable metadata, policy-document redaction by default | Audit access control, retention, and application-provided reason hygiene |
 | Resource exhaustion through policy JSON or collections | Document, depth, node, action, message, collection and comparison bounds | Transport limits, process limits, rate limiting and capacity planning |
 | Arbitrary code execution through policy expressions | Declarative operators, mapping-only traversal, no `eval` | Custom operators remain trusted code and require review |

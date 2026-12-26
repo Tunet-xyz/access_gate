@@ -18,7 +18,11 @@ Signed envelopes protect the envelope version, canonicalization identifier,
 key identifier, declared algorithm, and complete policy. AccessGate owns no keys
 and chooses no algorithm. A caller-supplied synchronous verifier must validate
 the declared algorithm and key against an allowlisted trust store; returning
-anything except exact `True` rejects the policy. Apply freshness, activation,
+anything except exact `True` rejects the policy. The declared algorithm and key
+identifier are read from the document before anything is verified, so pass
+`algorithms` and `key_ids` to `loads_signed_policy()` as well: an envelope
+naming a value outside them is refused before the verifier is called, whatever
+the verifier would have answered. Apply freshness, activation,
 revocation, and rollback rules outside the envelope.
 
 Future formats require a new schema identifier, threat-model update, schema and

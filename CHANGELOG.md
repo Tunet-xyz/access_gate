@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SessionAssurancePolicy(max_session_age=...)` denies with `session_too_old`
+  when the session was established longer ago than the given number of
+  seconds, however recently it was verified, for actions that need a recent
+  sign-in. `SessionAssurancePolicy(required_binding_factors=...)` denies with
+  `binding_factor_required` unless the evidence names every listed continuity
+  factor, and applies even with `require_binding=False`. Both are off by
+  default.
+- `loads_signed_policy(..., algorithms=..., key_ids=...)` pins the algorithms
+  and key identifiers a deployment signs with. An envelope that names anything
+  else is refused before the verifier is called, so a verifier that dispatches
+  on the envelope's own `algorithm` or `key_id` cannot be steered to a weaker
+  algorithm or an unexpected key. Left out, both behave as before.
+- `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
+  SessionArmor evidence contract (`session-armor.assurance/v1`,
+  `session_assurance`) that `SessionAssurancePolicy` and the Django adapter
+  previously spelled out as separate literals.
+
+### Security
+
+- With `policy_error_mode=ErrorMode.IGNORE`, a policy that raised or returned
+  an invalid value was dropped from the decision without a trace, so a failed
+  deny boundary was invisible to the audit sink. The final decision's metadata
+  now lists those policies' names under `ignored_policy_errors`; the effect of
+  the decision is unchanged, and nothing is added when every policy ran.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

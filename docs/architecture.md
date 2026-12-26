@@ -42,7 +42,10 @@ With the default configuration, a policy exception becomes an explicit denial,
 no matching policy becomes a denial, and an audit failure replaces the result
 with a denial. `ErrorMode.RAISE` is available when the host application owns
 exception-to-denial handling. `ErrorMode.IGNORE` is explicit and should be used
-only when the associated extension is genuinely non-security-critical.
+only when the associated extension is genuinely non-security-critical. A policy
+failure ignored this way is still recorded: the final decision's metadata lists
+the policy names under `ignored_policy_errors`, so the audit sink sees which
+policies did not take part.
 
 Decision-strategy exceptions also deny by default. They may be raised to the
 host with `strategy_error_mode=ErrorMode.RAISE`; ignoring a missing final

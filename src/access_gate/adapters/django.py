@@ -13,9 +13,9 @@ from django.core.exceptions import PermissionDenied
 from django.http import Http404, HttpRequest
 
 from ..engine import AuthorizationEngine, ErrorMode
+from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..types import AuthorizationRequest, Decision, Resource, Subject
 
-_SESSION_ASSURANCE_CONTEXT_KEY = "session_assurance"
 _RESOLVER_POLICY = "access_gate.resolver"
 # Deliberate Django responses raised by a resolver are not resolver failures.
 _DJANGO_RESPONSES = (Http404, PermissionDenied)
@@ -79,11 +79,11 @@ def default_context_resolver(request: HttpRequest) -> Mapping[str, object]:
         try:
             serialized = serializer()
             if isinstance(serialized, Mapping):
-                context[_SESSION_ASSURANCE_CONTEXT_KEY] = dict(serialized)
+                context[SESSION_ASSURANCE_CONTEXT_KEY] = dict(serialized)
             else:
-                context[_SESSION_ASSURANCE_CONTEXT_KEY] = {"schema": "invalid"}
+                context[SESSION_ASSURANCE_CONTEXT_KEY] = {"schema": "invalid"}
         except Exception:
-            context[_SESSION_ASSURANCE_CONTEXT_KEY] = {"schema": "invalid"}
+            context[SESSION_ASSURANCE_CONTEXT_KEY] = {"schema": "invalid"}
     return context
 
 

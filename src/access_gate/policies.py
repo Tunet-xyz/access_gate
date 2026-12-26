@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import cast
 
 from .types import AuthorizationRequest, Decision
 
@@ -19,6 +20,13 @@ class MissEffect(str, Enum):
 
 
 _MAX_CONFIGURED_NAMES = 4_096
+# The interoperability contract SessionArmor publishes as ASSURANCE_SCHEMA and
+# ASSURANCE_CONTEXT_KEY; AccessGate has no dependency on SessionArmor.
+SESSION_ASSURANCE_SCHEMA = "session-armor.assurance/v1"
+SESSION_ASSURANCE_CONTEXT_KEY = "session_assurance"
+_MAX_BINDING_FACTORS = 32
+_MAX_BINDING_FACTOR_LENGTH = 64
+_MAX_SESSION_AGE = 31_536_000
 
 
 def _assurance_timestamp(value: object) -> float | None:
@@ -260,6 +268,12 @@ class SessionAssurancePolicy:
     This is a boundary policy: on success it abstains so application policies
     remain responsible for granting access. No dependency on SessionArmor is
     required; the versioned interoperability record travels in request context.
+
+    ``max_session_age`` (seconds) also denies a session established longer ago,
+    however recently it was verified: use it on sensitive actions that need a
+    recent sign-in. ``required_binding_factors`` names continuity factors the
+    session must be bound to (for example ``{"ip"}`` or a custom ``"mtls"``);
+    without it any one factor satisfies ``require_binding``.
     """
 
     actions: frozenset[str] | None
@@ -268,6 +282,8 @@ class SessionAssurancePolicy:
     clock_skew: int
     require_binding: bool
     require_claim_binding: bool
+    max_session_age: int | None
+    required_binding_factors: frozenset[str]
     name: str
     clock: Callable[[], float]
 
@@ -275,11 +291,13 @@ class SessionAssurancePolicy:
         self,
         *,
         actions: Collection[str] | None = None,
-        context_key: str = "session_assurance",
+        context_key: str = SESSION_ASSURANCE_CONTEXT_KEY,
         max_verification_age: int = 30,
         clock_skew: int = 5,
         require_binding: bool = True,
         require_claim_binding: bool = True,
+        max_session_age: int | None = None,
+        required_binding_factors: Collection[str] = (),
         name: str = "session_assurance",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -298,6 +316,20 @@ class SessionAssurancePolicy:
                 raise ValueError(f"{field_name} is outside its secure range.")
         if not isinstance(require_binding, bool) or not isinstance(require_claim_binding, bool):
             raise TypeError("session assurance requirements must be booleans.")
+        if max_session_age is not None and (
+            isinstance(max_session_age, bool)
+            or not isinstance(max_session_age, int)
+            or not 1 <= max_session_age <= _MAX_SESSION_AGE
+        ):
+            raise ValueError("max_session_age is outside its secure range.")
+        required_factors = _names(
+            required_binding_factors, field_name="required_binding_factors", allow_empty=True
+        )
+        if len(required_factors) > _MAX_BINDING_FACTORS or any(
+            len(factor) > _MAX_BINDING_FACTOR_LENGTH for factor in required_factors
+        ):
+            # Evidence never names more or longer factors, so these could never match.
+            raise ValueError("required_binding_factors exceeds what evidence can name.")
         if not callable(clock):
             raise TypeError("clock must be callable.")
         object.__setattr__(self, "context_key", context_key)
@@ -305,6 +337,8 @@ class SessionAssurancePolicy:
         object.__setattr__(self, "clock_skew", clock_skew)
         object.__setattr__(self, "require_binding", require_binding)
         object.__setattr__(self, "require_claim_binding", require_claim_binding)
+        object.__setattr__(self, "max_session_age", max_session_age)
+        object.__setattr__(self, "required_binding_factors", required_factors)
         object.__setattr__(self, "name", _policy_name(name))
         object.__setattr__(self, "clock", clock)
 
@@ -316,7 +350,7 @@ class SessionAssurancePolicy:
         evidence = request.context.get(self.context_key)
         if not isinstance(evidence, Mapping):
             return self._deny("missing")
-        if evidence.get("schema") != "session-armor.assurance/v1":
+        if evidence.get("schema") != SESSION_ASSURANCE_SCHEMA:
             return self._deny("unsupported_schema")
         if evidence.get("status") != "trusted":
             return self._deny("untrusted")
@@ -353,17 +387,25 @@ class SessionAssurancePolicy:
             return self._deny("future_verification")
         if age > self.max_verification_age:
             return self._deny("stale_verification")
+        if self.max_session_age is not None and now - established > self.max_session_age:
+            # Fresh verification does not make an old sign-in recent.
+            return self._deny("session_too_old")
         factors = evidence.get("binding_factors")
-        if self.require_binding and (
+        if (self.require_binding or self.required_binding_factors) and (
             not isinstance(factors, tuple | list)
             or not factors
-            or len(factors) > 32
+            or len(factors) > _MAX_BINDING_FACTORS
             or not all(
-                isinstance(value, str) and value and len(value) <= 64 for value in factors
+                isinstance(value, str) and value and len(value) <= _MAX_BINDING_FACTOR_LENGTH
+                for value in factors
             )
             or len(set(factors)) != len(factors)
         ):
             return self._deny("binding_required")
+        if self.required_binding_factors and not self.required_binding_factors <= frozenset(
+            cast(Collection[str], factors)  # validated above whenever a factor is required
+        ):
+            return self._deny("binding_factor_required")
         if self.require_claim_binding and evidence.get("claims_bound") is not True:
             return self._deny("claim_binding_required")
         return None

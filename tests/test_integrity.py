@@ -102,6 +102,65 @@ def test_signed_policy_verifies_before_it_is_constructed() -> None:
     assert restored.to_dict() == policy().to_dict()
 
 
+class RecordingVerifier:
+    """Accepts anything, like a verifier that dispatches on the envelope's fields."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+        del payload, signature
+        self.calls.append((key_id, algorithm))
+        return True
+
+
+def test_pinned_algorithms_and_keys_are_refused_before_the_verifier_runs() -> None:
+    weak = dumps_signed_policy(policy(), HmacSigner(b"secret", algorithm="none"))
+    other_key = dumps_signed_policy(policy(), HmacSigner(b"secret", key_id="attacker-key"))
+    verifier = RecordingVerifier()
+
+    with pytest.raises(PolicyIntegrityError, match="algorithm is not accepted"):
+        loads_signed_policy(weak, verifier, algorithms={"test-hmac-sha256"})
+    with pytest.raises(PolicyIntegrityError, match="key is not accepted"):
+        loads_signed_policy(other_key, verifier, key_ids=["test-key-1"])
+    assert verifier.calls == []
+
+    # Unpinned, the same documents reach the verifier, which alone decides.
+    loads_signed_policy(weak, verifier)
+    assert verifier.calls == [("test-key-1", "none")]
+
+
+def test_pinned_algorithm_and_key_still_require_a_valid_signature() -> None:
+    document = dumps_signed_policy(policy(), HmacSigner(b"secret"))
+    pins = {"algorithms": ("test-hmac-sha256", "ed25519"), "key_ids": {"test-key-1"}}
+
+    assert loads_signed_policy(document, HmacVerifier(b"secret"), **pins).to_dict() == (
+        policy().to_dict()
+    )
+    with pytest.raises(PolicyIntegrityError, match="signature is invalid"):
+        loads_signed_policy(document, HmacVerifier(b"different"), **pins)
+
+
+@pytest.mark.parametrize(
+    ("pins", "error"),
+    [
+        ({"algorithms": "ed25519"}, TypeError),
+        ({"algorithms": b"ed25519"}, TypeError),
+        ({"algorithms": 5}, TypeError),
+        ({"algorithms": []}, ValueError),
+        ({"algorithms": ["bad value"]}, PolicyIntegrityError),
+        ({"key_ids": "test-key-1"}, TypeError),
+        ({"key_ids": ()}, ValueError),
+        ({"key_ids": [None]}, PolicyIntegrityError),
+    ],
+)
+def test_pins_are_validated_before_the_document_is_read(
+    pins: dict[str, object], error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        loads_signed_policy("not json", RecordingVerifier(), **pins)  # type: ignore[arg-type]
+
+
 def test_signed_policy_rejects_duplicate_json_keys() -> None:
     document = dumps_signed_policy(policy(), HmacSigner(b"secret"))
     duplicated = document.replace(

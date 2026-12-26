@@ -42,6 +42,8 @@ from .integrity import (
     policy_set_fingerprint,
 )
 from .policies import (
+    SESSION_ASSURANCE_CONTEXT_KEY,
+    SESSION_ASSURANCE_SCHEMA,
     AuthenticatedPolicy,
     FunctionPolicy,
     MissEffect,
@@ -100,6 +102,8 @@ __all__ = [
     "ResourceAttribute",
     "ResourceResolver",
     "RolePolicy",
+    "SESSION_ASSURANCE_CONTEXT_KEY",
+    "SESSION_ASSURANCE_SCHEMA",
     "SessionAssurancePolicy",
     "Subject",
     "SubjectAttribute",

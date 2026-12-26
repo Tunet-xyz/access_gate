@@ -5,6 +5,8 @@ import math
 import pytest
 
 from access_gate import (
+    SESSION_ASSURANCE_CONTEXT_KEY,
+    SESSION_ASSURANCE_SCHEMA,
     AuthenticatedPolicy,
     AuthorizationEngine,
     AuthorizationRequest,
@@ -117,6 +119,84 @@ def test_session_assurance_policy_denies_an_invalid_clock(clock_value: object) -
 def test_session_assurance_windows_are_bounded(settings: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="secure range"):
         SessionAssurancePolicy(**settings)  # type: ignore[arg-type]
+
+
+def test_session_assurance_contract_constants_name_the_evidence() -> None:
+    assert SESSION_ASSURANCE_SCHEMA == "session-armor.assurance/v1"
+    assert SESSION_ASSURANCE_CONTEXT_KEY == "session_assurance"
+    assert SessionAssurancePolicy().context_key == SESSION_ASSURANCE_CONTEXT_KEY
+
+
+def _assurance_failure(policy: SessionAssurancePolicy, **evidence: object) -> object:
+    decision = policy.evaluate(
+        AuthorizationRequest(Subject("1"), "read", context=_session_context(**evidence))
+    )
+    return None if decision is None else decision.metadata["assurance_failure"]
+
+
+def test_max_session_age_denies_an_old_sign_in_however_fresh_its_verification() -> None:
+    policy = SessionAssurancePolicy(max_session_age=60, clock=lambda: 100.0)
+
+    # Established 99 seconds ago and verified this instant.
+    assert _assurance_failure(policy) == "session_too_old"
+    assert _assurance_failure(policy, established_at=39.9) == "session_too_old"
+    assert _assurance_failure(policy, established_at=40.0) is None
+    # The default never limits the session's age.
+    assert _assurance_failure(SessionAssurancePolicy(clock=lambda: 100.0)) is None
+
+
+def test_stale_verification_is_reported_before_session_age() -> None:
+    policy = SessionAssurancePolicy(max_session_age=60, clock=lambda: 200.0)
+    assert _assurance_failure(policy) == "stale_verification"
+
+
+@pytest.mark.parametrize("value", [0, -1, 31_536_001, True, 1.5, "60"])
+def test_max_session_age_is_bounded(value: object) -> None:
+    with pytest.raises(ValueError, match="secure range"):
+        SessionAssurancePolicy(max_session_age=value)  # type: ignore[arg-type]
+
+
+def test_required_binding_factors_must_all_be_bound() -> None:
+    policy = SessionAssurancePolicy(required_binding_factors={"ip", "mtls"}, clock=lambda: 100.0)
+
+    assert _assurance_failure(policy) == "binding_factor_required"
+    assert _assurance_failure(policy, binding_factors=["mtls"]) == "binding_factor_required"
+    assert _assurance_failure(policy, binding_factors=("user_agent", "mtls", "ip")) is None
+    assert policy.required_binding_factors == frozenset({"ip", "mtls"})
+
+
+def test_required_binding_factors_apply_even_when_binding_is_otherwise_optional() -> None:
+    policy = SessionAssurancePolicy(
+        require_binding=False, required_binding_factors=["ip"], clock=lambda: 100.0
+    )
+
+    assert _assurance_failure(policy) is None
+    assert _assurance_failure(policy, binding_factors=[]) == "binding_required"
+    assert _assurance_failure(policy, binding_factors="ip") == "binding_required"
+    assert _assurance_failure(policy, binding_factors=["user_agent"]) == "binding_factor_required"
+
+
+def test_optional_binding_still_ignores_factors_it_does_not_need() -> None:
+    policy = SessionAssurancePolicy(require_binding=False, clock=lambda: 100.0)
+    assert _assurance_failure(policy, binding_factors=5) is None
+    assert _assurance_failure(policy, binding_factors=None) is None
+
+
+@pytest.mark.parametrize(
+    ("factors", "error"),
+    [
+        ("ip", TypeError),
+        ([""], TypeError),
+        ([1], TypeError),
+        (["x" * 65], ValueError),
+        ([f"factor-{index}" for index in range(33)], ValueError),
+    ],
+)
+def test_required_binding_factors_are_validated(
+    factors: object, error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        SessionAssurancePolicy(required_binding_factors=factors)  # type: ignore[arg-type]
 
 
 def test_session_assurance_policy_cannot_grant_by_itself() -> None:

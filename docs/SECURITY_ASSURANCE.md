@@ -9,12 +9,13 @@ NATO, government, or regulatory certification.
 | Claim | Implementation | Automated evidence |
 | --- | --- | --- |
 | Default deny and deny-overrides | `engine.py`, `strategies.py` | engine, strategy, differential property tests |
-| Invalid or failing extensions cannot grant by default | engine result/error validation | adversarial engine and edge tests |
+| Invalid or failing extensions cannot grant by default, and an ignored policy failure is named in the audited decision | engine result/error validation | adversarial engine and edge tests |
 | Missing data and negation fail closed | tri-state conditions in `abac.py` | ABAC edge and Hypothesis tests |
 | Matching is exact and type-aware | built-in ABAC operators and core policies | model-based equality/membership properties |
 | Inputs and metadata are immutable snapshots | `types.py`, ABAC literal freezing | immutability and round-trip properties |
 | Untrusted policy input is bounded and strict | ABAC parser/schema, signed envelope parser | parser boundary, tampering, property and fuzz suites |
-| Policy deployments can be identified and verified | `integrity.py`, engine `policy_set_id` | fingerprint, envelope tamper, duplicate-name tests |
+| Policy deployments can be identified and verified, with pinned algorithms and keys refused before verification | `integrity.py`, engine `policy_set_id` | fingerprint, envelope tamper, pinning, duplicate-name tests |
+| Session evidence is fresh, subject-bound, recent and bound as each action requires, and never grants | `SessionAssurancePolicy` in `policies.py` | policy tests; SessionArmor's bridge tests with real evidence |
 | Runtime cost has explicit regression limits | indexed policies and bounded collections | `authorization_benchmark --enforce` |
 | Release bytes are traceable | locked build tools, reproducibility, SPDX, checksums, PyPI (PEP 740) attestations | publish workflow and release-tool tests |
 
