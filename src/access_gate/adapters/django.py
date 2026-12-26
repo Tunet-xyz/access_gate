@@ -156,14 +156,26 @@ class DjangoAuthorizer:
         action: str,
         *,
         resource: Resource | None = None,
+        resource_resolver: Callable[[], Resource | None] | None = None,
     ) -> Decision:
         """Return the audited decision for an action inside a synchronous view.
 
         Test ``Decision.allowed``: a decision object is truthy even when it
         denies (using it as a boolean emits a ``FutureWarning``), and the
         denial handler is not called.
+
+        Pass ``resource`` when you already hold it. Pass ``resource_resolver``,
+        a callable without arguments, to have it resolved under
+        ``resolver_error_mode`` like the other inputs: a failure then raises
+        or becomes an audited denial, as configured.
         """
 
+        if resource_resolver is not None:
+            if resource is not None:
+                raise TypeError("Pass resource or resource_resolver, not both.")
+            if not callable(resource_resolver):
+                raise TypeError("resource_resolver must be callable.")
+            return self._decide(request, action, resource_resolver)
         return self._decide(request, action, None if resource is None else lambda: resource)
 
     async def acheck(
