@@ -380,7 +380,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional Django view decorator adapter with replaceable resolvers and denial handler.
 - Test, security, and trusted-publishing workflows.
 
-[Unreleased]: https://github.com/Tunet-xyz/access_gate/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Tunet-xyz/access_gate/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Tunet-xyz/access_gate/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Tunet-xyz/access_gate/releases/tag/v1.0.0
 [0.3.0a1]: https://pypi.org/project/AccessGate/0.3.0a1/
 [0.2.0a1]: https://pypi.org/project/AccessGate/0.2.0a1/
