@@ -20,6 +20,10 @@ NATO, government, or regulatory certification.
 | Shadow evaluation of a candidate policy set cannot change, fail or audit a decision | `shadow.py` | `tests/test_shadow.py` |
 | A signed policy set cannot be rolled back, outlive its expiry, or be moved between audiences | `integrity.py` (`loads_signed_policy_set`) | `tests/test_policy_set_release.py` |
 | Session evidence is fresh, subject-bound, recent and bound as each action requires, and never grants | `SessionAssurancePolicy` in `policies.py` | policy tests; SessionArmor's bridge tests with real evidence |
+| The DRF, FastAPI and Flask adapters deny unless the engine allows, hide the reason from the client, and apply `resolver_error_mode` to resolver failures | `adapters/drf.py`, `adapters/fastapi.py`, `adapters/flask.py` | `tests/test_drf_adapter.py`, `tests/test_fastapi_adapter.py`, `tests/test_flask_adapter.py` (100% branch coverage of each adapter) |
+| The `accessgate` command accepts what the library accepts, never prints key material or file contents, and refuses a rolled-back or unpinned release | `cli.py` | `tests/test_cli.py` |
+| The editor schemas match the policy schema and the fields the command reads | `schema/*.json` | `tests/test_editor_schemas.py` |
+| Audit log lines cannot be forged or broken by hostile values, and metric labels are bounded | `observability.py` | `tests/test_observability.py` |
 | Runtime cost has explicit regression limits | indexed policies and bounded collections | `authorization_benchmark --enforce` |
 | Release bytes are traceable | locked build tools, reproducibility, SPDX, checksums, PyPI (PEP 740) attestations | publish workflow and release-tool tests |
 

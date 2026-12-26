@@ -40,6 +40,9 @@ extension failures, abstention, and ambiguous results must not create access.
 | Policy literals or supplied values leak through diagnostics | Safe reasons, immutable metadata, policy-document redaction by default | Audit access control, retention, and application-provided reason hygiene |
 | Resource exhaustion through policy JSON or collections | Document, depth, node, action, message, collection and comparison bounds | Transport limits, process limits, rate limiting and capacity planning |
 | Arbitrary code execution through policy expressions | Declarative operators, mapping-only traversal, no `eval` | Custom operators remain trusted code and require review |
+| A web endpoint answers without an authorization decision | The DRF, FastAPI and Flask adapters deny an endpoint with no mapped action or missing configuration, deny on anything but an allow, and the DRF mixin refuses a response produced without its object decision | Every endpoint must use the adapter; the DRF mixin acts after the view has run, so views must load the object before acting on it |
+| Audit records or metrics are forged, broken or leak personal data | `LoggingAuditSink` strips control and escape characters and bounds every value; metric labels are effect, action and policy only | Access control, retention and integrity of the log; action names fixed in code, never built from request data |
+| The `accessgate` command exposes or misuses a signing key, or accepts a replaced release | Keys are read only from files and never printed; `verify` pins Ed25519 and one key id, and requires `--minimum-sequence` for a policy set | Custody of the private key file and of the last accepted sequence; a KMS, HSM or hybrid signature needs a `PolicySigner` in Python |
 | Supply-chain substitution | Pinned CI actions, locked hashed build tools, reproducible artifacts, checksums, SBOM and PyPI (PEP 740) attestations | Protected branches/environments, trusted maintainers, tag policy and consumer verification |
 
 ## Required invariants
@@ -74,6 +77,14 @@ a key-management or cryptography policy.
   checks, but only against the last accepted sequence the deployment supplies:
   if that number can be rewritten by whoever replaces the policy file, an old
   release loads. Key custody and distribution belong to the deployment.
+- Django REST Framework loads an object before its object-level decision, so a
+  denied caller can tell a missing object (404) from a forbidden one (403), and
+  its `OPTIONS` metadata and browsable API make audited decisions for actions
+  the caller did not attempt. In FastAPI a synchronous resolver runs on the
+  event loop, and the adapter guards HTTP routes, not WebSocket routes
+  ([framework adapters](frameworks.md)).
+- `accessgate sign` reads an unencrypted Ed25519 private key from a file. That
+  suits a CI secret or a short-lived key; it is not key management.
 - Resource bounds limit, but do not remove, the cost of hostile input.
   Transport limits, process limits, and rate limiting remain the host's job.
 

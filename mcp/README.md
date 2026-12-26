@@ -110,6 +110,11 @@ from working code:
 | `test_policies` | Table-driven policy tests with `access_gate.testing`, and a decision trace |
 | `shadow_rollout` | A candidate policy set evaluated in shadow, with its differences counted |
 | `django_view_authorization` | `DjangoAuthorizer.require()` and `check()` |
+| `drf_permission` | `AccessGatePermission` on a ViewSet, with object-level actions |
+| `fastapi_authorizer` | `FastAPIAuthorizer.require()` as a dependency, with a resource resolver |
+| `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |
+| `audit_log_and_metrics` | A log line and a counter for every decision |
+| `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
 
 `denial-reasons` maps every built-in denial reason and every
 `assurance_failure` code to its meaning and fix.

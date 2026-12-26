@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `access_gate.adapters.drf` for Django REST Framework (`AccessGate[drf]`):
+  `AccessGatePermission` maps each ViewSet action or HTTP method to an
+  AccessGate action and denies anything unmapped. `object_action()` marks an
+  action that is decided for the object the view loads. `AccessGateViewMixin`
+  answers 403 when a view produced a response without that object decision;
+  an object action on a view without the mixin is denied before the view runs.
+- `access_gate.adapters.fastapi` for FastAPI and Starlette
+  (`AccessGate[fastapi]`): `FastAPIAuthorizer.require()` is a dependency that
+  returns the allowing decision or answers 403, and `check()` returns the
+  decision inside a handler. The engine runs in the thread pool by default.
+- `access_gate.adapters.flask` for Flask (`AccessGate[flask]`):
+  `FlaskAuthorizer.require()` is a view decorator that aborts with 403, and
+  `check()` returns the decision inside a view.
+- The `accessgate` command: `validate`, `test` (a JSON table of cases, with
+  `--require-exercised`), `explain`, `fingerprint`, `sign` and `verify` (one
+  Ed25519 key, `AccessGate[signing]`), and `schema`. Exit status 0 is success,
+  1 a failed check, 2 a usage error or unreadable input.
+- JSON Schemas for editors: `abac-policy-file-v1.json` (one policy or an array)
+  and `policy-cases-v1.json` (the cases file), printed by `accessgate schema
+  policy-file` and `accessgate schema cases`. Tests keep them in step with the
+  policy schema and with what the command reads.
+- `access_gate.observability`: `LoggingAuditSink` (one sanitised `AUTHZ` JSON
+  line for each decision), `CompositeAuditSink`, and counters by effect, action
+  and policy through `PrometheusAuditSink` (`AccessGate[prometheus]`),
+  `OpenTelemetryAuditSink` (`AccessGate[opentelemetry]`) and
+  `CallbackMetricsSink`. Subjects and resources are never metric labels.
+- `DjangoAuthorizer.check(..., resource_resolver=...)` resolves the resource
+  under the authorizer's `resolver_error_mode`, as `require()` already did.
+- MCP recipes `drf_permission`, `fastapi_authorizer`, `flask_authorizer`,
+  `audit_log_and_metrics` and `policy_files_in_ci`, and the workflows
+  `guard_web_framework`, `check_policy_files` and `observe_decisions`.
+- Guides: framework adapters, the `accessgate` command and editor support, and
+  logs and metrics.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

@@ -62,11 +62,23 @@
       "StepOutcome",
       "access_gate.testing.PolicyCase",
       "access_gate.testing.assert_policy_cases",
-      "access_gate.testing.run_policy_cases"
+      "access_gate.testing.run_policy_cases",
+      "access_gate.observability.LoggingAuditSink",
+      "access_gate.observability.CompositeAuditSink",
+      "access_gate.observability.CallbackMetricsSink",
+      "access_gate.observability.PrometheusAuditSink",
+      "access_gate.observability.OpenTelemetryAuditSink"
     ],
     "djangoAdapter": "pip install \"AccessGate[django]\"; from access_gate.adapters.django import DjangoAuthorizer",
     "cli": [
-      "accessgate-mcp"
+      "accessgate-mcp",
+      "accessgate validate FILE...",
+      "accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--json]",
+      "accessgate explain --policies FILE... --request REQUEST.json [--json]",
+      "accessgate fingerprint [--json] FILE...",
+      "accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N [--expires-in SECONDS] [--audience NAME]] FILE...  (needs AccessGate[signing])",
+      "accessgate verify --public-key PUB.pem --key-id ID [--minimum-sequence N] [--audience NAME] FILE  (needs AccessGate[signing])",
+      "accessgate schema [policy|policy-file|cases]"
     ],
     "docsUrl": "https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md",
     "pypiUrl": "https://pypi.org/project/AccessGate/",
@@ -91,6 +103,17 @@
         "production identity or resource data",
         "production policy changes without user approval"
       ]
+    },
+    "frameworkAdapters": {
+      "django": "pip install \"AccessGate[django]\"; access_gate.adapters.django (DjangoAuthorizer)",
+      "djangoRestFramework": "pip install \"AccessGate[drf]\"; access_gate.adapters.drf (AccessGatePermission, AccessGateViewMixin, object_action)",
+      "fastapi": "pip install \"AccessGate[fastapi]\"; access_gate.adapters.fastapi (FastAPIAuthorizer); works in plain Starlette too",
+      "flask": "pip install \"AccessGate[flask]\"; access_gate.adapters.flask (FlaskAuthorizer)"
+    },
+    "jsonSchemas": {
+      "policy": "access_gate/schema/abac-policy-v1.json (one policy; also load_policy_schema())",
+      "policy-file": "access_gate/schema/abac-policy-file-v1.json (one policy or an array, as the accessgate command reads)",
+      "cases": "access_gate/schema/policy-cases-v1.json (the file for accessgate test --cases)"
     }
   },
   "resources": [
@@ -253,6 +276,21 @@
           "id": "test_policy_set",
           "goal": "Write table-driven tests for a policy set with access_gate.testing, require every policy to be exercised, and use engine.explain() to see why a request was denied (recipe test_policies).",
           "approval": "none; tests use synthetic subjects and resources"
+        },
+        {
+          "id": "guard_web_framework",
+          "goal": "Guard Django REST Framework, FastAPI, Starlette or Flask endpoints with the framework adapter (recipes drf_permission, fastapi_authorizer, flask_authorizer).",
+          "approval": "user reviews the action names, the subject resolver and which endpoints are object-level"
+        },
+        {
+          "id": "check_policy_files",
+          "goal": "Validate, test, explain, fingerprint, sign and verify policy files with the accessgate command, in a terminal or in CI (recipe policy_files_in_ci).",
+          "approval": "none to validate, test, explain or fingerprint; signing uses a private key file the user controls and is their decision"
+        },
+        {
+          "id": "observe_decisions",
+          "goal": "Log every decision and count decisions by effect, action and policy with access_gate.observability (recipe audit_log_and_metrics).",
+          "approval": "user reviews where the audit log goes and how long it is kept; subjects and resources are never metric labels"
         }
       ]
     },
@@ -333,6 +371,31 @@
             "summary": "Guard Django views with DjangoAuthorizer: a decorator for the action, check() for the object.",
             "requires": "AccessGate[django]",
             "code": "from django.core.exceptions import PermissionDenied\n\nfrom access_gate import (\n    AuthorizationEngine,\n    OwnerPolicy,\n    Resource,\n    RolePolicy,\n    SessionAssurancePolicy,\n)\nfrom access_gate.adapters.django import DjangoAuthorizer\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # With SessionArmor installed: deny unless the session is trusted and fresh.\n            SessionAssurancePolicy(),\n            RolePolicy({\"admin\"}, actions={\"users.list\"}),\n            OwnerPolicy(actions={\"invoice.update\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"users.list\")\ndef user_list(request):\n    ...\n\n\ndef invoice_update(request, invoice):\n    resource = Resource(\"invoice\", str(invoice.pk), {\"owner_id\": str(invoice.owner_id)})\n    decision = authorizer.check(request, \"invoice.update\", resource=resource)\n    # Test .allowed: a Decision object is truthy even when it denies.\n    if not decision.allowed:\n        raise PermissionDenied\n    ...\n"
+          },
+          "drf_permission": {
+            "summary": "Guard Django REST Framework views with AccessGatePermission: one action per ViewSet action, decided per object where it matters.",
+            "requires": "AccessGate[drf] 1.3 or later",
+            "code": "from rest_framework.response import Response\nfrom rest_framework.viewsets import GenericViewSet\n\nfrom access_gate import AuthorizationEngine, OwnerPolicy, Resource, RolePolicy\nfrom access_gate.adapters.django import DjangoAuthorizer\nfrom access_gate.adapters.drf import AccessGatePermission, AccessGateViewMixin, object_action\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            RolePolicy({\"analyst\"}, actions={\"report.list\", \"report.create\"}),\n            OwnerPolicy(actions={\"report.read\", \"report.update\"}),\n        ]\n    )\n)\n\n\n# The mixin comes first. It is required on a view with object actions: it\n# refuses a response that was produced without the object's decision.\nclass ReportViewSet(AccessGateViewMixin, GenericViewSet):\n    permission_classes = [AccessGatePermission]\n    access_gate_authorizer = authorizer\n    # Anything not listed here is denied.\n    access_gate_actions = {\n        \"list\": \"report.list\",                      # decided once, before the view runs\n        \"create\": \"report.create\",\n        \"retrieve\": object_action(\"report.read\"),   # decided for the object get_object() loads\n        \"partial_update\": object_action(\"report.update\"),\n    }\n\n    def get_access_gate_resource(self, report) -> Resource:\n        return Resource(\"report\", str(report.pk), {\"owner_id\": str(report.owner_id)})\n\n    def list(self, request):\n        return Response([])\n\n    def retrieve(self, request, pk=None):\n        report = self.get_object()  # raises 403 here when the policy denies this object\n        return Response({\"id\": report.pk})\n"
+          },
+          "fastapi_authorizer": {
+            "summary": "Guard FastAPI routes with FastAPIAuthorizer: a dependency that allows the request or answers 403, and check() inside a handler.",
+            "requires": "AccessGate[fastapi] 1.3 or later",
+            "code": "from fastapi import Depends, FastAPI, HTTPException, Request\n\nfrom access_gate import (\n    AuthorizationEngine,\n    Decision,\n    OwnerPolicy,\n    Resource,\n    RolePolicy,\n    Subject,\n)\nfrom access_gate.adapters.fastapi import FastAPIAuthorizer\n\nREPORT_OWNERS = {\"r-1\": \"user-7\"}  # stands in for your database\n\n\ndef subject(request: Request) -> Subject:\n    # Describe the caller from what your authentication put on the request.\n    user = getattr(request.state, \"user\", None)\n    if user is None:\n        return Subject(\"\", authenticated=False)\n    return Subject(str(user.id), roles=frozenset(user.roles))\n\n\ndef report_resource(request: Request) -> Resource:\n    report_id = request.path_params[\"report_id\"]\n    owner = REPORT_OWNERS.get(report_id)\n    if owner is None:\n        raise HTTPException(status_code=404)\n    return Resource(\"report\", report_id, {\"owner_id\": owner})\n\n\nauthorizer = FastAPIAuthorizer(\n    AuthorizationEngine(\n        [\n            RolePolicy({\"analyst\"}, actions={\"report.list\"}),\n            OwnerPolicy(actions={\"report.read\"}),\n        ]\n    ),\n    subject,\n)\n\napp = FastAPI()\n\n\n# The handler runs only when a policy allows the action. A denial is 403 with\n# no reason in the body; the reason goes to the audit sink.\n@app.get(\"/reports\", dependencies=[Depends(authorizer.require(\"report.list\"))])\nasync def list_reports() -> list[str]:\n    return sorted(REPORT_OWNERS)\n\n\n@app.get(\"/reports/{report_id}\")\nasync def read_report(\n    report_id: str,\n    decision: Decision = Depends(\n        authorizer.require(\"report.read\", resource_resolver=report_resource)\n    ),\n) -> dict[str, str]:\n    return {\"id\": report_id, \"allowed_by\": decision.policy or \"\"}\n"
+          },
+          "flask_authorizer": {
+            "summary": "Guard Flask views with FlaskAuthorizer: a decorator that allows the request or aborts with 403, and check() inside a view.",
+            "requires": "AccessGate[flask] 1.3 or later",
+            "code": "from flask import Flask, abort, g, jsonify\n\nfrom access_gate import AuthorizationEngine, OwnerPolicy, Resource, RolePolicy, Subject\nfrom access_gate.adapters.flask import FlaskAuthorizer\n\nREPORT_OWNERS = {\"r-1\": \"user-7\"}  # stands in for your database\n\n\ndef subject() -> Subject:\n    # Describe the caller from what your authentication put on flask.g.\n    user = getattr(g, \"user\", None)\n    if user is None:\n        return Subject(\"\", authenticated=False)\n    return Subject(str(user.id), roles=frozenset(user.roles))\n\n\ndef report_resource(report_id: str) -> Resource:\n    owner = REPORT_OWNERS.get(report_id)\n    if owner is None:\n        abort(404)\n    return Resource(\"report\", report_id, {\"owner_id\": owner})\n\n\nauthorizer = FlaskAuthorizer(\n    AuthorizationEngine(\n        [\n            RolePolicy({\"analyst\"}, actions={\"report.list\"}),\n            OwnerPolicy(actions={\"report.read\"}),\n        ]\n    ),\n    subject,\n)\n\napp = Flask(__name__)\n\n\n# The route decorator goes on top, so it registers the guarded view.\n@app.get(\"/reports\")\n@authorizer.require(\"report.list\")\ndef list_reports():\n    return jsonify(sorted(REPORT_OWNERS))\n\n\n@app.get(\"/reports/<report_id>\")\n@authorizer.require(\"report.read\", resource_resolver=report_resource)\ndef read_report(report_id: str):\n    return jsonify(id=report_id)\n"
+          },
+          "audit_log_and_metrics": {
+            "summary": "Record every decision: one structured log line with LoggingAuditSink, and a counter by effect, action and policy for any metrics system.",
+            "requires": "AccessGate 1.3 or later; PrometheusAuditSink needs AccessGate[prometheus], OpenTelemetryAuditSink needs AccessGate[opentelemetry]",
+            "code": "import logging\nfrom collections import Counter\n\nfrom access_gate import AuthorizationEngine, RolePolicy, Subject\nfrom access_gate.observability import CallbackMetricsSink, CompositeAuditSink, LoggingAuditSink\n\nlogging.basicConfig(level=logging.INFO)\n\n# Any metrics client fits this callback. The labels are effect, action and\n# policy only: never a subject or a resource, which are unbounded and personal.\ndecisions: Counter[tuple[str, str, str]] = Counter()\n\n\ndef count(effect: str, action: str, policy: str) -> None:\n    decisions[(effect, action, policy)] += 1\n\n\nengine = AuthorizationEngine(\n    [RolePolicy({\"analyst\"}, actions={\"report.read\"})],\n    audit_sink=CompositeAuditSink(\n        LoggingAuditSink(),          # logger \"access_gate.audit\": allow at INFO, deny at WARNING\n        CallbackMetricsSink(count),\n        # PrometheusAuditSink(),     # counter access_gate_decisions_total\n        # OpenTelemetryAuditSink(),  # counter access_gate.decisions\n    ),\n)\n\nengine.authorize(Subject(\"user-7\", roles=frozenset({\"analyst\"})), \"report.read\")\nengine.authorize(Subject(\"user-8\"), \"report.read\")\n\nassert decisions[(\"allow\", \"report.read\", \"role\")] == 1\nassert decisions[(\"deny\", \"report.read\", \"role\")] == 1\n# The log lines look like:\n# AUTHZ {\"action\":\"report.read\",\"authenticated\":true,\"effect\":\"deny\",\"event\":\"authorization.decision\",\n#        \"policy\":\"role\",\"reason\":\"The subject lacks a required role.\",\"resource_id\":null,\n#        \"resource_kind\":null,\"subject\":\"user-8\"}\n"
+          },
+          "policy_files_in_ci": {
+            "summary": "Check policy files in CI with the accessgate command: validate them, run a table of cases, and print the fingerprint a release must match.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "# The same three commands in a shell:\n#   accessgate validate policies.json\n#   accessgate test --policies policies.json --cases cases.json --require-exercised\n#   accessgate fingerprint policies.json\nimport json\nimport tempfile\nfrom pathlib import Path\n\nfrom access_gate.cli import main\n\nPOLICIES = [\n    {\n        \"schema_version\": \"access_gate.policy.v1\",\n        \"type\": \"attribute_policy\",\n        \"name\": \"finance_reads_reports\",\n        \"actions\": [\"report.read\"],\n        \"match_effect\": \"allow\",\n        \"on_no_match\": \"deny\",\n        \"on_indeterminate\": \"deny\",\n        \"condition\": {\n            \"type\": \"comparison\",\n            \"operator\": \"eq\",\n            \"left\": {\"source\": \"subject\", \"path\": \"attributes.department\"},\n            \"right\": {\"value\": \"finance\"},\n        },\n    }\n]\nCASES = {\n    \"cases\": [\n        {\n            \"name\": \"finance reads\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"allow\",\n            \"policy\": \"finance_reads_reports\",\n        },\n        {\n            \"name\": \"sales does not\",\n            \"subject\": {\"identifier\": \"user-2\", \"attributes\": {\"department\": \"sales\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"deny\",\n        },\n        {\n            \"name\": \"an action no policy names is denied\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.delete\",\n            \"expect\": \"deny\",\n        },\n    ]\n}\n\nwith tempfile.TemporaryDirectory() as folder:\n    policies = Path(folder, \"policies.json\")\n    cases = Path(folder, \"cases.json\")\n    policies.write_text(json.dumps(POLICIES))\n    cases.write_text(json.dumps(CASES))\n\n    # Exit status: 0 passed, 1 a policy or case failed, 2 the input could not be read.\n    assert main([\"validate\", str(policies)]) == 0\n    assert main(\n        [\"test\", \"--policies\", str(policies), \"--cases\", str(cases), \"--require-exercised\"]\n    ) == 0\n    assert main([\"fingerprint\", str(policies)]) == 0\n"
           }
         },
         "denial-reasons": {

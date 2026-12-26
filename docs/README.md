@@ -12,6 +12,9 @@ Django adapter. These documents go further.
 | [Customization](customization.md) | Identity and resource mapping, policies, decision strategies, audit sinks, and adapters |
 | [Testing and explaining policies](testing-policies.md) | `engine.explain()`, decision traces, table-driven policy tests, and policies no test reached |
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |
+| [Django REST Framework, FastAPI, Starlette and Flask](frameworks.md) | The framework adapters: a permission class, a dependency and a decorator, and what each one does not cover |
+| [The `accessgate` command and editor support](command-line.md) | Validate, test, explain, fingerprint, sign and verify policy files; JSON Schemas for editors |
+| [Logs and metrics for decisions](observability.md) | The logging, Prometheus, OpenTelemetry and callback audit sinks, and why metric labels are limited |
 | [MCP server](../mcp/README.md) | The local stdio server: policy validation and evaluation, fingerprints, envelope inspection, reference tables, recipes, limits, and boundaries |
 
 ## Security

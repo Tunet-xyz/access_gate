@@ -85,18 +85,30 @@ Future compatibility changes follow [VERSIONING.md](https://github.com/Tunet-xyz
 pip install AccessGate
 ```
 
-For the optional Django adapter:
+For a framework adapter, install its extra:
 
 ```bash
-pip install "AccessGate[django]"
+pip install "AccessGate[django]"     # or [drf], [fastapi], [flask]
 ```
 
-The package root remains framework-neutral. Django integration is imported
-explicitly from the adapter namespace:
+The package root remains framework-neutral. A framework integration is
+imported explicitly from the adapter namespace:
 
 ```python
 from access_gate.adapters.django import DjangoAuthorizer
+from access_gate.adapters.drf import AccessGatePermission
+from access_gate.adapters.fastapi import FastAPIAuthorizer   # also plain Starlette
+from access_gate.adapters.flask import FlaskAuthorizer
 ```
+
+Other extras: `[signing]` for `accessgate sign` and `verify`, `[prometheus]` and
+`[opentelemetry]` for the metrics sinks. The adapters other than Django, the
+`accessgate` command and the audit sinks are new after 1.2 and are not on PyPI
+until the next minor release.
+
+New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
+is a small Django project that uses AccessGate and SessionArmor together, with a
+ten-minute walkthrough.
 
 ## Quick start
 
@@ -361,6 +373,22 @@ still propagate. Outside the adapter,
 `AuthorizationEngine.record_denial(request, decision)` sends a denial reached
 without policy evaluation through the same audit path.
 
+## Other frameworks, the command line, and logs
+
+- [Django REST Framework, FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md):
+  a permission class, a dependency and a decorator that refuse a request unless
+  a policy allows it.
+- [The `accessgate` command](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md): validate, test, explain,
+  fingerprint, sign and verify policy files in a terminal or in CI, and JSON
+  Schemas that give editors completion and checking for policy files.
+- [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
+  decision, and counters for Prometheus, OpenTelemetry or any metrics client.
+
+```console
+$ accessgate test --policies policies.json --cases cases.json --require-exercised
+3 case(s), 0 failure(s).
+```
+
 ## SessionArmor integration
 
 With SessionArmor, the integration is explicit and deny-only:
@@ -440,7 +468,7 @@ records the limits of mutation, fuzz, and deployment evidence.
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

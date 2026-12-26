@@ -8,7 +8,10 @@ are not release evidence.
 
 - `src/access_gate`: core values, policies, ABAC, strategies, engine, adapters,
   integrity envelope, schemas, and MCP implementation.
-- Public exports and optional Django behavior.
+- Public exports and the optional Django, Django REST Framework, FastAPI,
+  Starlette and Flask adapters.
+- The `accessgate` command, including its Ed25519 signing and verification, and
+  the audit sinks in `observability.py`.
 - Parser and resource-exhaustion boundaries.
 - Tests, fuzz targets, benchmarks, type/lint/security configuration.
 - Build, dependency, publishing, SBOM, checksum, and attestation workflows.

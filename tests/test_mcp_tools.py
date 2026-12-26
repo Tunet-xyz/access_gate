@@ -421,6 +421,18 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     if "cryptography" in recipe["code"]:
         pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
 
+    for framework in ("rest_framework", "fastapi", "flask"):
+        if f"from {framework}" in recipe["code"]:
+            pytest.importorskip(framework)
+    if "from rest_framework" in recipe["code"]:
+        # DRF reads Django settings when a view class is created.
+        import django
+        from django.conf import settings
+
+        if not settings.configured:
+            settings.configure()
+        django.setup()
+
     # Dataclasses look their module up by name, so run the recipe as a script.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
 
