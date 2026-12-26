@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from access_gate import (
     AttributePolicy,
     ContextAttribute,
+    HybridPolicySignatureVerifier,
+    HybridPolicySigner,
     PolicyIntegrityError,
     PolicySchemaError,
     canonical_policy_bytes,
@@ -161,6 +165,264 @@ def test_pins_are_validated_before_the_document_is_read(
         loads_signed_policy("not json", RecordingVerifier(), **pins)  # type: ignore[arg-type]
 
 
+def _hybrid_signer(
+    classical: bytes = b"classical-secret", post_quantum: bytes = b"post-quantum-secret"
+) -> HybridPolicySigner:
+    return HybridPolicySigner(
+        [
+            HmacSigner(classical, key_id="key-c", algorithm="alg-classical"),
+            HmacSigner(post_quantum, key_id="key-pq", algorithm="alg-pq"),
+        ]
+    )
+
+
+@dataclass
+class ComponentVerifier:
+    """Verifies one component, and records what it was asked."""
+
+    secret: bytes
+    key_id: str
+    algorithm: str
+    calls: int = 0
+
+    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+        self.calls += 1
+        return (
+            key_id == self.key_id
+            and algorithm == self.algorithm
+            and hmac.compare_digest(signature, hmac.digest(self.secret, payload, "sha256"))
+        )
+
+
+def _hybrid_verifier(
+    classical: bytes = b"classical-secret", post_quantum: bytes = b"post-quantum-secret"
+) -> HybridPolicySignatureVerifier:
+    return HybridPolicySignatureVerifier(
+        {
+            "alg-classical": ComponentVerifier(classical, "key-c", "alg-classical"),
+            "alg-pq": ComponentVerifier(post_quantum, "key-pq", "alg-pq"),
+        }
+    )
+
+
+def test_hybrid_envelope_names_and_requires_every_component() -> None:
+    signer = _hybrid_signer()
+    assert (signer.algorithm, signer.key_id) == ("alg-classical+alg-pq", "key-c+key-pq")
+    document = dumps_signed_policy(policy(), signer)
+    envelope = json.loads(document)
+    assert envelope["algorithm"] == "alg-classical+alg-pq"
+    assert envelope["key_id"] == "key-c+key-pq"
+
+    verifier = _hybrid_verifier()
+    assert verifier.algorithm == signer.algorithm
+    restored = loads_signed_policy(document, verifier, algorithms={verifier.algorithm})
+    assert restored.to_dict() == policy().to_dict()
+
+
+@pytest.mark.parametrize(
+    "verifier",
+    [
+        _hybrid_verifier(classical=b"forged-classical-key"),
+        _hybrid_verifier(post_quantum=b"forged-post-quantum-key"),
+    ],
+)
+def test_hybrid_envelope_fails_when_either_component_fails(
+    verifier: HybridPolicySignatureVerifier,
+) -> None:
+    document = dumps_signed_policy(policy(), _hybrid_signer())
+    with pytest.raises(PolicyIntegrityError, match="signature is invalid"):
+        loads_signed_policy(document, verifier)
+    # Both components were asked, whichever one failed.
+    assert [component.calls for _, component in verifier._verifiers] == [1, 1]  # type: ignore[attr-defined]
+
+
+def test_a_single_component_signature_is_not_a_hybrid_envelope() -> None:
+    classical_only = dumps_signed_policy(
+        policy(), HmacSigner(b"classical-secret", key_id="key-c", algorithm="alg-classical")
+    )
+    verifier = _hybrid_verifier()
+    with pytest.raises(PolicyIntegrityError, match="signature is invalid"):
+        loads_signed_policy(classical_only, verifier)
+    # The component verifier is never consulted about a downgraded envelope.
+    assert [component.calls for _, component in verifier._verifiers] == [0, 0]  # type: ignore[attr-defined]
+
+
+def test_a_component_signature_cannot_be_lifted_out_of_a_hybrid_envelope() -> None:
+    # The classical component signed a document that names the hybrid algorithm,
+    # so its signature does not verify as a classical-only envelope.
+    hybrid = json.loads(dumps_signed_policy(policy(), _hybrid_signer()))
+    framed = base64.urlsafe_b64decode(hybrid["signature"] + "=" * (-len(hybrid["signature"]) % 4))
+    classical_signature = framed[4 : 4 + int.from_bytes(framed[:4], "big")]
+    lifted = {
+        **hybrid,
+        "algorithm": "alg-classical",
+        "key_id": "key-c",
+        "signature": base64.urlsafe_b64encode(classical_signature).rstrip(b"=").decode(),
+    }
+    with pytest.raises(PolicyIntegrityError, match="signature is invalid"):
+        loads_signed_policy(
+            json.dumps(lifted),
+            ComponentVerifier(b"classical-secret", "key-c", "alg-classical"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "key_id"),
+    [
+        ("alg-pq+alg-classical", "key-pq+key-c"),
+        ("alg-classical+alg-pq+alg-extra", "key-c+key-pq+key-x"),
+        ("alg-classical+alg-pq", "key-c"),
+        ("alg-classical+alg-pq", "key-c+key-pq+key-x"),
+        ("alg-classical+alg-pq", "key-c+"),
+    ],
+)
+def test_hybrid_verifier_rejects_other_component_lists(algorithm: str, key_id: str) -> None:
+    verifier = _hybrid_verifier()
+    frame = (4).to_bytes(4, "big") + b"abcd"
+    assert verifier.verify(b"payload", frame * 2, key_id=key_id, algorithm=algorithm) is False
+    assert [component.calls for _, component in verifier._verifiers] == [0, 0]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        b"",
+        b"\x00\x00\x00",
+        (4).to_bytes(4, "big") + b"abcd",
+        (4).to_bytes(4, "big") + b"abcd" + (5).to_bytes(4, "big") + b"abcd",
+        (4).to_bytes(4, "big") + b"abcd" + (0).to_bytes(4, "big"),
+        ((4).to_bytes(4, "big") + b"abcd") * 2 + b"trailing",
+        ((4).to_bytes(4, "big") + b"abcd") * 3,
+    ],
+)
+def test_hybrid_verifier_rejects_malformed_signature_framing(signature: bytes) -> None:
+    verifier = _hybrid_verifier()
+    assert (
+        verifier.verify(
+            b"payload", signature, key_id="key-c+key-pq", algorithm="alg-classical+alg-pq"
+        )
+        is False
+    )
+    assert [component.calls for _, component in verifier._verifiers] == [0, 0]  # type: ignore[attr-defined]
+
+
+def test_hybrid_components_are_validated() -> None:
+    one = HmacSigner(b"secret", key_id="key-1", algorithm="alg-1")
+    two = HmacSigner(b"secret", key_id="key-2", algorithm="alg-2")
+    with pytest.raises(ValueError, match="between 2 and 4"):
+        HybridPolicySigner([one])
+    with pytest.raises(ValueError, match="between 2 and 4"):
+        HybridPolicySigner(
+            [HmacSigner(b"s", key_id=f"k{index}", algorithm=f"a{index}") for index in range(5)]
+        )
+    with pytest.raises(ValueError, match="must differ"):
+        HybridPolicySigner([one, HmacSigner(b"other", key_id="key-2", algorithm="alg-1")])
+    with pytest.raises(PolicyIntegrityError, match="must not contain"):
+        HybridPolicySigner([one, HmacSigner(b"secret", key_id="key+2", algorithm="alg-2")])
+    with pytest.raises(PolicyIntegrityError, match="must not contain"):
+        HybridPolicySigner([one, HmacSigner(b"secret", key_id="key-2", algorithm="alg+2")])
+    with pytest.raises(PolicyIntegrityError, match="bounded identifier"):
+        HybridPolicySigner([one, HmacSigner(b"secret", key_id="key-2", algorithm="x" * 128)])
+
+    with pytest.raises(TypeError, match="must map"):
+        HybridPolicySignatureVerifier([HmacVerifier(b"a"), HmacVerifier(b"b")])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="between 2 and 4"):
+        HybridPolicySignatureVerifier({"alg-1": HmacVerifier(b"a")})
+    with pytest.raises(PolicyIntegrityError, match="must not contain"):
+        HybridPolicySignatureVerifier({"alg-1": HmacVerifier(b"a"), "a+b": HmacVerifier(b"b")})
+    assert HybridPolicySigner([one, two]).algorithm == "alg-1+alg-2"
+
+
+def test_hybrid_signer_and_verifier_fail_closed_on_bad_components() -> None:
+    good = HmacSigner(b"secret", key_id="key-1", algorithm="alg-1")
+
+    def signer_returning(value: object) -> HybridPolicySigner:
+        bad = HmacSigner(b"secret", key_id="key-2", algorithm="alg-2")
+        bad.sign = lambda payload: value  # type: ignore[method-assign,assignment,return-value]
+        return HybridPolicySigner([good, bad])
+
+    for value in (b"", "text", None, b"x" * (integrity_module.MAX_SIGNATURE_BYTES + 1)):
+        with pytest.raises(PolicyIntegrityError, match="signer failed"):
+            dumps_signed_policy(policy(), signer_returning(value))
+    with pytest.raises(PolicyIntegrityError, match="signer failed"):
+        dumps_signed_policy(policy(), HybridPolicySigner([good, AsyncSigner()]))
+
+    document = dumps_signed_policy(
+        policy(), HybridPolicySigner([good, HmacSigner(b"s", key_id="key-2", algorithm="alg-2")])
+    )
+    for bad_verifier in (InvalidVerifier(), AsyncVerifier(), FailingVerifier()):
+        verifier = HybridPolicySignatureVerifier(
+            {"alg-1": ComponentVerifier(b"secret", "key-1", "alg-1"), "alg-2": bad_verifier}
+        )
+        with pytest.raises(PolicyIntegrityError, match="verifier failed"):
+            loads_signed_policy(document, verifier)
+
+
+def test_hybrid_ed25519_and_ml_dsa_round_trip_with_real_keys() -> None:
+    asymmetric = pytest.importorskip("cryptography.hazmat.primitives.asymmetric")
+    mldsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    del asymmetric
+
+    @dataclass
+    class KeySigner:
+        key: Any
+        key_id: str
+        algorithm: str
+
+        def sign(self, payload: bytes) -> bytes:
+            return bytes(self.key.sign(payload))
+
+    @dataclass
+    class KeyVerifier:
+        keys: dict[str, Any]
+
+        def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+            del algorithm  # fixed per component by HybridPolicySignatureVerifier
+            public_key = self.keys.get(key_id)
+            if public_key is None:
+                return False
+            try:
+                public_key.verify(signature, payload)
+            except InvalidSignature:
+                return False
+            return True
+
+    classical = ed25519.Ed25519PrivateKey.generate()
+    post_quantum = mldsa.MLDSA65PrivateKey.generate()
+    signer = HybridPolicySigner(
+        [
+            KeySigner(classical, "policy-2026-ed25519", "ed25519"),
+            KeySigner(post_quantum, "policy-2026-ml-dsa-65", "ml-dsa-65"),
+        ]
+    )
+    document = dumps_signed_policy(policy(), signer)
+
+    def verifier(classical_key: Any, post_quantum_key: Any) -> HybridPolicySignatureVerifier:
+        return HybridPolicySignatureVerifier(
+            {
+                "ed25519": KeyVerifier({"policy-2026-ed25519": classical_key}),
+                "ml-dsa-65": KeyVerifier({"policy-2026-ml-dsa-65": post_quantum_key}),
+            }
+        )
+
+    trusted = verifier(classical.public_key(), post_quantum.public_key())
+    restored = loads_signed_policy(document, trusted, algorithms={"ed25519+ml-dsa-65"})
+    assert restored.to_dict() == policy().to_dict()
+
+    # Breaking either algorithm alone does not forge the envelope.
+    other_classical = ed25519.Ed25519PrivateKey.generate().public_key()
+    other_post_quantum = mldsa.MLDSA65PrivateKey.generate().public_key()
+    for untrusted in (
+        verifier(other_classical, post_quantum.public_key()),
+        verifier(classical.public_key(), other_post_quantum),
+    ):
+        with pytest.raises(PolicyIntegrityError, match="signature is invalid"):
+            loads_signed_policy(document, untrusted)
+
+
 def test_signed_policy_rejects_duplicate_json_keys() -> None:
     document = dumps_signed_policy(policy(), HmacSigner(b"secret"))
     duplicated = document.replace(
@@ -289,7 +551,31 @@ def test_signer_and_verifier_contracts_are_fail_closed() -> None:
         loads_signed_policy(document, AsyncVerifier())
 
 
-@pytest.mark.parametrize("signature", [b"", b"x" * 16_385])
+def test_the_largest_signature_round_trips_within_the_envelope_limit() -> None:
+    # Room for a post-quantum signature: SLH-DSA-SHA2-256f is 49,856 bytes.
+    largest = b"\xff" * integrity_module.MAX_SIGNATURE_BYTES
+    assert integrity_module.MAX_SIGNATURE_BYTES >= 49_856 + 64 + 8
+
+    class LargeSigner(HmacSigner):
+        def sign(self, payload: bytes) -> bytes:
+            return largest
+
+    class LargeVerifier:
+        def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+            return signature == largest
+
+    document = dumps_signed_policy(policy(), LargeSigner(b"secret"))
+    overhead = len(document) - len(dumps_policy(policy(), indent=None))
+    assert overhead < (
+        integrity_module.MAX_SIGNED_POLICY_DOCUMENT_CHARS
+        - integrity_module.MAX_POLICY_DOCUMENT_CHARS
+    )
+    assert loads_signed_policy(document, LargeVerifier()).to_dict() == policy().to_dict()
+
+
+@pytest.mark.parametrize(
+    "signature", [b"", b"x" * (integrity_module.MAX_SIGNATURE_BYTES + 1)]
+)
 def test_signed_policy_rejects_invalid_signer_output_sizes(signature: bytes) -> None:
     signer = InvalidSigner()
     signer.sign = lambda payload: signature  # type: ignore[method-assign]

@@ -23,8 +23,15 @@ from .abac import (
 CANONICAL_POLICY_FORMAT = "access_gate.canonical-json.v1"
 POLICY_SET_SCHEMA_VERSION = "access_gate.policy_set.v1"
 SIGNED_POLICY_ENVELOPE_VERSION = "access_gate.signed_policy.v1"
-MAX_SIGNED_POLICY_DOCUMENT_CHARS = MAX_POLICY_DOCUMENT_CHARS + 32_768
-MAX_SIGNATURE_BYTES = 16_384
+# Post-quantum signatures are large: ML-DSA-87 is 4,627 bytes and SLH-DSA up to
+# 49,856. The limit leaves room for one of them next to a classical signature
+# in a hybrid envelope; the envelope allowance covers its base64url text.
+MAX_SIGNATURE_BYTES = 65_536
+MAX_SIGNED_POLICY_DOCUMENT_CHARS = MAX_POLICY_DOCUMENT_CHARS + 131_072
+# Joins the component key identifiers and algorithms of a hybrid signature.
+HYBRID_SIGNATURE_SEPARATOR = "+"
+_MAX_HYBRID_COMPONENTS = 4
+_FRAME_LENGTH_BYTES = 4
 
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")
 _BASE64URL = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -54,6 +61,155 @@ class PolicySignatureVerifier(Protocol):
         key_id: str,
         algorithm: str,
     ) -> bool: ...
+
+
+def _component_identifier(value: object, *, field_name: str, max_length: int) -> str:
+    identifier = _validated_identifier(value, field_name=field_name, max_length=max_length)
+    if HYBRID_SIGNATURE_SEPARATOR in identifier:
+        raise PolicyIntegrityError(
+            f"A hybrid component {field_name} must not contain {HYBRID_SIGNATURE_SEPARATOR!r}."
+        )
+    return identifier
+
+
+def _joined_identifier(parts: Iterable[str], *, field_name: str, max_length: int) -> str:
+    return _validated_identifier(
+        HYBRID_SIGNATURE_SEPARATOR.join(parts), field_name=field_name, max_length=max_length
+    )
+
+
+def _split_framed_signatures(value: bytes, count: int) -> tuple[bytes, ...] | None:
+    """Split ``count`` length-prefixed signatures, or None unless they fill ``value`` exactly."""
+
+    parts: list[bytes] = []
+    offset = 0
+    for _ in range(count):
+        end = offset + _FRAME_LENGTH_BYTES
+        if end > len(value):
+            return None
+        length = int.from_bytes(value[offset:end], "big")
+        offset = end + length
+        if length == 0 or offset > len(value):
+            return None
+        parts.append(value[end:offset])
+    return tuple(parts) if offset == len(value) else None
+
+
+class HybridPolicySigner:
+    """Sign a policy with every component signer, for example Ed25519 and ML-DSA.
+
+    The envelope then verifies only while *all* component signatures verify, so
+    it stays unforgeable as long as one of the algorithms does: a classical
+    algorithm against a flaw in a young post-quantum one, a post-quantum
+    algorithm against a quantum computer. AccessGate still implements no
+    algorithm; each component signs with keys managed outside it.
+
+    The envelope's ``algorithm`` and ``key_id`` join the components' values with
+    ``+`` in the given order, and every component signs them as part of the
+    protected document, so one component's signature cannot be presented alone.
+    """
+
+    key_id: str
+    algorithm: str
+
+    def __init__(self, signers: Iterable[PolicySigner]) -> None:
+        components = tuple(signers)
+        if not 2 <= len(components) <= _MAX_HYBRID_COMPONENTS:
+            raise ValueError(
+                f"A hybrid signer needs between 2 and {_MAX_HYBRID_COMPONENTS} component signers."
+            )
+        algorithms = [
+            _component_identifier(signer.algorithm, field_name="algorithm", max_length=128)
+            for signer in components
+        ]
+        if len(set(algorithms)) != len(algorithms):
+            # Two signatures of one algorithm fall together.
+            raise ValueError("Hybrid component algorithms must differ.")
+        key_ids = [
+            _component_identifier(signer.key_id, field_name="key_id", max_length=512)
+            for signer in components
+        ]
+        self._signers = components
+        self.algorithm = _joined_identifier(algorithms, field_name="algorithm", max_length=128)
+        self.key_id = _joined_identifier(key_ids, field_name="key_id", max_length=512)
+
+    def sign(self, payload: bytes) -> bytes:
+        framed = bytearray()
+        for signer in self._signers:
+            signature = signer.sign(payload)
+            if isawaitable(signature):
+                _close_awaitable(signature)
+                raise TypeError("Policy signers must be synchronous.")
+            if not isinstance(signature, bytes) or not signature:
+                raise TypeError("Policy signers must return non-empty bytes.")
+            if len(signature) > MAX_SIGNATURE_BYTES:
+                raise ValueError("A component signature has an invalid size.")
+            framed += len(signature).to_bytes(_FRAME_LENGTH_BYTES, "big")
+            framed += signature
+        return bytes(framed)
+
+
+class HybridPolicySignatureVerifier:
+    """Verify a :class:`HybridPolicySigner` envelope: every component must verify.
+
+    ``verifiers`` maps each component algorithm to its verifier, in signing
+    order. Only an envelope whose ``algorithm`` is exactly their ``+``-joined
+    names is considered, so an envelope signed with one component alone, with
+    the components reordered, or with any other algorithm is rejected, and a
+    verifier is never asked about an algorithm it was not configured for. Each
+    verifier still decides which key identifiers it trusts.
+    """
+
+    algorithm: str
+
+    def __init__(self, verifiers: Mapping[str, PolicySignatureVerifier]) -> None:
+        if not isinstance(verifiers, Mapping):
+            raise TypeError("verifiers must map each component algorithm to its verifier.")
+        if not 2 <= len(verifiers) <= _MAX_HYBRID_COMPONENTS:
+            raise ValueError(
+                f"A hybrid verifier needs between 2 and {_MAX_HYBRID_COMPONENTS} components."
+            )
+        algorithms = [
+            _component_identifier(algorithm, field_name="algorithm", max_length=128)
+            for algorithm in verifiers
+        ]
+        self._verifiers = tuple(zip(algorithms, verifiers.values(), strict=True))
+        self.algorithm = _joined_identifier(algorithms, field_name="algorithm", max_length=128)
+
+    def verify(
+        self,
+        payload: bytes,
+        signature: bytes,
+        *,
+        key_id: str,
+        algorithm: str,
+    ) -> bool:
+        if algorithm != self.algorithm:
+            return False
+        key_ids = key_id.split(HYBRID_SIGNATURE_SEPARATOR)
+        if len(key_ids) != len(self._verifiers) or not all(key_ids):
+            return False
+        signatures = _split_framed_signatures(signature, len(self._verifiers))
+        if signatures is None:
+            return False
+        verified = True
+        # Every component is asked, whatever the ones before it answered.
+        for (component_algorithm, verifier), component_key_id, component_signature in zip(
+            self._verifiers, key_ids, signatures, strict=True
+        ):
+            result = verifier.verify(
+                payload,
+                component_signature,
+                key_id=component_key_id,
+                algorithm=component_algorithm,
+            )
+            if isawaitable(result):
+                _close_awaitable(result)
+                raise TypeError("Policy signature verifiers must be synchronous.")
+            if not isinstance(result, bool):
+                raise TypeError("Policy signature verifiers must return a boolean.")
+            verified = verified and result
+        return verified
 
 
 def _canonical_json_bytes(value: object) -> bytes:

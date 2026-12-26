@@ -25,6 +25,62 @@ naming a value outside them is refused before the verifier is called, whatever
 the verifier would have answered. Apply freshness, activation,
 revocation, and rollback rules outside the envelope.
 
+## Post-quantum and hybrid signatures
+
+Nothing AccessGate computes itself is weakened by a quantum computer in a way
+that matters here: policy fingerprints are SHA-256, and no public-key
+cryptography is built in. The signature on a signed envelope is different. It
+uses whatever algorithm the caller's signer implements, and RSA, ECDSA, and
+Ed25519 signatures can be forged by a large quantum computer. A policy signed
+today with one of them stays valid for as long as its key is trusted.
+
+Two things make the move to post-quantum signatures a configuration change:
+
+- A signature may be up to 65,536 bytes, which fits ML-DSA (FIPS 204, up to
+  4,627 bytes) and SLH-DSA (FIPS 205, up to 49,856 bytes), alone or next to a
+  classical signature.
+- `HybridPolicySigner` and `HybridPolicySignatureVerifier` sign and verify with
+  two to four algorithms at once. Every component must verify, so the envelope
+  stays unforgeable while any one of the algorithms does: Ed25519 covers a flaw
+  found in a young post-quantum scheme, and ML-DSA covers a quantum computer.
+
+```python
+from access_gate import (
+    HybridPolicySignatureVerifier,
+    HybridPolicySigner,
+    dumps_signed_policy,
+    loads_signed_policy,
+)
+
+signer = HybridPolicySigner([
+    KeySigner(ed25519_private_key, "policy-2026-ed25519", "ed25519"),
+    KeySigner(ml_dsa_private_key, "policy-2026-ml-dsa-65", "ml-dsa-65"),
+])
+document = dumps_signed_policy(policy, signer)
+
+verifier = HybridPolicySignatureVerifier({
+    "ed25519": KeyVerifier({"policy-2026-ed25519": ed25519_public_key}),
+    "ml-dsa-65": KeyVerifier({"policy-2026-ml-dsa-65": ml_dsa_public_key}),
+})
+policy = loads_signed_policy(document, verifier, algorithms={"ed25519+ml-dsa-65"})
+```
+
+`KeySigner` and `KeyVerifier` are the application's own implementations of the
+`PolicySigner` and `PolicySignatureVerifier` protocols over its key store; the
+algorithm names are labels the application chooses. The envelope's `algorithm`
+and `key_id` are the components' values joined with `+`, in signing order, and
+each component signs them as part of the protected document. The verifier
+accepts only that exact list, so an envelope signed with one component alone,
+or with the components reordered, is rejected without consulting a component
+verifier, and a component signature copied into a single-algorithm envelope
+does not verify. A component's `algorithm` or `key_id` must not contain `+`.
+
+To migrate, sign new policies with the hybrid signer, switch readers to the
+hybrid verifier and pin `algorithms` to the hybrid name, re-sign the policies
+still in use, and then stop trusting the classical-only key. AccessGate still
+implements no algorithm and holds no key: take ML-DSA or SLH-DSA from a
+maintained cryptography library or an HSM.
+
 Future formats require a new schema identifier, threat-model update, schema and
 golden fixtures, explicit one-way migration code, negative tests, and a release
 note. A v1 parser must never silently accept a future version.

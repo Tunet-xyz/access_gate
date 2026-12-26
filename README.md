@@ -176,7 +176,10 @@ signer/verifier protocols. AccessGate deliberately does not choose algorithms,
 store keys, or implement a trust store. Pin what the deployment signs with,
 `loads_signed_policy(document, verifier, algorithms={"ed25519"}, key_ids={...})`,
 so an envelope naming another algorithm or key is refused before the verifier
-runs. See
+runs. For post-quantum readiness, `HybridPolicySigner` and
+`HybridPolicySignatureVerifier` sign and verify with a classical and a
+post-quantum algorithm together (for example Ed25519 and ML-DSA), and every
+component must verify. See
 [policy format guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md).
 
 See the [ABAC guide](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md) for the full data model, operator semantics,

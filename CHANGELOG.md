@@ -21,10 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   else is refused before the verifier is called, so a verifier that dispatches
   on the envelope's own `algorithm` or `key_id` cannot be steered to a weaker
   algorithm or an unexpected key. Left out, both behave as before.
+- `HybridPolicySigner` and `HybridPolicySignatureVerifier` sign and verify a
+  policy envelope with two to four algorithms at once, for example Ed25519 and
+  ML-DSA, so the envelope stays unforgeable while any one of them does. The
+  envelope's `algorithm` and `key_id` join the components' values with `+`;
+  every component must verify, and an envelope signed with one component alone
+  or with the components reordered is rejected. AccessGate still implements no
+  algorithm. See "Post-quantum and hybrid signatures" in the policy format
+  guide.
 - `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
   SessionArmor evidence contract (`session-armor.assurance/v1`,
   `session_assurance`) that `SessionAssurancePolicy` and the Django adapter
   previously spelled out as separate literals.
+
+### Changed
+
+- A policy signature may be up to 65,536 bytes instead of 16,384, and a signed
+  envelope up to 131,072 characters longer than its policy instead of 32,768,
+  so post-quantum signatures fit (ML-DSA-87 is 4,627 bytes, SLH-DSA up to
+  49,856). A reader on an earlier release rejects an envelope whose signature
+  is over 16,384 bytes.
 
 ### Security
 
