@@ -509,7 +509,7 @@ def test_every_recipe_imports_only_public_names_and_states_its_requirements() ->
 
 def test_every_session_assurance_failure_code_is_documented() -> None:
     source = Path(policies_module.__file__).read_text(encoding="utf-8")
-    codes = set(re.findall(r'self\._deny\("([a-z_]+)"\)', source))
+    codes = set(re.findall(r'self\._deny\(\s*"([a-z_]+)"', source))
     reasons = set(re.findall(r'Decision\.deny\(\s*"([^"]+)"', source))
     reasons.discard("Trusted session assurance is required.")
 

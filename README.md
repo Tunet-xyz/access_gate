@@ -453,6 +453,53 @@ SessionAssurancePolicy(
 )
 ```
 
+### Requiring an authentication method, and telling the user
+
+New after 1.2 (unreleased). SessionArmor (the release after 1.2) lists the
+authentication methods a session has proven, as the application recorded
+them. `required_authentication_methods` requires all the named methods, and
+`max_authentication_age` (seconds) that each was proven that recently:
+
+```python
+SessionAssurancePolicy(
+    actions={"payout.approve"},
+    required_authentication_methods={"otp"},  # the application's own method names
+    max_authentication_age=300,
+    name="session_assurance.payout",
+)
+```
+
+A bare 403 does not tell the user that entering a code would let them through.
+When the user can clear a session denial, the decision carries a challenge, and
+`session_challenge()` reads it:
+
+```python
+from access_gate import session_challenge
+
+decision = authorizer.check(request, "payout.approve")
+if not decision.allowed:
+    challenge = session_challenge(decision)
+    if challenge is None:
+        raise PermissionDenied          # not the session, or not the user's to fix
+    if challenge.action == "step_up":   # signed in; prove challenge.methods
+        return redirect("/verify/?next=" + quote(request.get_full_path()))
+    return redirect_to_login(request.get_full_path())  # "sign_in"
+```
+
+| `challenge.action` | When | Also set |
+| --- | --- | --- |
+| `sign_in` | No authenticated subject, no session or one SessionArmor just terminated, or the sign-in is older than `max_session_age` | `max_age` for an old sign-in |
+| `step_up` | A required method is missing (`authentication_method_required`) or too old (`recent_authentication_required`) | `methods`: every method to prove, missing or too old (empty: any method), and `max_age` |
+
+`challenge.to_dict()` is a JSON body for an API. Every other
+`assurance_failure` (stale or missing evidence, a subject mismatch, a missing
+binding, evidence from a path that is exempt from SessionArmor or that its
+middleware did not evaluate) is a fault in the integration that no user action
+clears, and has no challenge. A challenge says what the session lacks, not that the request will
+be allowed once it has it: the other policies are evaluated again. Evidence
+that lists no methods, including evidence from SessionArmor 1.2 or earlier,
+never meets a method requirement.
+
 `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
 evidence contract the two libraries share. See
 SessionArmor's [AccessGate integration guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md).

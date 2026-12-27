@@ -9,6 +9,14 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import cast
 
+from .challenge import (
+    CHALLENGE_KEY,
+    MAX_AUTHENTICATION_METHODS,
+    METHOD_NAME,
+    SIGN_IN,
+    STEP_UP,
+    challenge_metadata,
+)
 from .roles import RoleHierarchy
 from .types import AuthorizationRequest, Decision
 
@@ -28,6 +36,12 @@ SESSION_ASSURANCE_CONTEXT_KEY = "session_assurance"
 _MAX_BINDING_FACTORS = 32
 _MAX_BINDING_FACTOR_LENGTH = 64
 _MAX_SESSION_AGE = 31_536_000
+# Reasons SessionArmor gives for evidence it did not verify because of how the
+# application is put together, not because of the user's session: signing in
+# again changes none of them.
+_UNVERIFIED_BY_INTEGRATION = frozenset(
+    {"exempt_path", "not_evaluated", "session_evaluation_error"}
+)
 
 
 def _assurance_timestamp(value: object) -> float | None:
@@ -288,6 +302,18 @@ class SessionAssurancePolicy:
     recent sign-in. ``required_binding_factors`` names continuity factors the
     session must be bound to (for example ``{"ip"}`` or a custom ``"mtls"``);
     without it any one factor satisfies ``require_binding``.
+
+    ``required_authentication_methods`` names authentication methods the
+    session must have proven (all of them), as SessionArmor's evidence lists
+    them: ``{"otp"}`` for a one-time code, for example. The names are the
+    application's own. ``max_authentication_age`` (seconds) also requires each
+    of those to have been proven that recently; with no methods named, the
+    most recent proof of any method. Evidence that lists no methods, including
+    evidence from a SessionArmor release that predates the list, meets neither.
+
+    A denial's metadata names the cause in ``assurance_failure``. When the
+    user can clear it by signing in or by proving a method, it also carries a
+    challenge that :func:`access_gate.session_challenge` reads.
     """
 
     actions: frozenset[str] | None
@@ -298,6 +324,8 @@ class SessionAssurancePolicy:
     require_claim_binding: bool
     max_session_age: int | None
     required_binding_factors: frozenset[str]
+    required_authentication_methods: frozenset[str]
+    max_authentication_age: int | None
     name: str
     clock: Callable[[], float]
 
@@ -312,6 +340,8 @@ class SessionAssurancePolicy:
         require_claim_binding: bool = True,
         max_session_age: int | None = None,
         required_binding_factors: Collection[str] = (),
+        required_authentication_methods: Collection[str] = (),
+        max_authentication_age: int | None = None,
         name: str = "session_assurance",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -330,12 +360,26 @@ class SessionAssurancePolicy:
                 raise ValueError(f"{field_name} is outside its secure range.")
         if not isinstance(require_binding, bool) or not isinstance(require_claim_binding, bool):
             raise TypeError("session assurance requirements must be booleans.")
-        if max_session_age is not None and (
-            isinstance(max_session_age, bool)
-            or not isinstance(max_session_age, int)
-            or not 1 <= max_session_age <= _MAX_SESSION_AGE
+        for field_name, age in (
+            ("max_session_age", max_session_age),
+            ("max_authentication_age", max_authentication_age),
         ):
-            raise ValueError("max_session_age is outside its secure range.")
+            if age is not None and (
+                isinstance(age, bool)
+                or not isinstance(age, int)
+                or not 1 <= age <= _MAX_SESSION_AGE
+            ):
+                raise ValueError(f"{field_name} is outside its secure range.")
+        required_methods = _names(
+            required_authentication_methods,
+            field_name="required_authentication_methods",
+            allow_empty=True,
+        )
+        if len(required_methods) > MAX_AUTHENTICATION_METHODS or not all(
+            METHOD_NAME.fullmatch(method) for method in required_methods
+        ):
+            # Evidence never names more methods or names of another form.
+            raise ValueError("required_authentication_methods exceeds what evidence can name.")
         required_factors = _names(
             required_binding_factors, field_name="required_binding_factors", allow_empty=True
         )
@@ -353,6 +397,8 @@ class SessionAssurancePolicy:
         object.__setattr__(self, "require_claim_binding", require_claim_binding)
         object.__setattr__(self, "max_session_age", max_session_age)
         object.__setattr__(self, "required_binding_factors", required_factors)
+        object.__setattr__(self, "required_authentication_methods", required_methods)
+        object.__setattr__(self, "max_authentication_age", max_authentication_age)
         object.__setattr__(self, "name", _policy_name(name))
         object.__setattr__(self, "clock", clock)
 
@@ -360,14 +406,17 @@ class SessionAssurancePolicy:
         if not _targets(request.action, self.actions):
             return None
         if not request.subject.authenticated or not request.subject.identifier:
-            return self._deny("unauthenticated_subject")
+            return self._deny("unauthenticated_subject", challenge_metadata(SIGN_IN))
         evidence = request.context.get(self.context_key)
         if not isinstance(evidence, Mapping):
             return self._deny("missing")
         if evidence.get("schema") != SESSION_ASSURANCE_SCHEMA:
             return self._deny("unsupported_schema")
         if evidence.get("status") != "trusted":
-            return self._deny("untrusted")
+            if evidence.get("reason") in _UNVERIFIED_BY_INTEGRATION:
+                return self._deny("untrusted")
+            # Not signed in, or the session was just terminated.
+            return self._deny("untrusted", challenge_metadata(SIGN_IN))
         if evidence.get("subject_identifier") != request.subject.identifier:
             return self._deny("subject_mismatch")
         session_identifier = evidence.get("session_identifier")
@@ -403,7 +452,9 @@ class SessionAssurancePolicy:
             return self._deny("stale_verification")
         if self.max_session_age is not None and now - established > self.max_session_age:
             # Fresh verification does not make an old sign-in recent.
-            return self._deny("session_too_old")
+            return self._deny(
+                "session_too_old", challenge_metadata(SIGN_IN, max_age=self.max_session_age)
+            )
         factors = evidence.get("binding_factors")
         if (self.require_binding or self.required_binding_factors) and (
             not isinstance(factors, tuple | list)
@@ -422,11 +473,63 @@ class SessionAssurancePolicy:
             return self._deny("binding_factor_required")
         if self.require_claim_binding and evidence.get("claims_bound") is not True:
             return self._deny("claim_binding_required")
+        if self.required_authentication_methods or self.max_authentication_age is not None:
+            return self._authentication(
+                evidence, established=established, verified=verified, now=now
+            )
         return None
 
-    def _deny(self, code: str) -> Decision:
+    def _authentication(
+        self, evidence: Mapping[str, object], *, established: float, verified: float, now: float
+    ) -> Decision | None:
+        """Deny unless the session proved the required methods, recently enough."""
+
+        listed = evidence.get("authentication")
+        if listed is None:
+            # Evidence from a SessionArmor release that does not list methods.
+            listed = {}
+        if not isinstance(listed, Mapping) or len(listed) > MAX_AUTHENTICATION_METHODS:
+            return self._deny("invalid_authentication_evidence")
+        proven: dict[str, float] = {}
+        for method, value in listed.items():
+            when = _assurance_timestamp(value)
+            if (
+                not isinstance(method, str)
+                or not METHOD_NAME.fullmatch(method)
+                or when is None
+                # A method is proven during the session that reports it.
+                or not established - self.clock_skew <= when <= verified + self.clock_skew
+            ):
+                return self._deny("invalid_authentication_evidence")
+            proven[method] = when
+        limit = self.max_authentication_age
+        required = self.required_authentication_methods
+        missing = required - proven.keys()
+        stale = (
+            frozenset()
+            if limit is None
+            else frozenset(m for m in required - missing if now - proven[m] > limit)
+        )
+        if missing or stale:
+            # One challenge names everything to prove, so the user is not sent
+            # back a second time for a method that was listed but too old.
+            return self._deny(
+                "authentication_method_required"
+                if missing
+                else "recent_authentication_required",
+                challenge_metadata(STEP_UP, methods=tuple(sorted(missing | stale)), max_age=limit),
+            )
+        if limit is None or required or (proven and now - max(proven.values()) <= limit):
+            return None
+        # No method is named, so any will do.
+        return self._deny(
+            "recent_authentication_required", challenge_metadata(STEP_UP, max_age=limit)
+        )
+
+    def _deny(self, code: str, challenge: Mapping[str, object] | None = None) -> Decision:
+        metadata: dict[str, object] = {"assurance_failure": code}
+        if challenge is not None:
+            metadata[CHALLENGE_KEY] = challenge
         return Decision.deny(
-            "Trusted session assurance is required.",
-            policy=self.name,
-            metadata={"assurance_failure": code},
+            "Trusted session assurance is required.", policy=self.name, metadata=metadata
         )

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SessionAssurancePolicy(required_authentication_methods=...,
+  max_authentication_age=...)` requires authentication methods that
+  SessionArmor's evidence lists (the release after SessionArmor 1.2), and how
+  recently they were proven. New `assurance_failure` codes:
+  `authentication_method_required`, `recent_authentication_required` and
+  `invalid_authentication_evidence`. Evidence that lists no methods never
+  meets a requirement.
+- `session_challenge(decision)` and `SessionChallenge`: what the user can do
+  about a session denial. `sign_in` for no authenticated subject, no trusted
+  session or a sign-in older than `max_session_age`; `step_up` with the
+  methods to prove and their maximum age. Other session denials are faults in
+  the integration and carry no challenge. The policy stores the challenge in
+  the denial's metadata under `challenge`.
+- MCP reference recipe `step_up_challenge`, workflow `step_up_by_method`, and
+  the three new denial codes in the `denial-reasons` reference.
 - `access_gate.adapters.drf` for Django REST Framework (`AccessGate[drf]`):
   `AccessGatePermission` maps each ViewSet action or HTTP method to an
   AccessGate action and denies anything unmapped. `object_action()` marks an

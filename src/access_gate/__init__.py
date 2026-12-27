@@ -27,6 +27,7 @@ from .abac import (
     loads_policy,
 )
 from .analysis import PolicyFinding, lint_policies
+from .challenge import SessionChallenge, session_challenge
 from .engine import AuthorizationEngine, ErrorMode
 from .exceptions import AuthorizationDenied
 from .filtering import (
@@ -162,6 +163,7 @@ __all__ = [
     "SequenceStore",
     "SequenceStoreError",
     "SessionAssurancePolicy",
+    "SessionChallenge",
     "ShadowAuthorizationEngine",
     "ShadowComparison",
     "ShadowOutcome",
@@ -185,6 +187,7 @@ __all__ = [
     "loads_signed_policy_set",
     "policy_fingerprint",
     "policy_set_fingerprint",
+    "session_challenge",
 ]
 
 __version__ = "1.2.0"

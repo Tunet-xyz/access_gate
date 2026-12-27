@@ -63,6 +63,8 @@
       "RoleHierarchy",
       "lint_policies",
       "PolicyFinding",
+      "session_challenge",
+      "SessionChallenge",
       "ResourceSchema",
       "ResourceField",
       "FieldType",
@@ -332,6 +334,11 @@
           "id": "lint_policy_set",
           "goal": "Find mistakes in a policy set before it is deployed with the lint_policies tool, accessgate lint or lint_policies() in a test (recipe lint_policy_set): unresolvable paths, constant conditions, contradictions, deny rules that abstain on missing attributes, grants another policy always overrides, and actions nothing can allow.",
           "approval": "user decides whether each finding is a mistake or intended, and which codes to ignore; a clean lint is not a substitute for policy test cases"
+        },
+        {
+          "id": "step_up_by_method",
+          "goal": "Require an authentication method (a one-time code, a passkey) and how recently it was proven with SessionAssurancePolicy(required_authentication_methods=..., max_authentication_age=...), and turn the denial into a sign-in or step-up prompt with session_challenge() (recipe step_up_challenge).",
+          "approval": "user chooses the method names and ages; the application verifies each method itself and records it with SessionArmor, which verifies nothing about the method"
         }
       ]
     },
@@ -443,6 +450,11 @@
             "requires": "AccessGate 1.3 or later",
             "code": "from access_gate import (\n    AuthorizationEngine,\n    RoleHierarchy,\n    RolePolicy,\n    Subject,\n)\n\n# A role maps to the roles it inherits: an admin is an editor, an editor is a viewer.\nhierarchy = RoleHierarchy({\"admin\": {\"editor\"}, \"editor\": {\"viewer\"}})\nassert hierarchy.expand({\"admin\"}) == {\"admin\", \"editor\", \"viewer\"}\nassert hierarchy.expand({\"viewer\"}) == {\"viewer\"}\n\nengine = AuthorizationEngine(\n    [\n        RolePolicy({\"viewer\"}, actions={\"report.read\"}, hierarchy=hierarchy, name=\"readers\"),\n        RolePolicy({\"admin\"}, actions={\"report.delete\"}, hierarchy=hierarchy, name=\"admins\"),\n        # No hierarchy: this policy matches the exact role only.\n        RolePolicy({\"viewer\"}, actions={\"report.subscribe\"}, name=\"subscribers\"),\n    ]\n)\n\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}))\neditor = Subject(\"user-2\", roles=frozenset({\"editor\"}))\n\nassert engine.authorize(admin, \"report.read\").allowed\nassert engine.authorize(editor, \"report.read\").allowed\n# Inheritance runs one way: an editor is not an admin.\nassert not engine.authorize(editor, \"report.delete\").allowed\n# A policy without a hierarchy ignores inheritance.\nassert not engine.authorize(admin, \"report.subscribe\").allowed\n# The subject keeps the roles the resolver gave it.\nassert admin.roles == {\"admin\"}\n\n# A cycle is refused when the hierarchy is built.\ntry:\n    RoleHierarchy({\"a\": {\"b\"}, \"b\": {\"a\"}})\nexcept ValueError as error:\n    assert \"cycle\" in str(error)\nelse:\n    raise AssertionError(\"the cycle was accepted\")\n\n# A hierarchy is configuration to review like a policy. It round-trips through JSON.\nassert RoleHierarchy.from_dict(hierarchy.to_dict()) == hierarchy\n"
           },
+          "step_up_challenge": {
+            "summary": "Require a one-time code proven in the last five minutes for a sensitive action, and tell the user what to do when the session lacks it with session_challenge().",
+            "requires": "AccessGate 1.3 or later (the methods come from SessionArmor 1.3 or later: establish(authentication_methods=...) and record_authentication())",
+            "code": "import time\n\nfrom access_gate import (\n    SESSION_ASSURANCE_CONTEXT_KEY,\n    SESSION_ASSURANCE_SCHEMA,\n    AuthorizationEngine,\n    RolePolicy,\n    SessionAssurancePolicy,\n    Subject,\n    session_challenge,\n)\n\nengine = AuthorizationEngine(\n    [\n        # Every action needs a trusted session verified in the last 30 seconds.\n        SessionAssurancePolicy(),\n        # Approving a payout also needs a one-time code entered in the last 5 minutes.\n        SessionAssurancePolicy(\n            actions={\"payout.approve\"},\n            required_authentication_methods={\"otp\"},\n            max_authentication_age=300,\n            name=\"payout_step_up\",\n        ),\n        RolePolicy({\"treasurer\"}, actions={\"payout.approve\", \"payout.read\"}),\n    ]\n)\n\nnow = time.time()\n\n\ndef evidence(**seconds_ago: float) -> dict[str, object]:\n    # In Django this is request.session_assurance.to_authorization_context(); the\n    # adapter's default_context_resolver() puts it in the context for you. The\n    # method names are yours: the session lists what your code recorded.\n    return {\n        \"schema\": SESSION_ASSURANCE_SCHEMA,\n        \"status\": \"trusted\",\n        \"reason\": \"validated\",\n        \"subject_identifier\": \"user-42\",\n        \"session_identifier\": \"0\" * 64,\n        \"established_at\": now - 3_600,\n        \"verified_at\": now,\n        \"last_activity_at\": now,\n        \"binding_factors\": [\"ip\", \"user_agent\"],\n        \"claims_bound\": True,\n        \"authentication\": {method: now - ago for method, ago in seconds_ago.items()},\n    }\n\n\ntreasurer = Subject(\"user-42\", roles=frozenset({\"treasurer\"}))\n\n\ndef approve(**seconds_ago: float):\n    return engine.authorize(\n        treasurer,\n        \"payout.approve\",\n        context={SESSION_ASSURANCE_CONTEXT_KEY: evidence(**seconds_ago)},\n    )\n\n\n# Signed in with a password an hour ago: no code yet.\ndenied = approve(pwd=3_600)\nassert not denied.allowed\nchallenge = session_challenge(denied)\nassert challenge is not None\n# Answer 403 with this body, or redirect to the page that asks for the code.\nassert challenge.to_dict() == {\n    \"action\": \"step_up\",\n    \"reason\": \"authentication_method_required\",\n    \"methods\": [\"otp\"],\n    \"max_age\": 300,\n}\n\n# After your view verified the code and SessionArmor recorded it.\nassert approve(pwd=3_600, otp=20).allowed\n\n# The code ages; the session does not have to end for it to be asked again.\nstale = session_challenge(approve(pwd=3_600, otp=301))\nassert stale is not None and stale.reason == \"recent_authentication_required\"\nassert stale.methods == (\"otp\",)\n\n# A denial that is not the user's to clear carries no challenge.\nother = engine.authorize(Subject(\"user-7\"), \"payout.approve\", context={})\nassert not other.allowed and session_challenge(other) is None\n"
+          },
           "lint_policy_set": {
             "summary": "Check a policy set for mistakes that hold for every request with lint_policies(), and keep it clean in a test.",
             "requires": "AccessGate 1.3 or later",
@@ -498,7 +510,7 @@
           "unauthenticated_subject": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
             "meaning": "The subject is not authenticated, so no session can vouch for it.",
-            "fix": "Sign the user in before the protected action."
+            "fix": "Sign the user in before the protected action. session_challenge(decision) returns action sign_in."
           },
           "missing": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
@@ -513,7 +525,7 @@
           "untrusted": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
             "meaning": "The evidence status is not trusted: SessionArmor did not verify this session on this request (exempt path, unauthenticated, terminated).",
-            "fix": "Do not exempt the path from SessionSecurityMiddleware; read the evidence reason."
+            "fix": "Read the evidence reason. For exempt_path, not_evaluated or session_evaluation_error, fix the integration (do not exempt the path from SessionSecurityMiddleware; put the middleware before the code that authorizes): there is no challenge. For any other reason the user is not signed in or the session was terminated, and session_challenge(decision) returns action sign_in."
           },
           "subject_mismatch": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
@@ -548,7 +560,7 @@
           "session_too_old": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
             "meaning": "The session was established longer ago than max_session_age.",
-            "fix": "Ask the user to sign in again (step-up), then call SessionArmor's establish()."
+            "fix": "Ask the user to sign in again, then call SessionArmor's establish(). session_challenge(decision) returns action sign_in with max_age."
           },
           "binding_required": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
@@ -564,6 +576,21 @@
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
             "meaning": "claims_bound is False and require_claim_binding is True.",
             "fix": "Leave SESSION_ARMOR_DETECT_CLAIM_DRIFT on."
+          },
+          "authentication_method_required": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence does not list a method in required_authentication_methods: the session never proved it, or the evidence comes from a SessionArmor release that does not list methods (1.2 and earlier).",
+            "fix": "Verify the method in your own view, then call SessionArmor's record_authentication(); pass authentication_methods to establish() at sign-in. session_challenge(decision) returns action step_up with every method to prove, missing or too old (recipe step_up_challenge)."
+          },
+          "recent_authentication_required": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "A required method, or with no methods named the most recent one, was proven longer ago than max_authentication_age.",
+            "fix": "Ask the user to prove the method again and call SessionArmor's record_authentication(). session_challenge(decision) returns action step_up with the stale methods and max_age."
+          },
+          "invalid_authentication_evidence": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence's authentication entry is not a mapping of at most 16 method names to times within the session (established_at to verified_at, give or take clock_skew).",
+            "fix": "Pass SessionAssurance.to_authorization_context() unchanged; do not build or edit the authentication mapping by hand."
           }
         },
         "error-modes": {

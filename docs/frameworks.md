@@ -196,6 +196,42 @@ async views are supported.
 
 SessionArmor has matching adapters for the same frameworks. Install both, add
 `SessionAssurancePolicy()` to the engine, and every decision requires a session
-that SessionArmor verified on that request. The
+that SessionArmor verified on that request.
+
+When a policy requires an authentication method
+(`SessionAssurancePolicy(required_authentication_methods={"otp"})`), answer the
+denial with what the user can do, not a bare 403. `check()` returns the
+decision in every adapter, and `session_challenge()` reads the challenge:
+
+```python
+from access_gate import session_challenge
+
+# FastAPI
+decision = await authorizer.check(request, "payout.approve")
+if not decision.allowed:
+    challenge = session_challenge(decision)
+    if challenge is None:
+        raise HTTPException(403, "Forbidden")
+    status = 401 if challenge.action == "sign_in" else 403
+    raise HTTPException(status, detail=challenge.to_dict())
+```
+
+In Django, a `denial_handler` does the same for every `require()`:
+
+```python
+def challenge_or_forbid(request, decision):
+    challenge = session_challenge(decision)
+    if challenge is not None and challenge.action == "step_up":
+        return redirect("/verify/?next=" + quote(request.get_full_path()))
+    if challenge is not None:
+        return redirect_to_login(request.get_full_path())
+    raise PermissionDenied
+
+authorizer = DjangoAuthorizer(engine, denial_handler=challenge_or_forbid)
+```
+
+The challenge names authentication methods and ages, nothing about the
+session or the resource. Send it only in the response to the request that was
+denied. The
 [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses the two together.
