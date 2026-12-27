@@ -60,6 +60,18 @@
       "DecisionTrace",
       "PolicyStep",
       "StepOutcome",
+      "RoleHierarchy",
+      "ManagedPolicySet",
+      "RefreshResult",
+      "RefreshStatus",
+      "PolicySource",
+      "FilePolicySource",
+      "CallablePolicySource",
+      "PolicySourceError",
+      "SequenceStore",
+      "FileSequenceStore",
+      "MemorySequenceStore",
+      "SequenceStoreError",
       "access_gate.testing.PolicyCase",
       "access_gate.testing.assert_policy_cases",
       "access_gate.testing.run_policy_cases",
@@ -291,6 +303,16 @@
           "id": "observe_decisions",
           "goal": "Log every decision and count decisions by effect, action and policy with access_gate.observability (recipe audit_log_and_metrics).",
           "approval": "user reviews where the audit log goes and how long it is kept; subjects and resources are never metric labels"
+        },
+        {
+          "id": "inherit_roles",
+          "goal": "Let a role include other roles with RoleHierarchy and RolePolicy(hierarchy=...); inheritance applies in that policy only (recipe role_inheritance).",
+          "approval": "user reviews the hierarchy like a policy: every role that inherits another is granted what the other is"
+        },
+        {
+          "id": "reload_policy_set",
+          "goal": "Load a signed policy set from a file or a callable with ManagedPolicySet and replace it safely while the application runs (recipe managed_policy_set).",
+          "approval": "required: who can write the sequence store, expiry renewal and how a remote source is fetched are operational decisions"
         }
       ]
     },
@@ -396,6 +418,16 @@
             "summary": "Check policy files in CI with the accessgate command: validate them, run a table of cases, and print the fingerprint a release must match.",
             "requires": "AccessGate 1.3 or later",
             "code": "# The same three commands in a shell:\n#   accessgate validate policies.json\n#   accessgate test --policies policies.json --cases cases.json --require-exercised\n#   accessgate fingerprint policies.json\nimport json\nimport tempfile\nfrom pathlib import Path\n\nfrom access_gate.cli import main\n\nPOLICIES = [\n    {\n        \"schema_version\": \"access_gate.policy.v1\",\n        \"type\": \"attribute_policy\",\n        \"name\": \"finance_reads_reports\",\n        \"actions\": [\"report.read\"],\n        \"match_effect\": \"allow\",\n        \"on_no_match\": \"deny\",\n        \"on_indeterminate\": \"deny\",\n        \"condition\": {\n            \"type\": \"comparison\",\n            \"operator\": \"eq\",\n            \"left\": {\"source\": \"subject\", \"path\": \"attributes.department\"},\n            \"right\": {\"value\": \"finance\"},\n        },\n    }\n]\nCASES = {\n    \"cases\": [\n        {\n            \"name\": \"finance reads\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"allow\",\n            \"policy\": \"finance_reads_reports\",\n        },\n        {\n            \"name\": \"sales does not\",\n            \"subject\": {\"identifier\": \"user-2\", \"attributes\": {\"department\": \"sales\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"deny\",\n        },\n        {\n            \"name\": \"an action no policy names is denied\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.delete\",\n            \"expect\": \"deny\",\n        },\n    ]\n}\n\nwith tempfile.TemporaryDirectory() as folder:\n    policies = Path(folder, \"policies.json\")\n    cases = Path(folder, \"cases.json\")\n    policies.write_text(json.dumps(POLICIES))\n    cases.write_text(json.dumps(CASES))\n\n    # Exit status: 0 passed, 1 a policy or case failed, 2 the input could not be read.\n    assert main([\"validate\", str(policies)]) == 0\n    assert main(\n        [\"test\", \"--policies\", str(policies), \"--cases\", str(cases), \"--require-exercised\"]\n    ) == 0\n    assert main([\"fingerprint\", str(policies)]) == 0\n"
+          },
+          "role_inheritance": {
+            "summary": "Role inheritance with RoleHierarchy: a RolePolicy given the hierarchy accepts a role that includes a required one. Other policies and the subject are not changed.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "from access_gate import (\n    AuthorizationEngine,\n    RoleHierarchy,\n    RolePolicy,\n    Subject,\n)\n\n# A role maps to the roles it inherits: an admin is an editor, an editor is a viewer.\nhierarchy = RoleHierarchy({\"admin\": {\"editor\"}, \"editor\": {\"viewer\"}})\nassert hierarchy.expand({\"admin\"}) == {\"admin\", \"editor\", \"viewer\"}\nassert hierarchy.expand({\"viewer\"}) == {\"viewer\"}\n\nengine = AuthorizationEngine(\n    [\n        RolePolicy({\"viewer\"}, actions={\"report.read\"}, hierarchy=hierarchy, name=\"readers\"),\n        RolePolicy({\"admin\"}, actions={\"report.delete\"}, hierarchy=hierarchy, name=\"admins\"),\n        # No hierarchy: this policy matches the exact role only.\n        RolePolicy({\"viewer\"}, actions={\"report.subscribe\"}, name=\"subscribers\"),\n    ]\n)\n\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}))\neditor = Subject(\"user-2\", roles=frozenset({\"editor\"}))\n\nassert engine.authorize(admin, \"report.read\").allowed\nassert engine.authorize(editor, \"report.read\").allowed\n# Inheritance runs one way: an editor is not an admin.\nassert not engine.authorize(editor, \"report.delete\").allowed\n# A policy without a hierarchy ignores inheritance.\nassert not engine.authorize(admin, \"report.subscribe\").allowed\n# The subject keeps the roles the resolver gave it.\nassert admin.roles == {\"admin\"}\n\n# A cycle is refused when the hierarchy is built.\ntry:\n    RoleHierarchy({\"a\": {\"b\"}, \"b\": {\"a\"}})\nexcept ValueError as error:\n    assert \"cycle\" in str(error)\nelse:\n    raise AssertionError(\"the cycle was accepted\")\n\n# A hierarchy is configuration to review like a policy. It round-trips through JSON.\nassert RoleHierarchy.from_dict(hierarchy.to_dict()) == hierarchy\n"
+          },
+          "managed_policy_set": {
+            "summary": "Load a signed policy set from a file with ManagedPolicySet, refresh it while running, and see a newer release accepted and a rollback rejected.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "import hmac\nimport tempfile\nimport time\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\nfrom access_gate import (\n    AttributePolicy,\n    AuthorizationEngine,\n    ContextAttribute,\n    FilePolicySource,\n    FileSequenceStore,\n    ManagedPolicySet,\n    RefreshStatus,\n    Subject,\n    dumps_signed_policy_set,\n)\n\n# HMAC keeps this recipe self-contained. A deployment signs with an asymmetric\n# algorithm such as Ed25519 (recipe signed_policy_set_release) and gives the\n# application the public key only.\nSECRET = b\"demo-only\"\n\n\n@dataclass\nclass DemoSigner:\n    key_id: str = \"release-2027\"\n    algorithm: str = \"demo-hmac-sha256\"\n\n    def sign(self, payload: bytes) -> bytes:\n        return hmac.digest(SECRET, payload, \"sha256\")\n\n\nclass DemoVerifier:\n    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:\n        return (\n            key_id == \"release-2027\"\n            and algorithm == \"demo-hmac-sha256\"\n            and hmac.compare_digest(signature, hmac.digest(SECRET, payload, \"sha256\"))\n        )\n\n\ndef release(sequence: int, name: str) -> str:\n    policy = AttributePolicy(\n        ContextAttribute(\"device.trusted\").equals(True), actions={\"document.read\"}, name=name\n    )\n    return dumps_signed_policy_set(\n        [policy],\n        DemoSigner(),\n        sequence=sequence,\n        expires_at=int(time.time()) + 3_600,\n        audience=\"prod\",\n    )\n\n\nwith tempfile.TemporaryDirectory() as folder:\n    policy_file = Path(folder, \"policies.signed.json\")\n    # The sequence file must be writable by the application only, never by\n    # whoever can replace the policy file.\n    sequence_store = FileSequenceStore(Path(folder, \"policy-sequence\"))\n    policy_file.write_text(release(41, \"v41\"), encoding=\"utf-8\")\n\n    # Raises if the first release cannot be read or does not verify.\n    managed = ManagedPolicySet(\n        FilePolicySource(policy_file),\n        DemoVerifier(),\n        engine_factory=lambda accepted: AuthorizationEngine(\n            accepted.policies, policy_set_id=accepted.fingerprint\n        ),\n        algorithms={\"demo-hmac-sha256\"},\n        key_ids={\"release-2027\"},\n        audience=\"prod\",\n        sequence_store=sequence_store,\n        refresh_interval=60.0,  # a decision re-reads the file once this has passed\n    )\n    user = Subject(\"user-1\")\n    trusted = {\"device\": {\"trusted\": True}}\n\n    # Decide through the managed set, not through an engine kept from it.\n    assert managed.authorize(user, \"document.read\", context=trusted).policy == \"v41\"\n    assert sequence_store.load() == 41\n\n    # A newer release replaces the engine. refresh() reads the file now.\n    policy_file.write_text(release(42, \"v42\"), encoding=\"utf-8\")\n    result = managed.refresh()\n    assert result.status is RefreshStatus.UPDATED and result.sequence == 42\n    assert managed.authorize(user, \"document.read\", context=trusted).policy == \"v42\"\n    assert sequence_store.load() == 42\n\n    # Putting the genuine older release back is rejected. Release 42 keeps serving.\n    policy_file.write_text(release(41, \"v41\"), encoding=\"utf-8\")\n    result = managed.refresh()\n    assert result.status is RefreshStatus.REJECTED and result.sequence == 42\n    assert result.reason == \"The signed policy set is older than the minimum accepted sequence.\"\n    assert managed.authorize(user, \"document.read\", context=trusted).policy == \"v42\"\n\n    # So is a file that is not a signed policy set.\n    policy_file.write_text(\"{}\", encoding=\"utf-8\")\n    assert managed.refresh().status is RefreshStatus.REJECTED\n    assert managed.release.sequence == 42 and not managed.is_expired()\n"
           }
         },
         "denial-reasons": {

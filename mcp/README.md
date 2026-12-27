@@ -115,6 +115,8 @@ from working code:
 | `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |
 | `audit_log_and_metrics` | A log line and a counter for every decision |
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
+| `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
+| `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
 
 `denial-reasons` maps every built-in denial reason and every
 `assurance_failure` code to its meaning and fix.

@@ -30,9 +30,11 @@ extension failures, abstention, and ambiguous results must not create access.
 | --- | --- | --- |
 | Missing, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
+| Role inheritance grants more than intended, or changes policies that were not written for it | `RoleHierarchy` is immutable, bounded and refuses cycles; inherited roles exist only inside a `RolePolicy` that was given the hierarchy, never in the subject, the engine, a deny policy or an ABAC condition | Review a hierarchy like a policy and keep it in trusted configuration; check every policy before expanding roles in a resolver |
 | Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, approval and distribution |
 | A policy change silently widens or removes access when it is enforced | `ShadowAuthorizationEngine` evaluates the candidate on live requests and reports `would_allow` and `would_deny` without changing any decision | Run the candidate in shadow on representative traffic and review every `would_allow` before enforcing |
 | A genuine but withdrawn, expired or other environment's policy set is put back | `loads_signed_policy_set()` verifies the signature, then refuses a `sequence` below `minimum_sequence`, a future `issued_at`, a passed `expires_at` and a different `audience` | Keep the last accepted sequence where the policy file's writer cannot change it; renew releases before they expire |
+| A running application takes up a withdrawn, unverified or half-written policy set, or keeps serving an expired one | `ManagedPolicySet` replaces its engine only with a verified release that has a higher sequence, pins algorithms and keys, stores the sequence before the swap, denies every decision once the release in use has expired, and reports refusals as fixed text | Keep the sequence store writable by the application only; renew before expiry and alert on rejected refreshes; secure the callable that fetches a remote source; decide through the managed set, not through an engine kept from it |
 | A quantum computer, or a flaw in one algorithm, forges a policy signature | Hybrid envelopes (`HybridPolicySigner`, `HybridPolicySignatureVerifier`) need every component signature; signatures up to 65,536 bytes fit ML-DSA and SLH-DSA | Choose and operate the algorithms and keys; re-sign policies in use and retire classical-only keys |
 | Signature algorithm or key confusion | `loads_signed_policy(algorithms=..., key_ids=...)` refuses an unpinned algorithm or key before the verifier runs | Pin both, and keep the verifier's own trust store strict |
 | Policy or audit extension raises or returns an invalid value | Fail-closed error modes and result validation; a failure ignored under `ErrorMode.IGNORE` is named in the audited decision | Do not select permissive modes for security-critical extensions |
@@ -77,6 +79,19 @@ a key-management or cryptography policy.
   checks, but only against the last accepted sequence the deployment supplies:
   if that number can be rewritten by whoever replaces the policy file, an old
   release loads. Key custody and distribution belong to the deployment.
+- A role hierarchy is trusted configuration that widens access: every role that
+  inherits another is granted what the other is. AccessGate checks its shape,
+  not its intent, and does not check that the roles a policy requires appear in
+  it. A resolver that calls `hierarchy.expand()` itself puts inherited roles in
+  front of deny policies and ABAC conditions ([role inheritance](roles.md)).
+- `ManagedPolicySet` resists rollback only as far as its sequence store does. A
+  sequence file that the policy file's writer can write, replace or delete
+  defeats it after a restart; with no store the protection lasts one process
+  lifetime; `FileSequenceStore` does not lock between processes. An engine kept
+  from `managed.engine` is not refreshed and does not stop at expiry. A lazy
+  refresh reads the source in a thread that is serving a request, and each
+  process refreshes by itself, so for up to one interval processes can serve
+  different releases ([reloading a signed policy set](policy-source.md)).
 - Django REST Framework loads an object before its object-level decision, so a
   denied caller can tell a missing object (404) from a forbidden one (403), and
   its `OPTIONS` metadata and browsable API make audited decisions for actions

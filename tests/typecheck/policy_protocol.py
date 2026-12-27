@@ -1,4 +1,7 @@
-"""Type-checked by tests/test_typing.py: built-in policies must satisfy ``Policy``."""
+"""Type-checked by tests/test_typing.py: built-in policies must satisfy ``Policy``.
+
+The built-in policy sources and sequence stores must satisfy their protocols too.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +10,18 @@ from access_gate import (
     AuthenticatedPolicy,
     AuthorizationEngine,
     AuthorizationRequest,
+    CallablePolicySource,
     Decision,
+    FilePolicySource,
+    FileSequenceStore,
     FunctionPolicy,
+    MemorySequenceStore,
     OwnerPolicy,
     Policy,
+    PolicySource,
+    RoleHierarchy,
     RolePolicy,
+    SequenceStore,
     SessionAssurancePolicy,
     SubjectAttribute,
     TenantBoundaryPolicy,
@@ -34,6 +44,12 @@ policies: list[Policy] = [
     SessionAssurancePolicy(actions={"records.read"}),
     AttributePolicy(SubjectAttribute("tenant").equals("acme"), actions={"records.read"}),
     RolePolicy({"reader"}, actions={"records.read"}),
+    RolePolicy(
+        {"reader"},
+        actions={"records.list"},
+        hierarchy=RoleHierarchy({"editor": {"reader"}}),
+        name="inherited",
+    ),
     OwnerPolicy(actions={"records.read"}),
     TenantBoundaryPolicy(actions={"records.read"}),
     FunctionPolicy("function", abstain, actions={"records.read"}),
@@ -41,3 +57,9 @@ policies: list[Policy] = [
 ]
 engine = AuthorizationEngine(policies)
 inline_engine = AuthorizationEngine([RolePolicy({"admin"}, actions={"users.list"})])
+
+sources: list[PolicySource] = [
+    FilePolicySource("policies.signed.json"),
+    CallablePolicySource(lambda: "{}"),
+]
+stores: list[SequenceStore] = [FileSequenceStore("policy-sequence"), MemorySequenceStore()]

@@ -6,8 +6,9 @@ are not release evidence.
 
 ## In scope
 
-- `src/access_gate`: core values, policies, ABAC, strategies, engine, adapters,
-  integrity envelope, schemas, and MCP implementation.
+- `src/access_gate`: core values, policies, role hierarchy, ABAC, strategies,
+  engine, adapters, integrity envelope, policy source and sequence store,
+  schemas, and MCP implementation.
 - Public exports and the optional Django, Django REST Framework, FastAPI,
   Starlette and Flask adapters.
 - The `accessgate` command, including its Ed25519 signing and verification, and

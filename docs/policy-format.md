@@ -77,6 +77,9 @@ save_last_accepted_sequence(release.sequence)
   an outage. Choose it with a renewal process in place, and call
   `release.is_expired()` in a long-running process that should not keep serving a
   release past its end. `clock_skew` defaults to 60 seconds and may be at most 300.
+- `ManagedPolicySet` does the loading, the stored sequence, the expiry check and
+  the replacement of a running engine for you
+  ([reloading a signed policy set](policy-source.md)).
 - The envelope version differs from a single policy's, so neither can be
   presented as the other.
 - Key custody, distribution, and approval of what gets signed stay with the

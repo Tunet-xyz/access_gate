@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import cast
 
+from .roles import RoleHierarchy
 from .types import AuthorizationRequest, Decision
 
 
@@ -99,13 +100,20 @@ class FunctionPolicy:
 
 @dataclass(frozen=True, slots=True)
 class RolePolicy:
-    """Allow subjects possessing any or all required roles."""
+    """Allow subjects possessing any or all required roles.
+
+    With ``hierarchy`` the subject's roles are matched together with every role
+    they inherit, so a role that includes a required one satisfies it. Only this
+    policy sees the inherited roles: the subject, other policies and the audit
+    record keep the roles the resolver supplied.
+    """
 
     required_roles: frozenset[str]
     actions: frozenset[str] | None = None
     require_all: bool = False
     on_miss: MissEffect = MissEffect.DENY
     name: str = "role"
+    hierarchy: RoleHierarchy | None = None
 
     def __init__(
         self,
@@ -115,6 +123,7 @@ class RolePolicy:
         require_all: bool = False,
         on_miss: MissEffect = MissEffect.DENY,
         name: str = "role",
+        hierarchy: RoleHierarchy | None = None,
     ) -> None:
         object.__setattr__(
             self,
@@ -125,15 +134,20 @@ class RolePolicy:
             raise TypeError("require_all must be a boolean.")
         if not isinstance(on_miss, MissEffect):
             raise TypeError("on_miss must be a MissEffect value.")
+        if hierarchy is not None and not isinstance(hierarchy, RoleHierarchy):
+            raise TypeError("hierarchy must be a RoleHierarchy or None.")
         object.__setattr__(self, "actions", _actions(actions))
         object.__setattr__(self, "require_all", require_all)
         object.__setattr__(self, "on_miss", on_miss)
         object.__setattr__(self, "name", _policy_name(name))
+        object.__setattr__(self, "hierarchy", hierarchy)
 
     def evaluate(self, request: AuthorizationRequest) -> Decision | None:
         if not _targets(request.action, self.actions):
             return None
         roles = request.subject.roles
+        if self.hierarchy is not None:
+            roles = self.hierarchy.expand(roles)
         matches = (
             self.required_roles <= roles
             if self.require_all

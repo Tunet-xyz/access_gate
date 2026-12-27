@@ -75,7 +75,9 @@ names must be non-empty and unique within an engine so evidence is unambiguous.
 
 ## Authorization models
 
-RBAC is represented by exact `RolePolicy` rules. ABAC uses an
+RBAC is represented by exact `RolePolicy` rules. A `RolePolicy` that is given a
+`RoleHierarchy` also accepts a role that inherits a required one; inheritance
+applies inside that policy only ([role inheritance](roles.md)). ABAC uses an
 `AttributePolicy` condition tree over subject, resource, action, and context
 namespaces. `OwnerPolicy` and `TenantBoundaryPolicy` cover common relationship
 and scope boundaries. All of them implement the same `Policy` protocol and are
@@ -100,4 +102,6 @@ separate code/configuration integrity process. A signed policy set
 (`loads_signed_policy_set()`) refuses a release older than the sequence the host
 last accepted, one that has expired, and one signed for another audience. Key
 custody, activation, revocation, and safe storage of the last accepted sequence
-belong to the host.
+belong to the host. `ManagedPolicySet` loads such a set from a file or a callable
+and replaces a running engine only with a newer release that verifies
+([reloading a signed policy set](policy-source.md)).

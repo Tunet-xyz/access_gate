@@ -37,6 +37,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CallbackMetricsSink`. Subjects and resources are never metric labels.
 - `DjangoAuthorizer.check(..., resource_resolver=...)` resolves the resource
   under the authorizer's `resolver_error_mode`, as `require()` already did.
+- `RoleHierarchy` (`access_gate.roles`) and `RolePolicy(..., hierarchy=...)`:
+  role inheritance. A hierarchy maps each role to the roles it inherits, is
+  immutable, refuses cycles, and holds at most 1,024 roles and 16,384 edges.
+  A policy given one matches the subject's roles together with every role they
+  inherit. The default, `hierarchy=None`, is unchanged, and the engine never
+  expands roles for other policies.
+- `ManagedPolicySet` (`access_gate.policy_source`) loads a signed policy set
+  from a `FilePolicySource` or a `CallablePolicySource`, and refreshes it on
+  demand or lazily after `refresh_interval`. Only a verified release with a
+  higher sequence replaces the engine; anything else is `REJECTED` and the
+  release in use keeps serving. Once the release in use has expired every
+  decision is an audited denial by `access_gate.policy_source`.
+  `FileSequenceStore` keeps the last accepted sequence in an atomically
+  replaced file, and `MemorySequenceStore` in memory. No network client and
+  no background thread.
+- MCP recipes `role_inheritance` and `managed_policy_set`, and the workflows
+  `inherit_roles` and `reload_policy_set`.
+- Guides: role inheritance, and reloading a signed policy set.
 - MCP recipes `drf_permission`, `fastapi_authorizer`, `flask_authorizer`,
   `audit_log_and_metrics` and `policy_files_in_ci`, and the workflows
   `guard_web_framework`, `check_policy_files` and `observe_decisions`.
