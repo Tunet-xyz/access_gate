@@ -8,9 +8,10 @@ from functools import partial, wraps
 from inspect import isawaitable
 from typing import TypeVar, cast
 
-from flask import abort, current_app, g, has_request_context, request
+from flask import abort, current_app, g, has_request_context, jsonify, request
 from werkzeug.exceptions import HTTPException
 
+from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..types import AuthorizationRequest, Decision, Resource, Subject
@@ -23,6 +24,7 @@ SubjectResolverFunction = Callable[[], Subject]
 ResourceResolverFunction = Callable[..., Resource | None]
 ContextResolverFunction = Callable[[], Mapping[str, object]]
 ActionAttributesResolverFunction = Callable[[str], Mapping[str, object]]
+DenialHandler = Callable[[Decision], object]
 _BoundResourceResolver = Callable[[], Resource | None]
 
 
@@ -63,6 +65,26 @@ def _sync_value(value: Resolved, *, resolver: str) -> Resolved:
     return value
 
 
+def challenge_denial(decision: Decision) -> object:
+    """A ``denial_handler`` that tells the client how to clear a session denial.
+
+    When the denial carries a challenge (see
+    :func:`access_gate.session_challenge`), it returns a JSON response with 401
+    and ``{"error": "sign_in_required", "challenge": {...}}`` or 403 and
+    ``{"error": "step_up_required", "challenge": {...}}``, and
+    ``Cache-Control: no-store``. Any other denial is ``abort(403)``.
+    """
+
+    answer = challenge_response(decision)
+    if answer is None:
+        abort(403)
+    status, body = answer
+    response = jsonify(body)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @dataclass(slots=True)
 class FlaskAuthorizer:
     """Create authorization decorators from a configured engine and resolvers.
@@ -82,6 +104,12 @@ class FlaskAuthorizer:
     audited by the engine; ``require()`` answers 403 and ``check()`` returns
     it. A Werkzeug ``HTTPException`` raised by a resolver, such as
     ``abort(404)`` for a missing object, always propagates.
+
+    ``denial_handler(decision)`` is called for a denial in ``require()``. It
+    returns the response to send, or raises; :func:`challenge_denial` is one
+    that tells the client to sign in or step up. A handler cannot admit the
+    request: the view never runs, and when the handler returns ``None``,
+    ``require()`` calls ``abort(403)``.
     """
 
     engine: AuthorizationEngine
@@ -90,10 +118,13 @@ class FlaskAuthorizer:
     context_resolver: ContextResolverFunction = default_context_resolver
     action_attributes_resolver: ActionAttributesResolverFunction | None = None
     resolver_error_mode: ErrorMode = ErrorMode.RAISE
+    denial_handler: DenialHandler | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.subject_resolver):
             raise TypeError("subject_resolver must be callable.")
+        if self.denial_handler is not None and not callable(self.denial_handler):
+            raise TypeError("denial_handler must be callable or None.")
         if not callable(self.context_resolver):
             raise TypeError("context_resolver must be callable.")
         if self.action_attributes_resolver is not None and not callable(
@@ -124,7 +155,8 @@ class FlaskAuthorizer:
         """Decorate a Flask view with an authorization requirement.
 
         Put it below the route decorator, so the route registers the guarded
-        view. A denial calls ``flask.abort(403)`` and the view does not run.
+        view. A denial calls ``flask.abort(403)``, or sends what the
+        authorizer's ``denial_handler`` returns, and the view does not run.
         ``resource_resolver(**view_args)`` receives the view's URL arguments
         by keyword.
 
@@ -147,6 +179,12 @@ class FlaskAuthorizer:
                     None if resource_resolver is None else partial(resource_resolver, **kwargs),
                 )
                 if not decision.allowed:
+                    if self.denial_handler is not None:
+                        answer = _sync_value(
+                            self.denial_handler(decision), resolver="denial_handler"
+                        )
+                        if answer is not None:
+                            return answer
                     # The reason and policy stay in the audit record.
                     abort(403)
                 return current_app.ensure_sync(view)(*args, **kwargs)

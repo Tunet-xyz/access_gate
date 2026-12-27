@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from .types import Decision
 
-__all__ = ["SIGN_IN", "STEP_UP", "SessionChallenge", "session_challenge"]
+__all__ = ["SIGN_IN", "STEP_UP", "SessionChallenge", "challenge_response", "session_challenge"]
 
 #: The user must sign in (again): there is no trusted session, or it is too old.
 SIGN_IN = "sign_in"
@@ -117,3 +117,25 @@ def session_challenge(decision: Decision) -> SessionChallenge | None:
     return SessionChallenge(
         action=str(action), reason=reason, methods=tuple(sorted(set(methods))), max_age=max_age
     )
+
+
+def challenge_response(decision: Decision) -> tuple[int, dict[str, object]] | None:
+    """Return the HTTP status and JSON body that tell a client how to clear a denial.
+
+    ``(401, {"error": "sign_in_required", "challenge": {...}})`` when the user
+    must sign in, ``(403, {"error": "step_up_required", "challenge": {...}})``
+    when a signed-in user must prove an authentication method, and None when
+    the denial carries no challenge: answer that one with a plain 403.
+
+    The body holds what :meth:`SessionChallenge.to_dict` holds and nothing
+    else: never the denial's reason text, its policy or its other metadata.
+    The adapters' ``challenge_denial`` handlers send it; use this directly in
+    an exception handler of your own. Send it with ``Cache-Control: no-store``.
+    """
+
+    challenge = session_challenge(decision)
+    if challenge is None:
+        return None
+    if challenge.action == SIGN_IN:
+        return 401, {"error": "sign_in_required", "challenge": challenge.to_dict()}
+    return 403, {"error": "step_up_required", "challenge": challenge.to_dict()}

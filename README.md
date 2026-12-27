@@ -491,7 +491,11 @@ if not decision.allowed:
 | `sign_in` | No authenticated subject, no session or one SessionArmor just terminated, or the sign-in is older than `max_session_age` | `max_age` for an old sign-in |
 | `step_up` | A required method is missing (`authentication_method_required`) or too old (`recent_authentication_required`) | `methods`: every method to prove, missing or too old (empty: any method), and `max_age` |
 
-`challenge.to_dict()` is a JSON body for an API. Every other
+`challenge.to_dict()` is a JSON body for an API, and each adapter has a
+ready-made handler that sends it for every `require()` (new after 1.2):
+`FastAPIAuthorizer(..., denial_handler=challenge_denial)`, and the same for
+Flask and Django, answers 401 `sign_in_required` or 403 `step_up_required`
+with the challenge ([frameworks](docs/frameworks.md)). Every other
 `assurance_failure` (stale or missing evidence, a subject mismatch, a missing
 binding, evidence from a path that is exempt from SessionArmor or that its
 middleware did not evaluate) is a fault in the integration that no user action

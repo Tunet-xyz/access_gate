@@ -10,8 +10,9 @@ from typing import TypeVar, cast
 
 from asgiref.sync import iscoroutinefunction, sync_to_async
 from django.core.exceptions import PermissionDenied
-from django.http import Http404, HttpRequest
+from django.http import Http404, HttpRequest, JsonResponse
 
+from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..types import AuthorizationRequest, Decision, Resource, Subject
@@ -98,6 +99,24 @@ def default_action_attributes_resolver(
 def raise_permission_denied(request: HttpRequest, decision: Decision) -> object:
     del request
     raise PermissionDenied(decision.reason)
+
+
+def challenge_denial(request: HttpRequest, decision: Decision) -> object:
+    """A ``denial_handler`` for JSON clients: how to clear a session denial.
+
+    When the denial carries a challenge (see
+    :func:`access_gate.session_challenge`), it returns a ``JsonResponse`` with
+    401 and ``{"error": "sign_in_required", "challenge": {...}}`` or 403 and
+    ``{"error": "step_up_required", "challenge": {...}}``, and
+    ``Cache-Control: no-store``. Any other denial raises ``PermissionDenied``
+    like the default handler. For pages, redirect from a handler of your own.
+    """
+
+    answer = challenge_response(decision)
+    if answer is None:
+        return raise_permission_denied(request, decision)
+    status, body = answer
+    return JsonResponse(body, status=status, headers={"Cache-Control": "no-store"})
 
 
 def _sync_value(value: Resolved | Awaitable[Resolved], *, resolver: str) -> Resolved:

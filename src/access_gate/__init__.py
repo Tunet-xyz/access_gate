@@ -27,7 +27,7 @@ from .abac import (
     loads_policy,
 )
 from .analysis import PolicyFinding, lint_policies
-from .challenge import SessionChallenge, session_challenge
+from .challenge import SessionChallenge, challenge_response, session_challenge
 from .engine import AuthorizationEngine, ErrorMode
 from .exceptions import AuthorizationDenied
 from .filtering import (
@@ -176,6 +176,7 @@ __all__ = [
     "TenantBoundaryPolicy",
     "attribute_policy_from_dict",
     "canonical_policy_bytes",
+    "challenge_response",
     "condition_from_dict",
     "dumps_policy",
     "dumps_signed_policy",

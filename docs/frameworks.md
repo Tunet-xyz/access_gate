@@ -200,8 +200,50 @@ that SessionArmor verified on that request.
 
 When a policy requires an authentication method
 (`SessionAssurancePolicy(required_authentication_methods={"otp"})`), answer the
-denial with what the user can do, not a bare 403. `check()` returns the
-decision in every adapter, and `session_challenge()` reads the challenge:
+denial with what the user can do, not a bare 403. For an API, give the
+authorizer the adapter's `challenge_denial` handler and every `require()`
+answers that way:
+
+```python
+from access_gate.adapters.fastapi import FastAPIAuthorizer, challenge_denial
+
+authorizer = FastAPIAuthorizer(engine, current_subject, denial_handler=challenge_denial)
+```
+
+```python
+from access_gate.adapters.flask import FlaskAuthorizer, challenge_denial
+
+authorizer = FlaskAuthorizer(engine, current_subject, denial_handler=challenge_denial)
+```
+
+```python
+from access_gate.adapters.django import DjangoAuthorizer, challenge_denial
+
+authorizer = DjangoAuthorizer(engine, denial_handler=challenge_denial)  # JSON clients
+```
+
+| The denial | Status | Body |
+| --- | --- | --- |
+| The user must sign in | 401 | `{"error": "sign_in_required", "challenge": {"action": "sign_in", "reason": ...}}` |
+| A signed-in user must prove a method | 403 | `{"error": "step_up_required", "challenge": {"action": "step_up", "reason": ..., "methods": ["otp"], "max_age": 300}}` |
+| Anything else | 403 | The plain denial, as without a handler |
+
+FastAPI puts the body under `detail`, as it does for every `HTTPException`;
+plain Starlette sends the body as the JSON document.
+The response has `Cache-Control: no-store`. The 401 carries no
+`WWW-Authenticate` header, because a cookie session has no HTTP authentication
+scheme to name; an API that authenticates with bearer tokens should answer
+from a handler of its own, with the challenge its token scheme defines.
+
+`challenge_response(decision)` returns the same status and body, or `None`,
+for an exception handler of your own. A `denial_handler` is any callable:
+`(request, decision)` in FastAPI and Django, `(decision)` in Flask. In
+FastAPI it answers by raising; in Flask and Django it returns the response. It
+can never admit the request: the handler or view does not run, and a FastAPI
+or Flask handler that answers nothing leaves the plain 403.
+
+Inside a handler, `check()` returns the decision in every adapter, and
+`session_challenge()` reads the challenge:
 
 ```python
 from access_gate import session_challenge
@@ -216,7 +258,7 @@ if not decision.allowed:
     raise HTTPException(status, detail=challenge.to_dict())
 ```
 
-In Django, a `denial_handler` does the same for every `require()`:
+For pages in Django, a `denial_handler` of your own redirects instead:
 
 ```python
 def challenge_or_forbid(request, decision):

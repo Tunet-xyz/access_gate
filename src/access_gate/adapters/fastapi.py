@@ -6,6 +6,8 @@ works in a plain Starlette application as well as in FastAPI.
 
 from __future__ import annotations
 
+import json
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import KW_ONLY, dataclass
 from functools import partial
@@ -16,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
+from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..types import AuthorizationRequest, Decision, Resource, Subject
@@ -34,6 +37,7 @@ ActionAttributesResolverFunction = Callable[
     Mapping[str, object] | Awaitable[Mapping[str, object]],
 ]
 Dependency = Callable[[Request], Awaitable[Decision]]
+DenialHandler = Callable[[Request, Decision], object | Awaitable[object]]
 _BoundResourceResolver = Callable[[], Resource | None | Awaitable[Resource | None]]
 
 
@@ -67,6 +71,37 @@ def default_context_resolver(request: Request) -> Mapping[str, object]:
     return context
 
 
+def challenge_denial(request: Request, decision: Decision) -> None:
+    """A ``denial_handler`` that tells the client how to clear a session denial.
+
+    When the denial carries a challenge (see
+    :func:`access_gate.session_challenge`), it raises ``HTTPException`` with
+    401 and ``{"error": "sign_in_required", "challenge": {...}}`` or 403 and
+    ``{"error": "step_up_required", "challenge": {...}}``, and
+    ``Cache-Control: no-store``. Any other denial is the plain 403.
+
+    In FastAPI the body is the exception's ``detail``, so the response is
+    ``{"detail": {"error": ..., "challenge": ...}}``. Plain Starlette renders a
+    detail as text, so there the body is sent as the JSON document itself.
+    """
+
+    answer = challenge_response(decision)
+    if answer is None:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    status, body = answer
+    headers = {"Cache-Control": "no-store"}
+    fastapi = sys.modules.get("fastapi")
+    scope = getattr(request, "scope", None)
+    app = scope.get("app") if isinstance(scope, Mapping) else None
+    if fastapi is not None and isinstance(app, getattr(fastapi, "FastAPI", ())):
+        # FastAPI's handler serializes any JSON-ready detail.
+        raise HTTPException(status_code=status, detail=body, headers=headers)  # type: ignore[arg-type]
+    headers["Content-Type"] = "application/json"
+    raise HTTPException(
+        status_code=status, detail=json.dumps(body, separators=(",", ":")), headers=headers
+    )
+
+
 async def _resolved(value: Resolved | Awaitable[Resolved]) -> Resolved:
     if isawaitable(value):
         return await value
@@ -92,6 +127,12 @@ class FastAPIAuthorizer:
     it. A Starlette or FastAPI ``HTTPException`` raised by a resolver, such as
     a 404 for a missing object, always propagates.
 
+    ``denial_handler(request, decision)`` is called for a denial in
+    ``require()``, and may be a coroutine function. It answers by raising,
+    usually an ``HTTPException``; :func:`challenge_denial` is one that tells
+    the client to sign in or step up. A handler cannot admit the request: when
+    it returns instead of raising, ``require()`` raises the plain 403.
+
     The engine, and so every policy and audit sink, runs in Starlette's
     threadpool because they are synchronous and may block.
     ``engine_in_thread=False`` runs it on the event loop instead, for
@@ -105,10 +146,13 @@ class FastAPIAuthorizer:
     action_attributes_resolver: ActionAttributesResolverFunction | None = None
     resolver_error_mode: ErrorMode = ErrorMode.RAISE
     engine_in_thread: bool = True
+    denial_handler: DenialHandler | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.subject_resolver):
             raise TypeError("subject_resolver must be callable.")
+        if self.denial_handler is not None and not callable(self.denial_handler):
+            raise TypeError("denial_handler must be callable or None.")
         if not callable(self.context_resolver):
             raise TypeError("context_resolver must be callable.")
         if self.action_attributes_resolver is not None and not callable(
@@ -149,9 +193,10 @@ class FastAPIAuthorizer:
         Use it with ``Depends(...)``, in a route's ``dependencies=[...]``, or
         in plain Starlette by awaiting it with the request. It returns the
         allowed :class:`~access_gate.Decision` and raises
-        ``HTTPException(403, "Forbidden")`` on a denial, so the handler does
-        not run. ``resource_resolver(request)`` returns the resource for the
-        request, usually from ``request.path_params``.
+        ``HTTPException(403, "Forbidden")`` on a denial, or whatever the
+        authorizer's ``denial_handler`` raises, so the handler does not run.
+        ``resource_resolver(request)`` returns the resource for the request,
+        usually from ``request.path_params``.
         """
 
         if not isinstance(action, str) or not action:
@@ -166,7 +211,10 @@ class FastAPIAuthorizer:
                 None if resource_resolver is None else partial(resource_resolver, request),
             )
             if not decision.allowed:
-                # The reason and policy stay in the audit record.
+                if self.denial_handler is not None:
+                    await _resolved(self.denial_handler(request, decision))
+                # The reason and policy stay in the audit record. A handler
+                # that returned has not answered, and cannot admit the request.
                 raise HTTPException(status_code=403, detail="Forbidden")
             return decision
 

@@ -106,7 +106,7 @@ from working code:
 | `rbac_with_tenant_boundary` | A role grant behind a tenant boundary, and default deny |
 | `abac_policy_document` | A declarative policy serialized, loaded, and fingerprinted |
 | `session_step_up` | Recent, bound SessionArmor evidence for a sensitive action |
-| `step_up_challenge` | A required authentication method and its age, and `session_challenge()` turning the denial into a prompt |
+| `step_up_challenge` | A required authentication method and its age, `session_challenge()` turning the denial into a prompt, and `challenge_response()` as the status and body for an API |
 | `signed_policy_set_release` | A numbered, expiring, audience-bound release, and a refused rollback |
 | `hybrid_post_quantum_signing` | Ed25519 and ML-DSA-65 signing one envelope together |
 | `test_policies` | Table-driven policy tests with `access_gate.testing`, and a decision trace |

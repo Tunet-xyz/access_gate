@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   methods to prove and their maximum age. Other session denials are faults in
   the integration and carry no challenge. The policy stores the challenge in
   the denial's metadata under `challenge`.
+- `denial_handler` on `FastAPIAuthorizer` and `FlaskAuthorizer`, as
+  `DjangoAuthorizer` has, and a `challenge_denial` handler in each of the three
+  adapters: a session denial the user can clear is answered with 401
+  `sign_in_required` or 403 `step_up_required` and the challenge as JSON,
+  every other denial as before. `challenge_response(decision)` returns that
+  status and body for a handler of your own. A handler cannot admit a request.
 - MCP reference recipe `step_up_challenge`, workflow `step_up_by_method`, and
   the three new denial codes in the `denial-reasons` reference.
 - `access_gate.adapters.drf` for Django REST Framework (`AccessGate[drf]`):
