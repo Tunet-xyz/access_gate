@@ -20,6 +20,27 @@ if TYPE_CHECKING:
     from .filtering import ResourceFilter, ResourceSchema
 
 
+#: The most actions one ``permitted_actions()`` call evaluates.
+MAX_PERMITTED_ACTIONS = 256
+
+
+def action_names(actions: object) -> tuple[str, ...]:
+    """Validate the actions of a ``permitted_actions()`` call, without repeats."""
+
+    if isinstance(actions, str | bytes | Mapping) or not isinstance(actions, Iterable):
+        raise TypeError("actions must be an iterable of action names, not one string.")
+    names: dict[str, None] = {}
+    for name in actions:
+        if not isinstance(name, str) or not name:
+            raise TypeError("actions must contain only non-empty strings.")
+        names[name] = None
+        if len(names) > MAX_PERMITTED_ACTIONS:
+            raise ValueError(
+                f"permitted_actions() evaluates at most {MAX_PERMITTED_ACTIONS} actions."
+            )
+    return tuple(names)
+
+
 class ErrorMode(str, Enum):
     """How extension failures are handled."""
 
@@ -231,6 +252,44 @@ class AuthorizationEngine:
         """Evaluate a batch while preserving request order and audit behavior."""
 
         return tuple(self.decide(request) for request in requests)
+
+    def permitted_actions(
+        self,
+        subject: Subject,
+        actions: Iterable[str],
+        resource: Resource | None = None,
+        *,
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> frozenset[str]:
+        """Return which of ``actions`` the subject may take, for showing controls.
+
+        Use it to decide which buttons, menu entries or links a page shows.
+        Each action is decided as ``authorize()`` would decide it, with the
+        same resource, context and action attributes, but nothing is sent to
+        the audit sink: nobody attempted anything, and a page of hidden buttons
+        is not a page of denials.
+
+        It is a hint for the interface and never an authorization. Whatever it
+        returned, call ``authorize()`` or ``enforce()`` when the action is
+        attempted: the answer may have changed, and that call is the one that
+        is audited. A failing policy counts as a denial unless
+        ``policy_error_mode`` is ``RAISE``. At most 256 actions per call.
+        """
+
+        names = action_names(actions)
+        permitted: list[str] = []
+        for name in names:
+            request = AuthorizationRequest(
+                subject=subject,
+                action=name,
+                resource=resource,
+                context=context or {},
+                action_attributes=action_attributes or {},
+            )
+            if self._evaluate(request, None).effect is Effect.ALLOW:
+                permitted.append(name)
+        return frozenset(permitted)
 
     def authorize(
         self,

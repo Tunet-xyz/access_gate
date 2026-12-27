@@ -1525,6 +1525,22 @@ def test_explain_is_the_engines_trace_and_is_not_audited(harness: Harness) -> No
         managed.explain("request")  # type: ignore[arg-type]
 
 
+def test_permitted_actions_come_from_the_serving_engine_and_stop_at_expiry(
+    harness: Harness,
+) -> None:
+    managed = expiring(harness)
+    context = REQUEST.context
+
+    assert managed.permitted_actions(REQUEST.subject, [READ, "other"], context=context) == {READ}
+    assert harness.sink.records == []
+    harness.clock.now = ISSUED + 500
+    assert managed.permitted_actions(REQUEST.subject, [READ, "other"], context=context) == set()
+    # Still nothing audited, and the arguments are still checked.
+    assert harness.sink.records == []
+    with pytest.raises(TypeError, match="iterable of action names"):
+        managed.permitted_actions(REQUEST.subject, READ, context=context)
+
+
 def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -> None:
     flask = pytest.importorskip("flask")
     from access_gate.adapters.flask import FlaskAuthorizer

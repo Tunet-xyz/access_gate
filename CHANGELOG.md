@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   methods to prove and their maximum age. Other session denials are faults in
   the integration and carry no challenge. The policy stores the challenge in
   the denial's metadata under `challenge`.
+- `AuthorizationEngine.permitted_actions(subject, actions, resource)` returns
+  which of up to 256 actions a subject may take, for showing or hiding
+  controls. It decides each as `authorize()` does and audits nothing; it is a
+  hint for the interface and not an authorization. `ManagedPolicySet` has it
+  too and returns nothing while its set is expired.
 - `denial_handler` on `FastAPIAuthorizer` and `FlaskAuthorizer`, as
   `DjangoAuthorizer` has, and a `challenge_denial` handler in each of the three
   adapters: a session denial the user can clear is answered with 401

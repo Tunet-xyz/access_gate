@@ -337,6 +337,22 @@ by the engine and skipped for unrelated actions. `FunctionPolicy` supports this
 directly through its `actions` argument. Use `decide_many()` for ordered batch
 evaluation; every request still receives its own decision and audit event.
 
+To decide which buttons a page shows, ask for several actions at once (new
+after 1.2):
+
+```python
+can = engine.permitted_actions(
+    subject, ["report.read", "report.edit", "report.delete"], report
+)
+show_delete_button = "report.delete" in can
+```
+
+Each action is decided as `authorize()` decides it, and nothing goes to the
+audit sink, because nobody attempted anything. It is a hint for the interface,
+never an authorization: call `authorize()` or `enforce()` when the action is
+attempted. `ManagedPolicySet` has the same method and returns nothing while
+its policy set is expired. A call takes at most 256 actions.
+
 For mixed RBAC/ABAC grants, configure alternative grant policies to abstain on
 a miss (`on_miss` for `RolePolicy` and `OwnerPolicy`, `on_no_match` for
 `AttributePolicy`) and, unless missing facts should veto every other grant, on

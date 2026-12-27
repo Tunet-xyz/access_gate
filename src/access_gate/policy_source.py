@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .abac import OperatorRegistry
-from .engine import AuthorizationEngine
+from .engine import AuthorizationEngine, action_names
 from .exceptions import AuthorizationDenied
 from .filtering import NEVER, ResourceFilter, ResourceSchema
 from .integrity import (
@@ -648,6 +648,27 @@ class ManagedPolicySet:
 
     def decide_many(self, requests: Iterable[AuthorizationRequest]) -> tuple[Decision, ...]:
         return tuple(self.decide(request) for request in requests)
+
+    def permitted_actions(
+        self,
+        subject: Subject,
+        actions: Iterable[str],
+        resource: Resource | None = None,
+        *,
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> frozenset[str]:
+        """Which of ``actions`` the serving engine permits, unaudited; none
+        while the policy set is expired. A hint for the interface, never an
+        authorization. See :meth:`AuthorizationEngine.permitted_actions`."""
+
+        names = action_names(actions)
+        serving, failure = self._current()
+        if failure is not None:
+            return frozenset()
+        return serving.engine.permitted_actions(
+            subject, names, resource, context=context, action_attributes=action_attributes
+        )
 
     def authorize(
         self,
