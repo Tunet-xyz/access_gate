@@ -44,6 +44,8 @@ django = ["Django>=4.2,<7"]
 drf = ["Django>=4.2,<7", "djangorestframework>=3.14,<4"]
 fastapi = ["fastapi>=0.110,<1"]
 flask = ["Flask>=3.0,<4"]
+# Only for access_gate.adapters.sqlalchemy, which turns a resource filter into a WHERE clause.
+sqlalchemy = ["SQLAlchemy>=2.0,<3"]
 # The accessgate command signs and verifies with Ed25519 keys.
 signing = ["cryptography>=42"]
 opentelemetry = ["opentelemetry-api>=1.20,<2"]
@@ -51,6 +53,7 @@ prometheus = ["prometheus-client>=0.19,<1"]
 dev = [
   "Django>=4.2,<7",
   "Flask>=3.0,<4",
+  "SQLAlchemy>=2.0,<3",
   "cryptography>=42",
   "djangorestframework>=3.14,<4",
   "fastapi>=0.110,<1",

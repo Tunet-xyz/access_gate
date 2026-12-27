@@ -12,6 +12,7 @@ Django adapter. These documents go further.
 | [Customization](customization.md) | Identity and resource mapping, policies, decision strategies, audit sinks, and adapters |
 | [Testing and explaining policies](testing-policies.md) | `engine.explain()`, decision traces, table-driven policy tests, and policies no test reached |
 | [Role inheritance](roles.md) | `RoleHierarchy` and `RolePolicy(hierarchy=...)`: which roles include which others, the limits, and what inheritance does not do |
+| [Filtering lists by policy](filtering.md) | `engine.resource_filter()`: the rows a subject may see as a condition for a Django or SQLAlchemy query, the schema, what cannot be filtered, nulls, and collations |
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |
 | [Reloading a signed policy set](policy-source.md) | `ManagedPolicySet`: load a signed policy set from a file or a callable, refresh it safely while running, the sequence store, and expiry |
 | [Django REST Framework, FastAPI, Starlette and Flask](frameworks.md) | The framework adapters: a permission class, a dependency and a decorator, and what each one does not cover |

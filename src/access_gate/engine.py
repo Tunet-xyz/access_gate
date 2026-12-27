@@ -6,13 +6,18 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from enum import Enum
 from inspect import isawaitable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from .exceptions import AuthorizationDenied
 from .protocols import AuditSink, DecisionStrategy, Policy
 from .strategies import DenyOverrides
 from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from .filtering import ResourceFilter, ResourceSchema
 
 
 class ErrorMode(str, Enum):
@@ -184,6 +189,43 @@ class AuthorizationEngine:
                 metadata={"error_type": type(error).__name__},
             )
         return self._annotate(final, ignored_policy_errors=ignored)
+
+    def resource_filter(
+        self,
+        subject: Subject,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """Return the filter that matches the resources ``subject`` may ``action``.
+
+        The answer to "which rows may this subject see?", for a list view or a
+        search: a condition on stored attributes that a database applies, built
+        to match a resource exactly when :meth:`decide` would allow it. Raises
+        :class:`~access_gate.filtering.FilterNotSupported` when a policy cannot
+        be translated with that certainty; nothing is approximated. See
+        :func:`access_gate.filtering.resource_filter`.
+
+        Building a filter writes no audit event: it is a query, not a decision
+        about one resource.
+        """
+
+        from .filtering import resource_filter
+
+        return resource_filter(
+            self,
+            subject,
+            action,
+            schema,
+            context=context,
+            action_attributes=action_attributes,
+            resource_independent=resource_independent,
+            max_in_values=max_in_values,
+        )
 
     def decide_many(self, requests: Iterable[AuthorizationRequest]) -> tuple[Decision, ...]:
         """Evaluate a batch while preserving request order and audit behavior."""

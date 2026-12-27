@@ -421,7 +421,7 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     if "cryptography" in recipe["code"]:
         pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
 
-    for framework in ("rest_framework", "fastapi", "flask"):
+    for framework in ("rest_framework", "fastapi", "flask", "sqlalchemy"):
         if f"from {framework}" in recipe["code"]:
             pytest.importorskip(framework)
     if "from rest_framework" in recipe["code"]:

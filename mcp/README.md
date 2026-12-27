@@ -116,6 +116,8 @@ from working code:
 | `audit_log_and_metrics` | A log line and a counter for every decision |
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
 | `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
+| `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see as a filter that agrees with `decide()`, and what is refused |
+| `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query, checked against `authorize()` row by row |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
 
 `denial-reasons` maps every built-in denial reason and every

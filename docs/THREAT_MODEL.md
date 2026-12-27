@@ -62,7 +62,9 @@ extension failures, abstention, and ambiguous results must not create access.
 
 Authentication, cryptographic algorithm selection, private-key custody, token
 validation, revocation services, distributed policy synchronization, database
-row filtering, network security, and deployment accreditation are not provided.
+row-level security, network security, and deployment accreditation are not
+provided. A resource filter is a condition for the application's own query;
+AccessGate does not run the query or enforce anything inside the database.
 AccessGate deliberately accepts signer/verifier protocols instead of embedding
 a key-management or cryptography policy.
 
@@ -84,6 +86,14 @@ a key-management or cryptography policy.
   not its intent, and does not check that the roles a policy requires appear in
   it. A resolver that calls `hierarchy.expand()` itself puts inherited roles in
   front of deny policies and ABAC conditions ([role inheritance](roles.md)).
+- A resource filter agrees with `decide()` only for resources that fit the
+  schema it was built with. A schema that misstates a column's type or
+  nullability, a view that builds resources in another form, a policy wrongly
+  named in `resource_independent`, or a database that compares strings without
+  regard to case or padding makes a list show rows that `decide()` refuses, or
+  hide rows it allows. Building a filter is not audited, and a filter does not
+  replace the decision for a resource that is acted on
+  ([filtering lists by policy](filtering.md)).
 - `ManagedPolicySet` resists rollback only as far as its sequence store does. A
   sequence file that the policy file's writer can write, replace or delete
   defeats it after a restart; with no store the protection lasts one process

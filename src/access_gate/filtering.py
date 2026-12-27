@@ -1,0 +1,1023 @@
+"""Turn an engine's policies into a filter over resources.
+
+``decide()`` answers "may this subject do this to this resource?". A list view
+asks the other question: "which resources may this subject do this to?".
+Fetching every row and deciding each one does not scale, and a hand-written
+query drifts from the policies. :func:`resource_filter` evaluates the policies
+with the subject, action and context known and the resource unknown, and
+returns what is left: a condition on the resource's stored attributes that a
+database can apply.
+
+The filter is built to agree with ``decide()`` for every resource the schema
+describes: it matches a resource exactly when ``decide()`` would allow it.
+Whatever cannot be translated with that certainty (a custom policy, a custom
+operator, an attribute the schema does not declare) raises
+:class:`FilterNotSupported`; nothing is approximated.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import uuid
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from itertools import islice
+from types import MappingProxyType
+from typing import Final, cast
+
+from .abac import (
+    _BUILTIN_OPERATORS,
+    MISSING,
+    AllOf,
+    AnyOf,
+    AttributePolicy,
+    AttributeRef,
+    AttributeSource,
+    Comparison,
+    Condition,
+    ConditionState,
+    Literal,
+    Not,
+    Operand,
+    OperatorRegistry,
+)
+from .engine import AuthorizationEngine, ErrorMode
+from .policies import (
+    AuthenticatedPolicy,
+    MissEffect,
+    OwnerPolicy,
+    RolePolicy,
+    SessionAssurancePolicy,
+    TenantBoundaryPolicy,
+)
+from .strategies import DenyOverrides
+from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
+
+__all__ = [
+    "ALWAYS",
+    "NEVER",
+    "AllTests",
+    "AnyTest",
+    "Constant",
+    "FieldTest",
+    "FieldType",
+    "FilterNotSupported",
+    "Predicate",
+    "ResourceField",
+    "ResourceFilter",
+    "ResourceSchema",
+    "resource_filter",
+]
+
+MAX_IN_VALUES: Final = 1_000
+_INT64_MIN: Final = -(2**63)
+_INT64_MAX: Final = 2**63 - 1
+_CANONICAL_INTEGER: Final = re.compile(r"(?:0|-?[1-9][0-9]*)")
+_MAX_NAME: Final = 256
+
+
+class FilterNotSupported(Exception):
+    """The policies cannot be turned into a filter certain to agree with ``decide()``.
+
+    ``policy`` names the policy that could not be translated, when there is one.
+    Decide each resource with the engine instead, or change the policy.
+    """
+
+    def __init__(self, message: str, *, policy: str | None = None) -> None:
+        self.policy = policy
+        super().__init__(message if policy is None else f"Policy {policy!r}: {message}")
+
+
+class FieldType(str, Enum):
+    """How a stored column appears as a resource attribute.
+
+    The attribute value a per-resource check sees and the stored value the
+    filter compares must be the same value in these two forms, or the filter
+    and ``decide()`` disagree.
+    """
+
+    STRING = "string"
+    """A text column; the attribute is that ``str``."""
+    INTEGER = "integer"
+    """An integer column; the attribute is that ``int``."""
+    BOOLEAN = "boolean"
+    """A boolean column; the attribute is that ``bool``."""
+    INTEGER_TEXT = "integer_text"
+    """An integer column; the attribute is ``str(value)``, as for ``str(user.pk)``."""
+    UUID_TEXT = "uuid_text"
+    """A UUID column; the attribute is ``str(value)``: lower case, with hyphens."""
+
+
+_TEXT_TYPES: Final = frozenset({FieldType.STRING, FieldType.INTEGER_TEXT, FieldType.UUID_TEXT})
+
+
+def _name(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > _MAX_NAME:
+        raise TypeError(f"{what} must be a non-empty string of at most {_MAX_NAME} characters.")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceField:
+    """One stored column: its name for the translator, its type, and whether it can be null.
+
+    Declare ``nullable=False`` only for a column the database itself keeps
+    non-null. A null in a column declared non-null is not matched correctly.
+    """
+
+    column: str
+    type: FieldType
+    nullable: bool = True
+
+    def __post_init__(self) -> None:
+        _name(self.column, "column")
+        if not isinstance(self.type, FieldType):
+            raise TypeError("type must be a FieldType value.")
+        if not isinstance(self.nullable, bool):
+            raise TypeError("nullable must be a boolean.")
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceSchema:
+    """What every resource of one kind carries, and where each value is stored.
+
+    ``attributes`` maps each ``resource.attributes`` key to its column. Every
+    resource of this kind that the application passes to ``decide()`` must
+    carry exactly these keys with the stored values (``None`` for a null).
+    ``identifier`` is the column behind ``resource.id``, when policies read it.
+    ``absent`` names attribute keys the resources of this kind never carry;
+    policies that read one see a missing attribute, as ``decide()`` does. A
+    policy that reads any other attribute cannot be filtered.
+    """
+
+    kind: str
+    attributes: Mapping[str, ResourceField]
+    identifier: ResourceField | None = None
+    absent: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        _name(self.kind, "kind")
+        if not isinstance(self.attributes, Mapping):
+            raise TypeError("attributes must map attribute names to ResourceField values.")
+        attributes = dict(self.attributes)
+        for name, column in attributes.items():
+            _name(name, "attribute name")
+            if not isinstance(column, ResourceField):
+                raise TypeError("attributes must map attribute names to ResourceField values.")
+        if self.identifier is not None:
+            if not isinstance(self.identifier, ResourceField):
+                raise TypeError("identifier must be a ResourceField or None.")
+            if self.identifier.type not in _TEXT_TYPES:
+                raise ValueError(
+                    "identifier must have a text form: resource.id is always a string."
+                )
+        if isinstance(self.absent, str):
+            raise TypeError("absent must be a collection of attribute names, not a string.")
+        absent = frozenset(self.absent)
+        for name in absent:
+            _name(name, "absent attribute name")
+        if absent & attributes.keys():
+            raise ValueError("An attribute cannot be both declared and absent.")
+        object.__setattr__(self, "attributes", MappingProxyType(attributes))
+        object.__setattr__(self, "absent", absent)
+
+
+# -- the filter: a condition on stored values --------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Constant:
+    """A filter that matches every resource (``ALWAYS``) or none (``NEVER``)."""
+
+    value: bool
+
+
+ALWAYS: Final = Constant(True)
+NEVER: Final = Constant(False)
+
+_COMPLEMENT: Final = MappingProxyType(
+    {
+        "eq": "ne",
+        "ne": "eq",
+        "in": "not_in",
+        "not_in": "in",
+        "gt": "lte",
+        "lte": "gt",
+        "gte": "lt",
+        "lt": "gte",
+        "any": "none",
+        "none": "any",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FieldTest:
+    """One test of one stored column.
+
+    ``operator`` is ``eq``, ``ne``, ``in``, ``not_in``, ``gt``, ``gte``,
+    ``lt``, ``lte``, ``any`` (every non-null value) or ``none`` (no non-null
+    value). ``value`` is in the column's own type (an ``int`` for
+    ``INTEGER_TEXT``, a ``uuid.UUID`` for ``UUID_TEXT``), a tuple of such
+    values for ``in`` and ``not_in``, and ``None`` for ``any`` and ``none``.
+
+    The operator speaks for non-null values only. A null matches exactly when
+    ``matches_null`` is true, whatever the operator; so ``ne`` and ``not_in``
+    do not match a null unless ``matches_null`` says so. ``attribute`` is the
+    ``resource.attributes`` key, or ``None`` for ``resource.id``.
+    """
+
+    attribute: str | None
+    field: ResourceField
+    operator: str
+    value: object
+    matches_null: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AllTests:
+    """Matches when every part matches."""
+
+    parts: tuple[Predicate, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AnyTest:
+    """Matches when at least one part matches."""
+
+    parts: tuple[Predicate, ...]
+
+
+Predicate = Constant | FieldTest | AllTests | AnyTest
+
+
+def _test(
+    attribute: str | None,
+    column: ResourceField,
+    operator: str,
+    value: object,
+    matches_null: bool,
+) -> Predicate:
+    matches_null = matches_null and column.nullable
+    if operator == "none":
+        return FieldTest(attribute, column, "none", None, True) if matches_null else NEVER
+    if operator == "any":
+        if matches_null or not column.nullable:
+            return ALWAYS
+        return FieldTest(attribute, column, "any", None, False)
+    return FieldTest(attribute, column, operator, value, matches_null)
+
+
+def _flatten(
+    parts: Iterable[Predicate], combined: type[AllTests] | type[AnyTest], identity: Constant
+) -> Predicate:
+    absorbing = NEVER if identity is ALWAYS else ALWAYS
+    kept: list[Predicate] = []
+    seen: set[Predicate] = set()
+    pending = list(parts)
+    pending.reverse()
+    while pending:
+        part = pending.pop()
+        if part == absorbing:
+            return absorbing
+        if part == identity:
+            continue
+        if isinstance(part, combined):
+            pending.extend(reversed(part.parts))
+            continue
+        if part not in seen:
+            # A test together with its exact complement: X or not X is every
+            # row, X and not X is none. Keeps "status = ? or status <> ?" on a
+            # column that cannot be null out of the query.
+            if isinstance(part, FieldTest) and _negate(part) in seen:
+                return absorbing
+            seen.add(part)
+            kept.append(part)
+    if not kept:
+        return identity
+    if len(kept) == 1:
+        return kept[0]
+    return combined(tuple(kept))
+
+
+def _all(*parts: Predicate) -> Predicate:
+    return _flatten(parts, AllTests, ALWAYS)
+
+
+def _any(*parts: Predicate) -> Predicate:
+    return _flatten(parts, AnyTest, NEVER)
+
+
+def _negate(predicate: Predicate) -> Predicate:
+    if isinstance(predicate, Constant):
+        return NEVER if predicate.value else ALWAYS
+    if isinstance(predicate, FieldTest):
+        return _test(
+            predicate.attribute,
+            predicate.field,
+            _COMPLEMENT[predicate.operator],
+            predicate.value,
+            not predicate.matches_null,
+        )
+    if isinstance(predicate, AllTests):
+        return _any(*(_negate(part) for part in predicate.parts))
+    return _all(*(_negate(part) for part in predicate.parts))
+
+
+def _holds(predicate: Predicate, stored: Callable[[FieldTest], object]) -> bool:
+    """Evaluate a filter in Python. ``stored`` returns a test's column value."""
+
+    if isinstance(predicate, Constant):
+        return predicate.value
+    if isinstance(predicate, AllTests):
+        return all(_holds(part, stored) for part in predicate.parts)
+    if isinstance(predicate, AnyTest):
+        return any(_holds(part, stored) for part in predicate.parts)
+    value = stored(predicate)
+    if value is None:
+        return predicate.matches_null
+    operator = predicate.operator
+    if operator == "any":
+        return True
+    if operator == "none":
+        return False
+    if operator == "eq":
+        return value == predicate.value
+    if operator == "ne":
+        return value != predicate.value
+    if operator == "in":
+        return value in cast(tuple[object, ...], predicate.value)
+    if operator == "not_in":
+        return value not in cast(tuple[object, ...], predicate.value)
+    left, right = cast(int, value), cast(int, predicate.value)
+    if operator == "gt":
+        return left > right
+    if operator == "gte":
+        return left >= right
+    if operator == "lt":
+        return left < right
+    return left <= right
+
+
+def _in_range(value: int) -> bool:
+    return _INT64_MIN <= value <= _INT64_MAX
+
+
+def _stored_value(column: ResourceField, value: object, what: str) -> object:
+    """The column value behind a resource attribute value, or ``ValueError``."""
+
+    if value is None:
+        if column.nullable:
+            return None
+    elif column.type is FieldType.STRING:
+        if type(value) is str:
+            return value
+    elif column.type is FieldType.BOOLEAN:
+        if type(value) is bool:
+            return value
+    elif column.type is FieldType.INTEGER:
+        if type(value) is int and _in_range(value):
+            return value
+    else:
+        target = _equal_target(column.type, value)
+        if target is not _NOTHING:
+            return target
+    raise ValueError(f"{what} does not have the form its schema declares ({column.type.value}).")
+
+
+_NOTHING: Final = object()
+
+
+def _equal_target(column_type: FieldType, known: object) -> object:
+    """The one column value whose attribute form equals ``known``, or ``_NOTHING``.
+
+    Mirrors the built-in ``eq``: values of different types are never equal,
+    except that integers and floats compare by number.
+    """
+
+    if column_type is FieldType.STRING:
+        return known if type(known) is str else _NOTHING
+    if column_type is FieldType.BOOLEAN:
+        return known if type(known) is bool else _NOTHING
+    if column_type is FieldType.INTEGER:
+        if isinstance(known, bool) or not isinstance(known, int | float):
+            return _NOTHING
+        if isinstance(known, float) and not (math.isfinite(known) and known.is_integer()):
+            return _NOTHING
+        number = int(known)
+        return number if _in_range(number) else _NOTHING
+    if type(known) is not str:
+        return _NOTHING
+    if column_type is FieldType.INTEGER_TEXT:
+        if _CANONICAL_INTEGER.fullmatch(known) is None or len(known) > 20:
+            return _NOTHING
+        number = int(known)
+        return number if _in_range(number) else _NOTHING
+    try:
+        identifier = uuid.UUID(known)
+    except ValueError:
+        return _NOTHING
+    return identifier if str(identifier) == known else _NOTHING
+
+
+_Rows = tuple[str, object]
+_NO_ROWS: Final[_Rows] = ("none", None)
+_ALL_ROWS: Final[_Rows] = ("any", None)
+
+
+def _order_rows(operator: str, known: int | float) -> _Rows:
+    """The integers ``x`` for which ``x <operator> known`` holds, as one test."""
+
+    upward = operator in {"gt", "gte"}
+    if isinstance(known, float):
+        if math.isinf(known):
+            return _NO_ROWS if upward == (known > 0) else _ALL_ROWS
+        if not known.is_integer():
+            floor = math.floor(known)
+            operator, bound = ("gt", floor) if upward else ("lt", floor + 1)
+        else:
+            bound = int(known)
+    else:
+        bound = int(known)
+    if bound > _INT64_MAX:
+        return _NO_ROWS if upward else _ALL_ROWS
+    if bound < _INT64_MIN:
+        return _ALL_ROWS if upward else _NO_ROWS
+    return (operator, bound)
+
+
+def _sort_key(value: object) -> tuple[str, object]:
+    return (type(value).__name__, value.int if isinstance(value, uuid.UUID) else value)
+
+
+# -- partial evaluation -------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Tri:
+    """A condition's outcome for an unknown resource: where it matches and
+    where it does not. It is indeterminate everywhere else."""
+
+    match: Predicate
+    no_match: Predicate
+
+
+_MATCH: Final = _Tri(ALWAYS, NEVER)
+_NO_MATCH: Final = _Tri(NEVER, ALWAYS)
+_INDETERMINATE: Final = _Tri(NEVER, NEVER)
+_CONSTANT: Final = MappingProxyType(
+    {
+        ConditionState.MATCH: _MATCH,
+        ConditionState.NO_MATCH: _NO_MATCH,
+        ConditionState.INDETERMINATE: _INDETERMINATE,
+    }
+)
+_NEGATED: Final = MappingProxyType({"neq": "eq", "not_in": "in", "not_contains": "contains"})
+_FLIPPED: Final = MappingProxyType({"gt": "lt", "gte": "lte", "lt": "gt", "lte": "gte"})
+
+
+@dataclass(frozen=True, slots=True)
+class _Known:
+    value: object
+    literal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Stored:
+    attribute: str | None
+    column: ResourceField
+
+
+def _sample_attribute(column_type: FieldType, number: int) -> object:
+    if column_type in {FieldType.INTEGER, FieldType.BOOLEAN}:
+        return bool(number % 2) if column_type is FieldType.BOOLEAN else number
+    if column_type is FieldType.INTEGER_TEXT:
+        return str(number)
+    if column_type is FieldType.UUID_TEXT:
+        return str(uuid.UUID(int=number % 2**128))
+    return str(number)
+
+
+class _Evaluator:
+    def __init__(
+        self,
+        schema: ResourceSchema,
+        probe: AuthorizationRequest,
+        operators: OperatorRegistry,
+        max_in_values: int,
+    ) -> None:
+        self.schema = schema
+        self.probe = probe
+        self.operators = operators
+        self.max_in_values = max_in_values
+
+    def condition(self, condition: Condition) -> _Tri:
+        kind = type(condition)
+        if kind is Comparison:
+            return self._comparison(cast(Comparison, condition))
+        if kind is AllOf:
+            children = [self.condition(child) for child in cast(AllOf, condition).conditions]
+            return _Tri(
+                _all(*(child.match for child in children)),
+                _any(*(child.no_match for child in children)),
+            )
+        if kind is AnyOf:
+            children = [self.condition(child) for child in cast(AnyOf, condition).conditions]
+            return _Tri(
+                _any(*(child.match for child in children)),
+                _all(*(child.no_match for child in children)),
+            )
+        if kind is Not:
+            child = self.condition(cast(Not, condition).condition)
+            return _Tri(child.no_match, child.match)
+        raise FilterNotSupported(f"a {kind.__name__} condition cannot be turned into a filter.")
+
+    def _operand(self, operand: Operand) -> _Known | _Stored:
+        kind = type(operand)
+        if kind is Literal:
+            return _Known(cast(Literal, operand).value, True)
+        if kind is not AttributeRef:
+            raise FilterNotSupported(f"a {kind.__name__} operand cannot be turned into a filter.")
+        reference = cast(AttributeRef, operand)
+        if reference.source is not AttributeSource.RESOURCE:
+            return _Known(reference.resolve(self.probe), False)
+        segments = reference.path.split(".")
+        root = segments[0]
+        if root == "kind":
+            return _Known(self.schema.kind if len(segments) == 1 else MISSING, False)
+        if root == "id":
+            if self.schema.identifier is None:
+                raise FilterNotSupported(
+                    "it reads resource.id, and the schema declares no identifier column."
+                )
+            # An identifier is a string or None, so nothing lies below it.
+            return _Stored(None, self.schema.identifier) if len(segments) == 1 else _missing()
+        if root != "attributes":
+            return _missing()
+        if len(segments) == 1:
+            raise FilterNotSupported("it compares the whole resource.attributes mapping.")
+        name = segments[1]
+        if name in self.schema.absent:
+            return _missing()
+        column = self.schema.attributes.get(name)
+        if column is None:
+            raise FilterNotSupported(
+                f"it reads resource.attributes.{name}, which the schema does not declare."
+            )
+        # Declared attributes are scalars, so nothing lies below them either.
+        return _Stored(name, column) if len(segments) == 2 else _missing()
+
+    def _comparison(self, comparison: Comparison) -> _Tri:
+        left = self._operand(comparison.left)
+        right = None if comparison.right is None else self._operand(comparison.right)
+        if not isinstance(left, _Stored) and not isinstance(right, _Stored):
+            # Nothing here depends on the stored resource: evaluate it for real.
+            return _CONSTANT[comparison.evaluate(self.probe, self.operators).state]
+        operator = comparison.operator
+        if operator in {"exists", "not_exists"}:
+            # A declared attribute is always present, null or not.
+            return _MATCH if operator == "exists" else _NO_MATCH
+        if isinstance(left, _Stored) and isinstance(right, _Stored):
+            raise FilterNotSupported(
+                "it compares two resource attributes with each other, which is not supported."
+            )
+        if right is None:  # Comparison() refuses this; kept for a corrupted object.
+            return _INDETERMINATE
+        stored_on_left = isinstance(left, _Stored)
+        stored = cast(_Stored, left if stored_on_left else right)
+        known = cast(_Known, right if stored_on_left else left)
+        if known.value is MISSING or not self.operators.contains(operator):
+            return _INDETERMINATE
+        if self.operators._operators.get(operator) is not _BUILTIN_OPERATORS.get(operator):
+            raise FilterNotSupported(
+                f"the operator {operator!r} is not a built-in one, so it cannot be "
+                "applied to a stored attribute."
+            )
+        result = self._stored_comparison(operator, stored, known, stored_on_left)
+        self._cross_check(result, operator, stored, known, stored_on_left)
+        return result
+
+    def _state(
+        self, operator: str, attribute_value: object, known: _Known, stored_on_left: bool
+    ) -> ConditionState:
+        """What the real operator makes of one attribute value."""
+
+        if attribute_value is None and known.value is None and not known.literal:
+            return ConditionState.INDETERMINATE
+        left, right = (
+            (attribute_value, known.value) if stored_on_left else (known.value, attribute_value)
+        )
+        try:
+            matched = self.operators.evaluate(operator, left, right)
+        except Exception:
+            return ConditionState.INDETERMINATE
+        return ConditionState.MATCH if matched else ConditionState.NO_MATCH
+
+    def _stored_comparison(
+        self, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
+    ) -> _Tri:
+        column = stored.column
+        null_state = (
+            self._state(operator, None, known, stored_on_left)
+            if column.nullable
+            else ConditionState.INDETERMINATE
+        )
+        rows: _Rows | None
+        # Whether a built-in operator fails never depends on which non-null
+        # scalar it is given, only on its type and on the other operand.
+        sample = _sample_attribute(column.type, 0)
+        if self._state(operator, sample, known, stored_on_left) is ConditionState.INDETERMINATE:
+            rows = None
+        else:
+            rows = self._rows(_NEGATED.get(operator, operator), column, known, stored_on_left)
+            if operator in _NEGATED:
+                rows = (_COMPLEMENT[rows[0]], rows[1])
+        match_rows = _NO_ROWS if rows is None else rows
+        no_match_rows = _NO_ROWS if rows is None else (_COMPLEMENT[rows[0]], rows[1])
+        return _Tri(
+            _test(
+                stored.attribute,
+                column,
+                *match_rows,
+                matches_null=null_state is ConditionState.MATCH,
+            ),
+            _test(
+                stored.attribute,
+                column,
+                *no_match_rows,
+                matches_null=null_state is ConditionState.NO_MATCH,
+            ),
+        )
+
+    def _rows(
+        self, operator: str, column: ResourceField, known: _Known, stored_on_left: bool
+    ) -> _Rows:
+        """The non-null column values for which the comparison matches."""
+
+        if operator == "eq":
+            target = _equal_target(column.type, known.value)
+            return _NO_ROWS if target is _NOTHING else ("eq", target)
+        if (operator == "in" and stored_on_left) or (operator == "contains" and not stored_on_left):
+            members = cast(Collection[object], known.value)
+            targets = {_equal_target(column.type, member) for member in members}
+            targets.discard(_NOTHING)
+            if not targets:
+                return _NO_ROWS
+            if len(targets) == 1:
+                return ("eq", next(iter(targets)))
+            if len(targets) > self.max_in_values:
+                raise FilterNotSupported(
+                    f"it compares a stored attribute with {len(targets)} values; "
+                    f"the limit is {self.max_in_values}."
+                )
+            return ("in", tuple(sorted(targets, key=_sort_key)))
+        if operator in _FLIPPED and column.type is FieldType.INTEGER:
+            direction = operator if stored_on_left else _FLIPPED[operator]
+            return _order_rows(direction, cast("int | float", known.value))
+        # Every other built-in needs a collection where the stored scalar is,
+        # or numbers where it is text, and fails for every row; _stored_comparison
+        # has already seen that.
+        raise FilterNotSupported(  # pragma: no cover - unreachable for built-ins
+            f"the operator {operator!r} cannot be applied to a stored attribute."
+        )
+
+    def _cross_check(
+        self, result: _Tri, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
+    ) -> None:
+        """Compare the filter with the real operator on sample values.
+
+        The filter restates the built-in operators' rules for stored values.
+        If the two ever disagree, refuse to produce a filter at all.
+        """
+
+        column = stored.column
+        samples: list[object] = [_sample_attribute(column.type, number) for number in (0, 1, 2)]
+        candidates: list[object] = [known.value]
+        if isinstance(known.value, Collection) and not isinstance(known.value, str | bytes):
+            candidates.extend(islice(iter(known.value), 16))
+        for candidate in candidates:
+            if column.type is FieldType.INTEGER:
+                if (
+                    isinstance(candidate, int | float)
+                    and not isinstance(candidate, bool)
+                    and math.isfinite(candidate)
+                ):
+                    near = math.floor(candidate)
+                    samples.extend(n for n in (near - 1, near, near + 1) if _in_range(n))
+            elif type(candidate) is bool and column.type is FieldType.BOOLEAN:
+                samples.append(candidate)
+            elif type(candidate) is str:
+                target = _equal_target(column.type, candidate)
+                if target is not _NOTHING:
+                    samples.append(candidate)
+        if column.nullable:
+            samples.append(None)
+        for sample in samples:
+            expected = self._state(operator, sample, known, stored_on_left)
+            value = _stored_value(column, sample, "a sample value")
+            def sample_value(_test: FieldTest, value: object = value) -> object:
+                return value
+
+            matched = _holds(result.match, sample_value)
+            unmatched = _holds(result.no_match, sample_value)
+            actual = (
+                ConditionState.MATCH
+                if matched and not unmatched
+                else ConditionState.NO_MATCH
+                if unmatched and not matched
+                else ConditionState.INDETERMINATE
+                if not matched
+                else None
+            )
+            if actual is not expected:
+                raise FilterNotSupported(
+                    f"the filter for operator {operator!r} disagreed with the operator "
+                    "itself on a sample value. This is a defect in AccessGate: please report it."
+                )
+
+
+def _missing() -> _Known:
+    return _Known(MISSING, False)
+
+
+# -- policies -----------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicyPart:
+    """Where one policy allows, and where it does not deny."""
+
+    allows: Predicate
+    permits: Predicate
+
+
+_ABSTAINS: Final = _PolicyPart(NEVER, ALWAYS)
+_ALLOWS: Final = _PolicyPart(ALWAYS, ALWAYS)
+_DENIES: Final = _PolicyPart(NEVER, NEVER)
+_RESOURCE_INDEPENDENT: Final = (RolePolicy, AuthenticatedPolicy, SessionAssurancePolicy)
+
+
+def _attribute_policy(
+    policy: AttributePolicy, schema: ResourceSchema, probe: AuthorizationRequest, max_in: int
+) -> _PolicyPart:
+    if policy.actions is not None and probe.action not in policy.actions:
+        return _ABSTAINS
+    outcome = _Evaluator(schema, probe, policy.operators, max_in).condition(policy.condition)
+    no_match_denies = policy.on_no_match is MissEffect.DENY
+    indeterminate_denies = policy.on_indeterminate is MissEffect.DENY
+    determinate = _any(outcome.match, outcome.no_match)
+    permits = _all(
+        _negate(outcome.no_match) if no_match_denies else ALWAYS,
+        determinate if indeterminate_denies else ALWAYS,
+    )
+    if policy.match_effect is Effect.DENY:
+        return _PolicyPart(NEVER, _all(permits, _negate(outcome.match)))
+    if no_match_denies and indeterminate_denies:
+        # Denied wherever it does not match: exactly the matching rows remain.
+        permits = outcome.match
+    return _PolicyPart(outcome.match, permits)
+
+
+def _text_equals(
+    schema: ResourceSchema, attribute: str, value: object, policy: str
+) -> Predicate:
+    column = schema.attributes.get(attribute)
+    if column is None:
+        if attribute in schema.absent:
+            return NEVER
+        raise FilterNotSupported(
+            f"it reads resource.attributes.{attribute}, which the schema does not declare.",
+            policy=policy,
+        )
+    if column.type not in _TEXT_TYPES:
+        # The policy requires a string attribute; this one never is.
+        return NEVER
+    if type(value) is not str:
+        raise FilterNotSupported(
+            "it compares with a value that is not a plain string.", policy=policy
+        )
+    target = _equal_target(column.type, value)
+    return NEVER if target is _NOTHING else _test(attribute, column, "eq", target, False)
+
+
+def _owner_policy(policy: OwnerPolicy, schema: ResourceSchema, subject: Subject) -> _PolicyPart:
+    owned: Predicate = NEVER
+    if subject.authenticated and subject.identifier:
+        owned = _text_equals(schema, policy.owner_attribute, subject.identifier, policy.name)
+    elif policy.owner_attribute not in schema.attributes and (
+        policy.owner_attribute not in schema.absent
+    ):
+        _text_equals(schema, policy.owner_attribute, "", policy.name)
+    return _PolicyPart(owned, ALWAYS if policy.on_miss is MissEffect.ABSTAIN else owned)
+
+
+def _tenant_policy(
+    policy: TenantBoundaryPolicy, schema: ResourceSchema, subject: Subject
+) -> _PolicyPart:
+    tenant = subject.attributes.get(policy.subject_attribute)
+    if not isinstance(tenant, str) or not tenant:
+        _text_equals(schema, policy.resource_attribute, "", policy.name)
+        return _DENIES
+    same = _text_equals(schema, policy.resource_attribute, tenant, policy.name)
+    return _PolicyPart(NEVER, same)
+
+
+def _constant_policy(
+    engine: AuthorizationEngine, policy: object, probe: AuthorizationRequest
+) -> _PolicyPart:
+    """A policy that does not read the resource decides once for every row."""
+
+    try:
+        decision = policy.evaluate(probe)  # type: ignore[attr-defined]
+        if decision is not None and not isinstance(decision, Decision):
+            raise TypeError("A policy returned an invalid decision value.")
+    except Exception:
+        if engine._policy_error_mode is ErrorMode.RAISE:
+            raise
+        return _DENIES if engine._policy_error_mode is ErrorMode.DENY else _ABSTAINS
+    if decision is None:
+        return _ABSTAINS
+    return _ALLOWS if decision.effect is Effect.ALLOW else _DENIES
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceFilter:
+    """Which resources of one kind a subject may perform one action on.
+
+    ``predicate`` is the condition on stored values; a framework adapter turns
+    it into a query. ``is_always`` and ``is_never`` tell the two cases that
+    need no query condition, or no query at all.
+    """
+
+    schema: ResourceSchema
+    action: str
+    predicate: Predicate
+
+    @property
+    def is_always(self) -> bool:
+        return self.predicate == ALWAYS
+
+    @property
+    def is_never(self) -> bool:
+        return self.predicate == NEVER
+
+    def matches(self, resource: Resource) -> bool:
+        """Whether the filter matches ``resource``, evaluated in Python.
+
+        For tests, and for checking rows again when the database compares less
+        strictly than Python does (a case-insensitive collation). Raises
+        ``ValueError`` for a resource that does not fit the schema, whether or
+        not this filter reads the part that does not fit: a resource built
+        differently from the schema is one ``decide()`` and the database see
+        differently.
+        """
+
+        if not isinstance(resource, Resource):
+            raise TypeError("matches requires a Resource.")
+        if resource.kind != self.schema.kind:
+            raise ValueError(f"The filter is for {self.schema.kind!r} resources.")
+        for name, column in self.schema.attributes.items():
+            if name not in resource.attributes:
+                raise ValueError(
+                    f"The resource does not carry the attribute {name!r} its schema declares."
+                )
+            _stored_value(column, resource.attributes[name], f"resource.attributes.{name}")
+        for name in self.schema.absent:
+            if name in resource.attributes:
+                raise ValueError(
+                    f"The resource carries the attribute {name!r}, which its schema "
+                    "declares absent."
+                )
+        if self.schema.identifier is not None:
+            _stored_value(self.schema.identifier, resource.identifier, "resource.id")
+
+        def stored(test: FieldTest) -> object:
+            if test.attribute is None:
+                return _stored_value(test.field, resource.identifier, "resource.id")
+            return _stored_value(
+                test.field,
+                resource.attributes[test.attribute],
+                f"resource.attributes.{test.attribute}",
+            )
+
+        return _holds(self.predicate, stored)
+
+    def describe(self) -> str:
+        """The filter's shape without its values, safe to log."""
+
+        return _describe(self.predicate)
+
+
+def _describe(predicate: Predicate) -> str:
+    if isinstance(predicate, Constant):
+        return "always" if predicate.value else "never"
+    if isinstance(predicate, FieldTest):
+        name = "id" if predicate.attribute is None else predicate.attribute
+        if predicate.operator == "none":
+            return f"{name} is null"
+        if predicate.operator == "any":
+            return f"{name} is not null"
+        size = (
+            f"[{len(cast(tuple[object, ...], predicate.value))}]"
+            if predicate.operator in {"in", "not_in"}
+            else ""
+        )
+        text = f"{name} {predicate.operator} ?{size}"
+        return f"({text} or {name} is null)" if predicate.matches_null else text
+    joiner = " and " if isinstance(predicate, AllTests) else " or "
+    return "(" + joiner.join(_describe(part) for part in predicate.parts) + ")"
+
+
+def resource_filter(
+    engine: AuthorizationEngine,
+    subject: Subject,
+    action: str,
+    schema: ResourceSchema,
+    *,
+    context: Mapping[str, object] | None = None,
+    action_attributes: Mapping[str, object] | None = None,
+    resource_independent: Collection[str] = (),
+    max_in_values: int = MAX_IN_VALUES,
+) -> ResourceFilter:
+    """Return the filter that matches the resources ``subject`` may ``action``.
+
+    For every resource that fits ``schema``, the filter matches exactly when
+    ``engine.decide()`` would allow the same subject, action and context on
+    it. Building the filter is not a decision: nothing is sent to the audit
+    sink.
+
+    Supported: the default deny-overrides strategy; ``AttributePolicy`` with
+    built-in operators; ``RolePolicy``, ``AuthenticatedPolicy``,
+    ``SessionAssurancePolicy``, ``OwnerPolicy`` and ``TenantBoundaryPolicy``.
+    Any other policy raises :class:`FilterNotSupported`, unless its name is in
+    ``resource_independent``: your statement that the policy never reads the
+    resource, so one evaluation speaks for every row. If that statement is
+    wrong, the filter is wrong.
+    """
+
+    if not isinstance(engine, AuthorizationEngine):
+        raise TypeError("resource_filter requires an AuthorizationEngine.")
+    if not isinstance(schema, ResourceSchema):
+        raise TypeError("schema must be a ResourceSchema.")
+    if (
+        isinstance(max_in_values, bool)
+        or not isinstance(max_in_values, int)
+        or not 1 <= max_in_values <= 10_000
+    ):
+        raise ValueError("max_in_values must be an integer from 1 to 10000.")
+    if isinstance(resource_independent, str):
+        raise TypeError("resource_independent must be a collection of policy names.")
+    independent = frozenset(resource_independent)
+    unknown = independent - {str(policy.name) for policy in engine.policies}
+    if unknown:
+        raise ValueError(f"resource_independent names no policy of this engine: {sorted(unknown)}")
+    if type(engine._strategy) is not DenyOverrides:
+        raise FilterNotSupported("only the default deny-overrides strategy can be filtered.")
+    probe = AuthorizationRequest(
+        subject=subject,
+        action=action,
+        resource=Resource(kind=schema.kind),
+        context=context or {},
+        action_attributes=action_attributes or {},
+    )
+    allows: list[Predicate] = []
+    permits: list[Predicate] = []
+    for policy in engine._policies_for_action(action):
+        name = str(policy.name)
+        kind = type(policy)
+        try:
+            if name in independent or kind in _RESOURCE_INDEPENDENT:
+                part = _constant_policy(engine, policy, probe)
+            elif kind is AttributePolicy:
+                part = _attribute_policy(
+                    cast(AttributePolicy, policy), schema, probe, max_in_values
+                )
+            elif kind is OwnerPolicy:
+                owner = cast(OwnerPolicy, policy)
+                part = (
+                    _owner_policy(owner, schema, subject)
+                    if owner.actions is None or action in owner.actions
+                    else _ABSTAINS
+                )
+            elif kind is TenantBoundaryPolicy:
+                tenant = cast(TenantBoundaryPolicy, policy)
+                part = (
+                    _tenant_policy(tenant, schema, subject)
+                    if tenant.actions is None or action in tenant.actions
+                    else _ABSTAINS
+                )
+            else:
+                raise FilterNotSupported(
+                    f"a {kind.__name__} cannot be turned into a filter. If it never reads "
+                    "the resource, name it in resource_independent."
+                )
+        except FilterNotSupported as error:
+            if error.policy is not None:
+                raise
+            raise FilterNotSupported(str(error), policy=name) from None
+        allows.append(part.allows)
+        permits.append(part.permits)
+    # Deny-overrides: no policy denies, and at least one allows.
+    return ResourceFilter(schema, action, _all(*permits, _any(*allows)))

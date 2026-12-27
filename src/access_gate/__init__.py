@@ -28,6 +28,13 @@ from .abac import (
 )
 from .engine import AuthorizationEngine, ErrorMode
 from .exceptions import AuthorizationDenied
+from .filtering import (
+    FieldType,
+    FilterNotSupported,
+    ResourceField,
+    ResourceFilter,
+    ResourceSchema,
+)
 from .integrity import (
     CANONICAL_POLICY_FORMAT,
     POLICY_SET_SCHEMA_VERSION,
@@ -113,8 +120,10 @@ __all__ = [
     "DenyOverrides",
     "Effect",
     "ErrorMode",
+    "FieldType",
     "FilePolicySource",
     "FileSequenceStore",
+    "FilterNotSupported",
     "FunctionPolicy",
     "HybridPolicySignatureVerifier",
     "HybridPolicySigner",
@@ -140,7 +149,10 @@ __all__ = [
     "RefreshStatus",
     "Resource",
     "ResourceAttribute",
+    "ResourceField",
+    "ResourceFilter",
     "ResourceResolver",
+    "ResourceSchema",
     "RoleHierarchy",
     "RolePolicy",
     "SESSION_ASSURANCE_CONTEXT_KEY",

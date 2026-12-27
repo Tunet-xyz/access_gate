@@ -102,8 +102,9 @@ from access_gate.adapters.flask import FlaskAuthorizer
 ```
 
 Other extras: `[signing]` for `accessgate sign` and `verify`, `[prometheus]` and
-`[opentelemetry]` for the metrics sinks. The adapters other than Django, the
-`accessgate` command and the audit sinks are new after 1.2 and are not on PyPI
+`[opentelemetry]` for the metrics sinks, `[sqlalchemy]` for resource filters in
+SQLAlchemy queries. The adapters other than Django, the `accessgate` command,
+the audit sinks and resource filters are new after 1.2 and are not on PyPI
 until the next minor release.
 
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
@@ -288,6 +289,31 @@ assert_policy_cases(
 
 See [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md).
 
+## Filtering lists by policy
+
+A list view asks which resources a subject may read, not whether they may read
+one. `engine.resource_filter()` turns the same policies into a condition on
+stored columns, so the list and the detail view cannot drift apart:
+
+```python
+from access_gate.adapters.django_orm import filter_queryset, model_schema
+
+DOCUMENTS = model_schema(
+    Document, kind="document", attributes=["owner_id", "tenant_id", "status"], text=["owner_id"]
+)
+
+rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
+documents = filter_queryset(Document.objects.all(), rows)
+```
+
+The filter matches a row exactly when `decide()` would allow the resource. A
+policy that cannot be translated with that certainty (a custom policy, a custom
+operator, a comparison between two stored columns) raises `FilterNotSupported`;
+nothing is approximated. `access_gate.adapters.sqlalchemy` does the same for
+SQLAlchemy 2. New after 1.2. See
+[filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), including what your database's
+collation means for string comparisons.
+
 ## Application-defined policies
 
 Implement the `Policy` protocol directly or wrap a function:
@@ -454,6 +480,8 @@ methods, tools, and limits.
 
 AccessGate does not authenticate users, validate JWTs, secure sessions, query
 application permissions, or decide how tenants and resources are represented.
+A resource filter is a condition for your own query; AccessGate does not run
+queries or enforce row-level security in the database.
 Those are application and adapter responsibilities. See
 the [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md) and
 [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md) guides. AccessGate provides its own
@@ -468,7 +496,7 @@ records the limits of mutation, fuzz, and deployment evidence.
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

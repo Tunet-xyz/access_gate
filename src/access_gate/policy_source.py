@@ -27,6 +27,7 @@ from typing import Protocol
 from .abac import OperatorRegistry
 from .engine import AuthorizationEngine
 from .exceptions import AuthorizationDenied
+from .filtering import NEVER, ResourceFilter, ResourceSchema
 from .integrity import (
     _MAX_SAFE_INTEGER,
     MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS,
@@ -598,6 +599,34 @@ class ManagedPolicySet:
         if failure is not None:
             return serving.engine.record_denial(request, _DENIALS[failure])
         return serving.engine.decide(request)
+
+    def resource_filter(
+        self,
+        subject: Subject,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """The serving engine's filter, or one that matches nothing while the
+        policy set is expired. See :meth:`AuthorizationEngine.resource_filter`."""
+
+        serving, failure = self._current()
+        rows = serving.engine.resource_filter(
+            subject,
+            action,
+            schema,
+            context=context,
+            action_attributes=action_attributes,
+            resource_independent=resource_independent,
+            max_in_values=max_in_values,
+        )
+        if failure is not None:
+            return ResourceFilter(schema=rows.schema, action=rows.action, predicate=NEVER)
+        return rows
 
     def explain(self, request: AuthorizationRequest) -> DecisionTrace:
         """Return the decision ``decide()`` reaches and each policy's part, unaudited.

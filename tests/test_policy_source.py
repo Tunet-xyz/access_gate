@@ -1598,6 +1598,28 @@ def test_an_expired_set_denies_every_decision_and_says_so_once(
     assert managed.release.sequence == 1 and managed.engine.decide(REQUEST).allowed
 
 
+def test_a_resource_filter_follows_the_serving_release_and_matches_nothing_once_expired(
+    harness: Harness,
+) -> None:
+    from access_gate import FieldType, ResourceField, ResourceSchema
+
+    schema = ResourceSchema("document", {"status": ResourceField("status", FieldType.STRING)})
+    managed = expiring(harness)
+    subject = Subject("user-1")
+
+    trusted = managed.resource_filter(subject, READ, schema, context=REQUEST.context)
+    untrusted = managed.resource_filter(subject, READ, schema, context=UNTRUSTED.context)
+    assert trusted.is_always and untrusted.is_never
+
+    harness.clock.now = ISSUED + 500
+    expired = managed.resource_filter(subject, READ, schema, context=REQUEST.context)
+
+    assert managed.is_expired() and expired.is_never
+    assert expired.schema is schema and expired.action == READ
+    # A filter is a query, not a decision: nothing was audited.
+    assert harness.sink.records == []
+
+
 def test_explain_agrees_with_decide_while_the_set_is_expired(harness: Harness) -> None:
     harness.source.document = dumps_signed_policy_set(
         [policy("first"), policy("second")],

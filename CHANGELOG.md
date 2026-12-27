@@ -52,9 +52,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FileSequenceStore` keeps the last accepted sequence in an atomically
   replaced file, and `MemorySequenceStore` in memory. No network client and
   no background thread.
-- MCP recipes `role_inheritance` and `managed_policy_set`, and the workflows
-  `inherit_roles` and `reload_policy_set`.
-- Guides: role inheritance, and reloading a signed policy set.
+- `AuthorizationEngine.resource_filter()` (`access_gate.filtering`): the
+  resources a subject may perform an action on, as a condition on stored
+  columns for a list query. It evaluates the engine's policies with the
+  resource unknown and matches a resource exactly when `decide()` would allow
+  it. `ResourceSchema`, `ResourceField` and `FieldType` state how resource
+  attributes are stored. `AttributePolicy` with built-in operators,
+  `OwnerPolicy`, `TenantBoundaryPolicy`, `RolePolicy`, `AuthenticatedPolicy`
+  and `SessionAssurancePolicy` are supported under the default deny-overrides
+  strategy; anything else raises `FilterNotSupported`, and nothing is
+  approximated. `ResourceFilter.matches()` evaluates a filter in Python and
+  `describe()` gives its shape without values. Building a filter is not
+  audited. `ManagedPolicySet.resource_filter()` matches nothing once the
+  release has expired.
+- `access_gate.adapters.django_orm` (`model_schema`, `filter_queryset`,
+  `to_q`) and `access_gate.adapters.sqlalchemy` (`columns_schema`,
+  `where_clause`; `AccessGate[sqlalchemy]`, SQLAlchemy 2.0 or later) turn a
+  filter into a query condition with explicit null handling and bound values.
+- MCP recipes `role_inheritance`, `managed_policy_set`,
+  `filter_list_by_policy` and `filter_sqlalchemy_query`, and the workflows
+  `inherit_roles`, `reload_policy_set` and `filter_lists`.
+- Guides: role inheritance, reloading a signed policy set, and filtering lists
+  by policy.
 - MCP recipes `drf_permission`, `fastapi_authorizer`, `flask_authorizer`,
   `audit_log_and_metrics` and `policy_files_in_ci`, and the workflows
   `guard_web_framework`, `check_policy_files` and `observe_decisions`.
