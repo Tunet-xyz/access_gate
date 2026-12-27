@@ -97,6 +97,69 @@ blocked_country = AttributePolicy(
 The engine's default deny-overrides strategy means a matching boundary wins over
 RBAC, ABAC, ownership, or other grants.
 
+## Rules about time
+
+A policy never reads a clock: the same request always gets the same decision,
+and a signed policy set means the same thing on every server. A rule about
+time compares facts that the application puts in the context, and
+`time_facts()` (new after 1.2) builds them from the server's clock:
+
+```python
+from access_gate import AllOf, AttributePolicy, ContextAttribute, ResourceAttribute, time_facts
+
+office_hours = AttributePolicy(
+    AllOf(
+        ContextAttribute("time.weekday").less_than_or_equal(5),            # Monday to Friday
+        ContextAttribute("time.minute_of_day").greater_than_or_equal(9 * 60),
+        ContextAttribute("time.minute_of_day").less_than(17 * 60 + 30),
+    ),
+    actions={"payout.approve"},
+    name="office_hours",
+)
+unexpired = AttributePolicy(
+    ContextAttribute("time.epoch").less_than(ResourceAttribute("expires_at")),
+    actions={"link.open"},
+    name="unexpired_link",
+)
+
+engine.authorize(
+    subject, "payout.approve", context={"time": time_facts(timezone="Europe/London")}
+)
+```
+
+In an adapter, add it in the context resolver:
+
+```python
+def context(request):
+    return {**default_context_resolver(request), "time": time_facts(timezone="Europe/London")}
+```
+
+| Fact | Value |
+| --- | --- |
+| `epoch` | Seconds since 1970-01-01 UTC, an integer. Compare it with a stored time. |
+| `date` | The local date as the integer `YYYYMMDD`, such as `20270314`. It orders as dates do. |
+| `weekday` | The local ISO weekday, 1 (Monday) to 7 (Sunday). |
+| `hour` | The local hour, 0 to 23. |
+| `minute_of_day` | Minutes since local midnight, 0 to 1439. |
+| `timezone` | The name of the zone the local facts are in. |
+
+The ordered facts are numbers because `gt`, `gte`, `lt` and `lte` compare
+numbers only. Local facts follow the zone's rules, daylight time included: on
+the night clocks go back, an hour's worth of `minute_of_day` values occurs
+twice.
+
+- Take the time from the server. A time read from a request header or body is
+  the caller's claim.
+- `time_facts(now)` accepts epoch seconds or a datetime that has a time zone,
+  for tests and for deciding about a moment other than now. A datetime without
+  a zone is refused.
+- A policy that reads `time.*` from a context without it cannot grant: the
+  condition is indeterminate, like any missing attribute. A deny boundary
+  written on a time fact needs `on_indeterminate` left at its default so that a
+  missing fact does not let the request past it.
+- Names other than `UTC` need the system's time zone database, or the `tzdata`
+  package where there is none (Windows).
+
 ## Custom operators
 
 Operators are local to a registry and are copied into the policy:

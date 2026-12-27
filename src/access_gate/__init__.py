@@ -94,6 +94,7 @@ from .shadow import (
     ShadowOutcome,
 )
 from .strategies import DenyOverrides
+from .timefacts import time_facts
 from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
@@ -189,6 +190,7 @@ __all__ = [
     "policy_fingerprint",
     "policy_set_fingerprint",
     "session_challenge",
+    "time_facts",
 ]
 
 __version__ = "1.2.0"

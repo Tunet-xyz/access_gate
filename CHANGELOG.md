@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   methods to prove and their maximum age. Other session denials are faults in
   the integration and carry no challenge. The policy stores the challenge in
   the denial's metadata under `challenge`.
+- `time_facts(now=None, timezone="UTC")` returns the server's time as numbers
+  a policy can compare (`epoch`, `date`, `weekday`, `hour`, `minute_of_day`),
+  for rules such as office hours or a grant that ends. Policies still read no
+  clock: the application puts the facts in the context under `time`.
 - `AuthorizationEngine.permitted_actions(subject, actions, resource)` returns
   which of up to 256 actions a subject may take, for showing or hiding
   controls. It decides each as `authorize()` does and audits nothing; it is a
