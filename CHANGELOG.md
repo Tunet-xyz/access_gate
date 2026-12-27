@@ -69,9 +69,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `to_q`) and `access_gate.adapters.sqlalchemy` (`columns_schema`,
   `where_clause`; `AccessGate[sqlalchemy]`, SQLAlchemy 2.0 or later) turn a
   filter into a query condition with explicit null handling and bound values.
+- `lint_policies()` (`access_gate.analysis`) and `accessgate lint`: mistakes in
+  a policy set that hold for every request, found without one. Warnings:
+  `unresolvable-path`, `constant-comparison`, `self-comparison`,
+  `contradiction`, `condition-never-matches`, `condition-always-matches`,
+  `always-denies`, `duplicate-name`, `duplicate-rule`,
+  `grant-shadowed-by-deny` and `action-never-allowed`. Notes, which fail the
+  command only with `--strict`: `deny-rule-skips-unknown` and
+  `grants-every-action`. Custom operators, custom conditions and other kinds
+  of policy are never called and never judged. The MCP server gains the
+  `lint_policies` tool.
 - MCP recipes `role_inheritance`, `managed_policy_set`,
-  `filter_list_by_policy` and `filter_sqlalchemy_query`, and the workflows
-  `inherit_roles`, `reload_policy_set` and `filter_lists`.
+  `filter_list_by_policy`, `filter_sqlalchemy_query` and `lint_policy_set`,
+  and the workflows `inherit_roles`, `reload_policy_set`, `filter_lists` and
+  `lint_policy_set`.
 - Guides: role inheritance, reloading a signed policy set, and filtering lists
   by policy.
 - MCP recipes `drf_permission`, `fastapi_authorizer`, `flask_authorizer`,

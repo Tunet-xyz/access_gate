@@ -40,10 +40,10 @@ The server implements `initialize`, `ping`, `resources/list`,
 `resources/read`, `tools/list`, `tools/call`, `prompts/list`, and
 `prompts/get`.
 
-Seven tools compute their results with the installed package:
+Eight tools compute their results with the installed package:
 `get_policy_schema`, `list_builtin_operators`, `validate_policy_document`,
-`evaluate_policy`, `fingerprint_policies`, `inspect_signed_policy`, and
-`get_reference`. The other tools return the contract's guidance for the task,
+`evaluate_policy`, `fingerprint_policies`, `lint_policies`,
+`inspect_signed_policy`, and `get_reference`. The other tools return the contract's guidance for the task,
 with the arguments you passed and the contract's access and safety rules; the
 calling agent writes any design, for a person to review.
 
@@ -56,6 +56,7 @@ calling agent writes any design, for a person to review.
 | `validate_policy_document` | Parses and normalizes a policy document, or says why it is invalid. Nothing is evaluated against real identities or resources. |
 | `evaluate_policy` | Decides up to 32 synthetic requests against up to 16 policy documents with the real engine, default deny, and reports each effect, reason, and deciding policy. An `expect` of `allow` or `deny` on a request turns it into a test. |
 | `fingerprint_policies` | Returns each policy's fingerprint and the ordered set's fingerprint, the value for the engine's `policy_set_id`. |
+| `lint_policies` | Reports mistakes in up to 16 policy documents that hold for every request, each as a warning or a note: unresolvable paths, constant conditions, contradictions, grants another policy always overrides. No request is evaluated, and no finding does not mean the policies are right. |
 | `inspect_signed_policy` | Describes a signed policy or signed policy set as declared: kind, algorithm, key identifier, hybrid components, sequence, dates, audience, and policy names. It verifies nothing and says so. |
 | `get_reference` | Returns a reference topic or one entry: `recipes`, `denial-reasons`, `error-modes`, `signed-policies`, `quantum-readiness`. |
 | `map_integration` | Guidance for mapping a framework, identity source, resources, actions, context, audit sink, and rollout. |
@@ -116,6 +117,7 @@ from working code:
 | `audit_log_and_metrics` | A log line and a counter for every decision |
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
 | `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
+| `lint_policy_set` | `lint_policies()`: mistakes that hold for every request, and keeping a set clean in a test |
 | `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see as a filter that agrees with `decide()`, and what is refused |
 | `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query, checked against `authorize()` row by row |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
@@ -134,8 +136,8 @@ undeclared, missing, or non-string arguments; `tools/call` checks each tool's
 required arguments, types, and allowed values; JSON-RPC error details are cut
 to 200 characters. Policy validation applies the core nesting and
 condition-count limits, and the 1,000,000-character document limit to policies
-passed as JSON strings. `evaluate_policy` and `fingerprint_policies` take at
-most 16 policies, and `evaluate_policy` at most 32 requests.
+passed as JSON strings. `evaluate_policy`, `fingerprint_policies` and
+`lint_policies` take at most 16 policies, and `evaluate_policy` at most 32 requests.
 
 ## Boundaries
 

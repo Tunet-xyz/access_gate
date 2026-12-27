@@ -86,6 +86,11 @@ a key-management or cryptography policy.
   not its intent, and does not check that the roles a policy requires appear in
   it. A resolver that calls `hierarchy.expand()` itself puts inherited roles in
   front of deny policies and ABAC conditions ([role inheritance](roles.md)).
+- `lint_policies()` and `accessgate lint` report only what holds for every
+  request and can be shown from `AttributePolicy` documents. They never call
+  custom operators, custom conditions or other kinds of policy, and so cannot
+  see mistakes in or behind them. A clean lint is not evidence that a policy
+  set allows the right people.
 - A resource filter agrees with `decide()` only for resources that fit the
   schema it was built with. A schema that misstates a column's type or
   nullability, a view that builds resources in another form, a policy wrongly

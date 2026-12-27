@@ -94,6 +94,64 @@ No case made these policies allow or deny: editors_write.
 `failures`, `unexercised`, and `outcomes` (the set of outcomes each policy
 produced), for use in your own tooling.
 
+## Checking policies without a request
+
+Some mistakes do not need a test case to find, because they hold for every
+request. `lint_policies()` reads the policies and reports them:
+
+```python
+from access_gate import lint_policies
+
+def test_policies_have_no_lint_warnings():
+    findings = lint_policies(POLICIES)  # the engine's whole list, in order
+    assert [f for f in findings if f.severity == "warning"] == []
+```
+
+`accessgate lint` does the same for policy files
+([the command](command-line.md#lint)). Each `PolicyFinding` has a `code`, the
+`policy` it is about, a `message`, the `path` inside the policy document when
+it is about one part (`condition.conditions[1].left`), and the `related`
+policy when two are involved. A message quotes names and paths, never a
+literal value from a policy.
+
+| Code | Severity | What it means |
+| --- | --- | --- |
+| `unresolvable-path` | warning | An attribute path no request can resolve, such as `subject.department` for `subject.attributes.department`. Its comparison is always indeterminate. |
+| `constant-comparison` | warning | A comparison with the same result for every request: two literals, an operator that cannot be applied to its literal (`gt` with text), or `exists` on something always present. |
+| `self-comparison` | warning | An attribute compared with itself. |
+| `contradiction` | warning | Conditions required together that can never all match, such as `status eq "draft"` and `status eq "published"`. |
+| `condition-never-matches` | warning | The policy's condition can never match. The message says what the policy then does: deny everything for its actions, nothing, or only deny or abstain. |
+| `condition-always-matches` | warning | The condition matches every request, so the policy allows or denies everything for its actions. |
+| `always-denies` | warning | A match, a miss and an indeterminate condition all deny. |
+| `duplicate-name` | warning | Two policies share a name, so a decision cannot say which one decided. |
+| `duplicate-rule` | warning | Two policies are the same rule under different names. |
+| `grant-shadowed-by-deny` | warning | A grant that never takes effect: whenever its condition matches, the related policy denies, and a denial overrides. |
+| `action-never-allowed` | warning | Only deny rules apply to an action, so nothing can allow it. |
+| `deny-rule-skips-unknown` | note | A deny rule with `on_indeterminate` set to abstain: a request with a missing or malformed attribute passes it. |
+| `grants-every-action` | note | A policy that can allow and names no actions, so it also allows actions added later. |
+
+A warning is something that cannot do what it was written to do. A note is a
+choice that is sometimes right: filter the codes you have reviewed, and never
+weaken a policy to quiet one.
+
+What the analysis is, so that its silence is not over-read:
+
+- Every finding is a claim about all requests, and the analysis reports only
+  what it can show. It follows the evaluator's three states, so "never
+  matches" already accounts for missing attributes and failing operators.
+- It reads `AttributePolicy` objects with built-in operators. A custom
+  operator, a custom condition and any other kind of policy (`RolePolicy`,
+  `FunctionPolicy`, your own) are never called and are taken to be able to do
+  anything. They cause no finding, and they can hide one.
+- Findings that compare policies (`grant-shadowed-by-deny`,
+  `action-never-allowed`) assume the default deny-overrides strategy and that
+  you passed the engine's whole list.
+- It does not reason about values: `level gt 5` together with `level lt 3` is
+  not reported. It finds contradictions between a comparison and its exact
+  opposite, and between equalities with different literals.
+- No finding does not mean the policies are right. Lint cannot know who you
+  meant to allow; the test cases above are what shows that.
+
 This is evidence about the policies for the inputs you wrote. It does not show
 that your resolvers supply those inputs in production: test the subject,
 resource, and context resolvers separately, and use

@@ -15,6 +15,8 @@ import pytest
 
 from access_gate import (
     AttributePolicy,
+    AttributeRef,
+    AttributeSource,
     ContextAttribute,
     Effect,
     MissEffect,
@@ -28,6 +30,7 @@ from access_gate import (
     policy_fingerprint,
     policy_set_fingerprint,
 )
+from access_gate.analysis import LINT_CODES
 from access_gate.cli import main
 
 READ = "report.read"
@@ -68,6 +71,110 @@ def policy_file(tmp_path: Path, policy: AttributePolicy = STAFF, name: str = "")
 
 def set_file(tmp_path: Path, *policies: AttributePolicy, name: str = "set.json") -> Path:
     return write(tmp_path / name, [policy.to_dict() for policy in policies or (STAFF, BLOCKED)])
+
+
+# --- lint ----------------------------------------------------------------------------------
+
+TYPO = AttributePolicy(
+    AttributeRef(AttributeSource.SUBJECT, "department").equals("finance"),
+    actions={"report.export"},
+    name="export",
+)
+
+
+def test_lint_of_a_sound_set_exits_with_zero_and_notes_do_not_fail_it(tmp_path: Path) -> None:
+    clean = run("lint", policy_file(tmp_path))
+    with_note = run("lint", set_file(tmp_path))
+
+    assert (clean.status, clean.out, clean.err) == (
+        0,
+        "1 policy(ies) checked: 0 warning(s), 0 note(s)\n",
+        "",
+    )
+    assert with_note.status == 0
+    assert with_note.out.splitlines() == [
+        f"{tmp_path / 'set.json'}: 'blocked_device': note: deny-rule-skips-unknown: This deny "
+        "rule abstains when its condition cannot be evaluated, so a request with a missing "
+        "or malformed attribute passes it. Use on_indeterminate deny unless that is intended.",
+        "2 policy(ies) checked: 0 warning(s), 1 note(s)",
+    ]
+    assert run("lint", "--strict", set_file(tmp_path)).status == 1
+    ignored = run("lint", "--ignore", "deny-rule-skips-unknown", "--strict", set_file(tmp_path))
+    assert (ignored.status, ignored.out) == (0, "2 policy(ies) checked: 0 warning(s), 0 note(s)\n")
+
+
+def test_lint_reports_a_warning_with_its_file_and_place_and_exits_with_one(
+    tmp_path: Path,
+) -> None:
+    staff, typo = policy_file(tmp_path), policy_file(tmp_path, TYPO)
+
+    result = run("lint", staff, typo)
+
+    assert result.status == 1 and result.err == ""
+    assert result.out.splitlines() == [
+        f"{typo}: 'export' at condition.left: warning: unresolvable-path: subject.department "
+        "can never resolve. A request carries subject.id, subject.authenticated, "
+        "subject.roles, subject.attributes. Did you mean subject.attributes.department?",
+        f"{typo}: 'export': warning: condition-never-matches: The condition can never match, "
+        "so the policy denies every request for 'report.export'.",
+        "2 policy(ies) checked: 2 warning(s), 0 note(s)",
+    ]
+    ignored = run(
+        "lint", "--ignore", "unresolvable-path", "--ignore", "condition-never-matches", staff, typo
+    )
+    assert ignored.status == 0
+
+
+def test_lint_compares_the_policies_of_every_file_given(tmp_path: Path) -> None:
+    block = AttributePolicy(
+        SubjectAttribute("department").equals("finance"),
+        actions={READ},
+        match_effect=Effect.DENY,
+        name="no_finance",
+    )
+
+    result = run("lint", "--json", policy_file(tmp_path), policy_file(tmp_path, block))
+    report = json.loads(result.out)
+
+    assert result.status == 1 and report["ok"] is False and report["policies"] == 2
+    assert [
+        (item["code"], item["severity"], item["policy"], item["related"], item["file"])
+        for item in report["findings"]
+    ] == [
+        (
+            "grant-shadowed-by-deny",
+            "warning",
+            "staff_read",
+            "no_finance",
+            str(tmp_path / "staff_read.json"),
+        ),
+    ]
+    assert json.loads(run("lint", "--json", policy_file(tmp_path)).out) == {
+        "ok": True,
+        "policies": 1,
+        "findings": [],
+    }
+
+
+def test_lint_judges_nothing_when_a_file_cannot_be_used(tmp_path: Path) -> None:
+    broken = write(tmp_path / "broken.json", {"name": "x"})
+
+    result = run("lint", policy_file(tmp_path, TYPO), broken)
+
+    assert result.status == 1 and result.out == ""
+    assert result.err.startswith(f"{broken}: ")
+    assert run("lint", tmp_path / "missing.json").status == 2
+
+
+def test_lint_refuses_an_unknown_code_and_lists_the_codes_in_its_help() -> None:
+    unknown = run("lint", "--ignore", "nonsense", "x.json")
+    listing = run("lint", "--help")
+
+    assert unknown.status == 2 and "is not a lint code" in unknown.err
+    assert listing.status == 0
+    for code in LINT_CODES:
+        assert code in listing.out
+    assert "deny-rule-skips-unknown (note)" in listing.out
 
 
 # --- validate ------------------------------------------------------------------------------

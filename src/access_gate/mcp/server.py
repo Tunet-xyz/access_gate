@@ -18,6 +18,7 @@ from ..abac import (
     load_policy_schema,
     loads_policy,
 )
+from ..analysis import lint_policies
 from ..engine import AuthorizationEngine
 from ..integrity import (
     HYBRID_SIGNATURE_SEPARATOR,
@@ -455,6 +456,31 @@ def _fingerprint_result(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _lint_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    try:
+        policies = _tool_policies(arguments)
+    except PolicySchemaError as error:
+        return _tool_error(f"Lint failed: {_shorten(error)}")
+    findings = [finding.to_dict() for finding in lint_policies(policies)]
+    warnings = sum(finding["severity"] == "warning" for finding in findings)
+    lines = [
+        f"{len(policies)} policy(ies) checked: {warnings} warning(s), "
+        f"{len(findings) - warnings} note(s). A warning cannot do what it was written "
+        "to do; a note is a choice to review. No finding does not mean the policies "
+        "are right: test them too."
+    ]
+    lines.extend(
+        f"- {_shorten(finding['policy'])}: {finding['severity']}: {finding['code']}: "
+        f"{_shorten(finding['message'])}"
+        for finding in findings
+    )
+    return {
+        "content": [{"type": "text", "text": "\n".join(lines)}],
+        "structuredContent": {"ok": not warnings, "findings": findings, "errors": []},
+        "isError": False,
+    }
+
+
 def _policy_names(value: object) -> list[str]:
     documents = value if isinstance(value, list) else [value]
     return [
@@ -600,6 +626,8 @@ def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) ->
         return _evaluation_result(arguments)
     if name == "fingerprint_policies":
         return _fingerprint_result(arguments)
+    if name == "lint_policies":
+        return _lint_result(arguments)
     if name == "inspect_signed_policy":
         return _inspection_result(arguments)
     if name == "get_reference":

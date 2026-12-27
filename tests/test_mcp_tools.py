@@ -238,6 +238,58 @@ def test_fingerprints_match_the_library_and_depend_on_order() -> None:
     )
 
 
+def test_lint_reports_what_the_library_reports() -> None:
+    from access_gate import (
+        AttributeRef,
+        AttributeSource,
+        Effect,
+        MissEffect,
+        lint_policies,
+    )
+
+    typo = AttributePolicy(
+        AttributeRef(AttributeSource.SUBJECT, "department").equals("finance"),
+        actions={"report.export"},
+        name="export",
+    )
+    skips = AttributePolicy(
+        ContextAttribute("blocked").equals(True),
+        match_effect=Effect.DENY,
+        on_indeterminate=MissEffect.ABSTAIN,
+        name="blocked",
+    )
+
+    result = call_tool(
+        CONTRACT, "lint_policies", {"policies": [typo.to_dict(), dumps_policy(skips)]}
+    )
+    notes_only = call_tool(CONTRACT, "lint_policies", {"policies": [skips.to_dict()]})
+    clean = call_tool(CONTRACT, "lint_policies", {"policies": [policy().to_dict()]})
+
+    content = result["structuredContent"]
+    assert result["isError"] is False and content["ok"] is False and content["errors"] == []
+    assert content["findings"] == [
+        finding.to_dict() for finding in lint_policies([typo, skips])
+    ]
+    assert [finding["code"] for finding in content["findings"]] == [
+        "unresolvable-path",
+        "condition-never-matches",
+        "deny-rule-skips-unknown",
+    ]
+    text = result["content"][0]["text"]
+    assert text.startswith("2 policy(ies) checked: 2 warning(s), 1 note(s).")
+    assert "- export: warning: unresolvable-path: subject.department can never resolve." in text
+    assert notes_only["structuredContent"]["ok"] is True
+    assert clean["structuredContent"] == {"ok": True, "findings": [], "errors": []}
+
+
+@pytest.mark.parametrize("policies", [[], [5], [{"name": "x"}]])
+def test_linting_reports_unusable_policies(policies: Any) -> None:
+    result = call_tool(CONTRACT, "lint_policies", {"policies": policies})
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith("Lint failed: ")
+
+
 @pytest.mark.parametrize("policies", [[], [5], [{"name": "x"}]])
 def test_fingerprinting_reports_unusable_policies(policies: Any) -> None:
     result = call_tool(CONTRACT, "fingerprint_policies", {"policies": policies})
@@ -517,6 +569,7 @@ def test_computing_tools_are_marked_local_read_and_read_only() -> None:
         "validate_policy_document",
         "evaluate_policy",
         "fingerprint_policies",
+        "lint_policies",
         "inspect_signed_policy",
         "get_reference",
     }

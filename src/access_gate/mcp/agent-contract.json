@@ -61,6 +61,8 @@
       "PolicyStep",
       "StepOutcome",
       "RoleHierarchy",
+      "lint_policies",
+      "PolicyFinding",
       "ResourceSchema",
       "ResourceField",
       "FieldType",
@@ -325,6 +327,11 @@
           "id": "filter_lists",
           "goal": "Show a list, search or export only the rows a subject may see by turning the policies into a query condition with engine.resource_filter() and the Django or SQLAlchemy translator (recipes filter_list_by_policy, filter_sqlalchemy_query).",
           "approval": "user reviews the schema (each attribute's column, type and nullability), any policy named in resource_independent, and the database's collation for compared strings; a view that acts on one resource still calls authorize()"
+        },
+        {
+          "id": "lint_policy_set",
+          "goal": "Find mistakes in a policy set before it is deployed with the lint_policies tool, accessgate lint or lint_policies() in a test (recipe lint_policy_set): unresolvable paths, constant conditions, contradictions, deny rules that abstain on missing attributes, grants another policy always overrides, and actions nothing can allow.",
+          "approval": "user decides whether each finding is a mistake or intended, and which codes to ignore; a clean lint is not a substitute for policy test cases"
         }
       ]
     },
@@ -435,6 +442,11 @@
             "summary": "Role inheritance with RoleHierarchy: a RolePolicy given the hierarchy accepts a role that includes a required one. Other policies and the subject are not changed.",
             "requires": "AccessGate 1.3 or later",
             "code": "from access_gate import (\n    AuthorizationEngine,\n    RoleHierarchy,\n    RolePolicy,\n    Subject,\n)\n\n# A role maps to the roles it inherits: an admin is an editor, an editor is a viewer.\nhierarchy = RoleHierarchy({\"admin\": {\"editor\"}, \"editor\": {\"viewer\"}})\nassert hierarchy.expand({\"admin\"}) == {\"admin\", \"editor\", \"viewer\"}\nassert hierarchy.expand({\"viewer\"}) == {\"viewer\"}\n\nengine = AuthorizationEngine(\n    [\n        RolePolicy({\"viewer\"}, actions={\"report.read\"}, hierarchy=hierarchy, name=\"readers\"),\n        RolePolicy({\"admin\"}, actions={\"report.delete\"}, hierarchy=hierarchy, name=\"admins\"),\n        # No hierarchy: this policy matches the exact role only.\n        RolePolicy({\"viewer\"}, actions={\"report.subscribe\"}, name=\"subscribers\"),\n    ]\n)\n\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}))\neditor = Subject(\"user-2\", roles=frozenset({\"editor\"}))\n\nassert engine.authorize(admin, \"report.read\").allowed\nassert engine.authorize(editor, \"report.read\").allowed\n# Inheritance runs one way: an editor is not an admin.\nassert not engine.authorize(editor, \"report.delete\").allowed\n# A policy without a hierarchy ignores inheritance.\nassert not engine.authorize(admin, \"report.subscribe\").allowed\n# The subject keeps the roles the resolver gave it.\nassert admin.roles == {\"admin\"}\n\n# A cycle is refused when the hierarchy is built.\ntry:\n    RoleHierarchy({\"a\": {\"b\"}, \"b\": {\"a\"}})\nexcept ValueError as error:\n    assert \"cycle\" in str(error)\nelse:\n    raise AssertionError(\"the cycle was accepted\")\n\n# A hierarchy is configuration to review like a policy. It round-trips through JSON.\nassert RoleHierarchy.from_dict(hierarchy.to_dict()) == hierarchy\n"
+          },
+          "lint_policy_set": {
+            "summary": "Check a policy set for mistakes that hold for every request with lint_policies(), and keep it clean in a test.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "from access_gate import (\n    AllOf,\n    AttributePolicy,\n    AttributeRef,\n    AttributeSource,\n    Effect,\n    MissEffect,\n    ResourceAttribute,\n    SubjectAttribute,\n    lint_policies,\n)\n\nEDIT = \"document:edit\"\nstatus = ResourceAttribute(\"status\")\n\npolicies = [\n    # A typo: subject attributes live under subject.attributes.\n    AttributePolicy(\n        AttributeRef(AttributeSource.SUBJECT, \"department\").equals(\"finance\"),\n        actions={\"report:read\"},\n        name=\"finance-reads-reports\",\n    ),\n    # A deny rule that lets a document with no status through.\n    AttributePolicy(\n        status.equals(\"archived\"),\n        actions={EDIT},\n        match_effect=Effect.DENY,\n        on_indeterminate=MissEffect.ABSTAIN,\n        name=\"no-archived-edits\",\n    ),\n    # A grant the rule above always overrides.\n    AttributePolicy(\n        AllOf(SubjectAttribute(\"role\").equals(\"editor\"), status.equals(\"archived\")),\n        actions={EDIT},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"editors-restore-archived\",\n    ),\n]\n\nfindings = lint_policies(policies)\nassert [(finding.code, finding.policy) for finding in findings] == [\n    (\"unresolvable-path\", \"finance-reads-reports\"),\n    (\"condition-never-matches\", \"finance-reads-reports\"),\n    (\"deny-rule-skips-unknown\", \"no-archived-edits\"),\n    (\"grant-shadowed-by-deny\", \"editors-restore-archived\"),\n]\nassert findings[0].path == \"condition.left\"\n# A warning cannot do what it was written to do; a note is a choice to review.\nassert [finding.severity for finding in findings] == [\n    \"warning\", \"warning\", \"note\", \"warning\",\n]\nassert \"Did you mean subject.attributes.department?\" in findings[0].message\nassert findings[3].related == \"no-archived-edits\"\n\n# The corrected set is clean. Keep it that way with the same line in a test:\n#     assert lint_policies(POLICIES) == ()\n# A note you intend is filtered by its code, never by weakening a policy.\nfixed = [\n    AttributePolicy(\n        SubjectAttribute(\"department\").equals(\"finance\"),\n        actions={\"report:read\"},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"finance-reads-reports\",\n    ),\n    AttributePolicy(\n        status.equals(\"archived\"),\n        actions={EDIT},\n        match_effect=Effect.DENY,\n        name=\"no-archived-edits\",\n    ),\n    AttributePolicy(\n        SubjectAttribute(\"role\").equals(\"editor\"),\n        actions={EDIT},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"editors-edit\",\n    ),\n]\nassert lint_policies(fixed) == ()\n"
           },
           "filter_list_by_policy": {
             "summary": "Turn the engine's policies into a filter for a list view with engine.resource_filter(): the rows a subject may see, agreeing with decide() for every row, or FilterNotSupported.",
@@ -729,6 +741,28 @@
       "name": "fingerprint_policies",
       "title": "Fingerprint Policies",
       "description": "Return the SHA-256 fingerprint of each policy and of the ordered policy set, the value to pass as the engine's policy_set_id and to compare across deployments.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "policies": {
+            "type": "array",
+            "description": "Policy objects or JSON strings, in evaluation order."
+          }
+        },
+        "required": [
+          "policies"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "lint_policies",
+      "title": "Lint A Policy Set",
+      "description": "Report mistakes in up to 16 access_gate.policy.v1 documents that hold for every request: a path that can never resolve, a comparison or condition with a constant result, a contradiction, a deny rule that abstains on missing attributes, a grant another policy always overrides, an action that only deny rules apply to. Give the whole set, in order; policies are compared assuming deny-overrides. Each finding is a warning (it cannot do what it was written to do) or a note (a choice to review); ok is false when there is a warning. Nothing is evaluated against a request, and no finding does not mean the policies are right.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",

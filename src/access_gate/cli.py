@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, TextIO, cast
 
 from . import __version__
 from .abac import AttributePolicy, PolicySchemaError, attribute_policy_from_dict, loads_policy
+from .analysis import LINT_CODES, LINT_NOTES, lint_policies
 from .engine import AuthorizationEngine
 from .integrity import (
     MAX_SIGNED_POLICY_SET_DOCUMENT_CHARS,
@@ -493,6 +494,53 @@ def _validate(args: argparse.Namespace, streams: _Streams) -> int:
     return EXIT_OK
 
 
+def _lint(args: argparse.Namespace, streams: _Streams) -> int:
+    ignored = frozenset(args.ignore)
+    loaded, problems = _load_policy_files(args.files, streams)
+    if problems:
+        # A set with a file missing would be judged as if those policies did
+        # not exist, so nothing is reported for part of one.
+        raise _combined(problems)
+    defined_in = {policy.name: shown for shown, policies in loaded for policy in policies}
+    policies = [policy for _, group in loaded for policy in group]
+    findings = [
+        finding for finding in lint_policies(policies) if finding.code not in ignored
+    ]
+    warnings = sum(finding.severity == "warning" for finding in findings)
+    failed = bool(warnings) or (args.strict and bool(findings))
+    if args.json:
+        streams.out_json(
+            {
+                "ok": not failed,
+                "policies": len(policies),
+                "findings": [
+                    {"file": defined_in[finding.policy], **finding.to_dict()}
+                    for finding in findings
+                ],
+            }
+        )
+    else:
+        for finding in findings:
+            where = "" if finding.path is None else f" at {finding.path}"
+            streams.out(
+                f"{defined_in[finding.policy]}: {finding.policy!r}{where}: "
+                f"{finding.severity}: {finding.code}: {finding.message}"
+            )
+        streams.out(
+            f"{len(policies)} policy(ies) checked: {warnings} warning(s), "
+            f"{len(findings) - warnings} note(s)"
+        )
+    return EXIT_FAILED if failed else EXIT_OK
+
+
+def _lint_code(value: str) -> str:
+    if value not in LINT_CODES:
+        raise argparse.ArgumentTypeError(
+            "is not a lint code; the codes are: " + ", ".join(sorted(LINT_CODES))
+        )
+    return value
+
+
 def _fingerprint(args: argparse.Namespace, streams: _Streams) -> int:
     policies = _policies(args.files, streams)
     set_fingerprint = policy_set_fingerprint(policies)
@@ -777,8 +825,8 @@ _Handler = Callable[[argparse.Namespace, _Streams], int]
 _EPILOG = """\
 exit status:
   0  success
-  1  the check failed: an invalid policy, a failing test case, or a signature
-     or release that does not verify
+  1  the check failed: an invalid policy, a lint finding, a failing test case,
+     or a signature or release that does not verify
   2  a usage error, or input that could not be read
 
 A policy FILE holds one access_gate.policy.v1 object or a JSON array of them.
@@ -815,6 +863,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "Prints one line for each valid file. Every problem is reported, not only the first.",
     )
     validate.add_argument("files", nargs="+", metavar="FILE", help="a policy file")
+
+    lint = command(
+        "lint",
+        _lint,
+        "Report mistakes in the policies that hold for every request.",
+        "Give every policy file of the set: the policies are also compared with each\n"
+        "other, assuming the default deny-overrides strategy. A finding is something\n"
+        "true of every request, such as a condition that can never match, a path\n"
+        "that can never resolve, or a grant another policy always overrides.\n"
+        "A warning is something that cannot do what it was written to do, and makes\n"
+        "the exit status 1. A note is a choice to review, and does so only with\n"
+        "--strict. No finding does not mean the policies are right: test them too.\n\n"
+        "codes:\n"
+        + "\n".join(
+            f"  {code}{' (note)' if code in LINT_NOTES else ''}\n      {text}"
+            for code, text in LINT_CODES.items()
+        ),
+    )
+    lint.add_argument("files", nargs="+", metavar="FILE", help="a policy file")
+    lint.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        type=_lint_code,
+        metavar="CODE",
+        help="do not report this code (may be repeated)",
+    )
+    lint.add_argument(
+        "--strict", action="store_true", help="exit with 1 for a note as well as a warning"
+    )
+    lint.add_argument("--json", action="store_true", help="print a JSON object")
 
     fingerprint = command(
         "fingerprint",

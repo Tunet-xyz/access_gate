@@ -26,6 +26,7 @@ from .abac import (
     load_policy_schema,
     loads_policy,
 )
+from .analysis import PolicyFinding, lint_policies
 from .engine import AuthorizationEngine, ErrorMode
 from .exceptions import AuthorizationDenied
 from .filtering import (
@@ -135,6 +136,7 @@ __all__ = [
     "OperatorRegistry",
     "OwnerPolicy",
     "Policy",
+    "PolicyFinding",
     "POLICY_SET_SCHEMA_VERSION",
     "PolicyIntegrityError",
     "PolicySetRelease",
@@ -176,6 +178,7 @@ __all__ = [
     "dumps_policy",
     "dumps_signed_policy",
     "dumps_signed_policy_set",
+    "lint_policies",
     "load_policy_schema",
     "loads_policy",
     "loads_signed_policy",

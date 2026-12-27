@@ -6,6 +6,7 @@ package.
 
 ```text
 accessgate validate FILE...
+accessgate lint [--ignore CODE]... [--strict] [--json] FILE...
 accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--json]
 accessgate explain --policies FILE... --request REQUEST.json [--json]
 accessgate fingerprint [--json] FILE...
@@ -22,7 +23,7 @@ accepts exactly what your application accepts.
 | Exit status | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | The check failed: an invalid policy, a failing test case, or a signature or release that does not verify |
+| `1` | The check failed: an invalid policy, a lint warning, a failing test case, or a signature or release that does not verify |
 | `2` | A usage error, or input that could not be read |
 
 Error messages name the file and the field. They never print a file's contents
@@ -37,6 +38,31 @@ policies.json: 1 policy(ies) valid
 
 Every problem in every file is reported, not just the first. Two policies with
 the same name across the files are refused.
+
+## Lint
+
+`validate` says a file is well formed. `lint` reads what the policies say and
+reports mistakes that hold for every request, without one being supplied:
+
+```console
+$ accessgate lint policies.json
+policies.json: 'finance_reads_reports' at condition.left: warning: unresolvable-path: subject.department can never resolve. A request carries subject.id, subject.authenticated, subject.roles, subject.attributes. Did you mean subject.attributes.department?
+policies.json: 'finance_reads_reports': warning: condition-never-matches: The condition can never match, so the policy denies every request for 'report.read'.
+policies.json: 'no_archived_edits': note: deny-rule-skips-unknown: This deny rule abstains when its condition cannot be evaluated, so a request with a missing or malformed attribute passes it. Use on_indeterminate deny unless that is intended.
+policies.json: 'no_archived_edits': warning: action-never-allowed: Only deny rules apply to 'report.edit': no policy can allow it, so every request for it is denied.
+2 policy(ies) checked: 3 warning(s), 1 note(s)
+```
+
+Give every policy file of the set in one run: policies are also compared with
+each other. A **warning** is something that cannot do what it was written to
+do, and makes the exit status `1`. A **note** is a choice to review that may
+well be intended; it changes the exit status only with `--strict`.
+`--ignore CODE` leaves a code out, and `--json` prints the findings as an
+object. The codes, and what the analysis can and cannot see, are in
+[testing and explaining policies](testing-policies.md#checking-policies-without-a-request).
+
+No finding does not mean the policies are right. Lint finds what is true of
+every request; whether the right people are allowed is what test cases show.
 
 ## Test
 
@@ -185,6 +211,7 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 ```yaml
 - run: pip install AccessGate
 - run: accessgate validate policies/*.json
+- run: accessgate lint policies/*.json
 - run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised
 ```
 

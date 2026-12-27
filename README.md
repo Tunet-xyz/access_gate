@@ -404,9 +404,12 @@ without policy evaluation through the same audit path.
 - [Django REST Framework, FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md):
   a permission class, a dependency and a decorator that refuse a request unless
   a policy allows it.
-- [The `accessgate` command](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md): validate, test, explain,
-  fingerprint, sign and verify policy files in a terminal or in CI, and JSON
-  Schemas that give editors completion and checking for policy files.
+- [The `accessgate` command](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md): validate, lint, test,
+  explain, fingerprint, sign and verify policy files in a terminal or in CI,
+  and JSON Schemas that give editors completion and checking for policy files.
+  `accessgate lint` (new after 1.2) reports mistakes that hold for every
+  request: a path that can never resolve, a condition that can never match, a
+  grant a deny rule always overrides.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
 
