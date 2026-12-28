@@ -14,6 +14,7 @@ from werkzeug.exceptions import HTTPException
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
+from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
 
 _RESOLVER_POLICY = "access_gate.resolver"
@@ -189,7 +190,7 @@ class FlaskAuthorizer:
                     abort(403)
                 return current_app.ensure_sync(view)(*args, **kwargs)
 
-            return cast(View, wrapped)
+            return cast(View, _guard(wrapped, action))
 
         return decorator
 

@@ -15,6 +15,7 @@ from django.http import Http404, HttpRequest, JsonResponse
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
+from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
 
 _RESOLVER_POLICY = "access_gate.resolver"
@@ -242,7 +243,7 @@ class DjangoAuthorizer:
                     async_view = cast(Callable[..., Awaitable[object]], view)
                     return await async_view(request, *args, **kwargs)
 
-                return cast(View, async_wrapped)
+                return cast(View, _guard(async_wrapped, action))
 
             @wraps(view)
             def wrapped(request: HttpRequest, *args: object, **kwargs: object) -> object:
@@ -260,7 +261,7 @@ class DjangoAuthorizer:
                     )
                 return view(request, *args, **kwargs)
 
-            return cast(View, wrapped)
+            return cast(View, _guard(wrapped, action))
 
         return decorator
 

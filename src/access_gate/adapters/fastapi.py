@@ -21,6 +21,7 @@ from starlette.requests import Request
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
+from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
 
 _RESOLVER_POLICY = "access_gate.resolver"
@@ -218,7 +219,7 @@ class FastAPIAuthorizer:
                 raise HTTPException(status_code=403, detail="Forbidden")
             return decision
 
-        return dependency
+        return _guard(dependency, action)
 
     async def _decide(
         self,

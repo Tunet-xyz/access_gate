@@ -1,0 +1,192 @@
+# Finding routes that nothing guards
+
+A policy protects only the routes that ask it. The route you forgot to
+decorate is open, and no policy test will tell you, because no test reaches a
+rule that was never asked. `access_gate.routes` (new after 1.2) lists every
+route of a Django, Flask, FastAPI or Starlette application and says whether an
+AccessGate decision is made before its handler runs.
+
+```python
+from access_gate.routes import assert_routes_guarded, flask_routes
+
+from shop import app
+
+
+def test_every_route_is_guarded():
+    assert_routes_guarded(flask_routes(app))
+```
+
+```text
+AssertionError: 1 route(s) without an AccessGate decision:
+  unguarded  GET /export  (shop.export)
+```
+
+The same list in a terminal or in CI:
+
+```console
+$ python -m access_gate.routes flask shop:app
+exempt     GET   /static/<path:filename>        static       static files, served by Flask
+guarded    GET   /orders/<int:order_id>         shop.order   order:read
+declared   POST  /orders/<int:order_id>/refund  shop.refund  order:refund
+exempt     GET   /health                        shop.health  the load balancer's health check
+unguarded  GET   /export                        shop.export
+5 route(s): 1 guarded, 1 declared, 2 exempt, 1 unguarded
+$ echo $?
+1
+```
+
+## The four answers
+
+| Status | Meaning | Fails the check |
+| --- | --- | --- |
+| `guarded` | The framework runs an AccessGate decision before the handler: the route has an authorizer's `require()`, or a DRF view has `AccessGatePermission`. The actions are listed | no |
+| `declared` | The handler says it asks inside (`@checks_inside`). The audit takes your word; it cannot see the call | only with `strict` |
+| `exempt` | Public on purpose, with the reason: `@exempt("...")` on the view, or a pattern in `exempt=` | no |
+| `unguarded` | None of the above. A route the audit cannot read is unguarded too | yes |
+
+When a route has several, a guard counts before a declaration and a
+declaration before an exemption.
+
+## Saying what the audit cannot see
+
+```python
+from access_gate.routes import checks_inside, exempt
+
+
+@app.post("/orders/<int:order_id>/refund")
+@checks_inside("order:refund")
+def refund(order_id):
+    order = load(order_id)
+    if not authz.check("order:refund", resource=as_resource(order)).allowed:
+        abort(403)
+    ...
+
+
+@app.get("/health")
+@exempt("the load balancer's health check")
+def health():
+    return "ok"
+```
+
+Neither decorator changes the view. `@exempt` needs a reason, and
+`@checks_inside` the action or actions the handler decides: both are shown in
+the report, so a reviewer reads why a route is open without opening the code.
+On a class-based view, `@exempt` covers the class it decorates and not its
+subclasses.
+
+For routes you do not own, such as the Django admin or another package's
+URLs, pass patterns. They are matched like shell globs against the whole path:
+
+```python
+audit = django_routes(exempt={
+    "/admin/*": "the admin site has its own permissions",
+    "/static/*": "public files",
+})
+assert_routes_guarded(audit, strict=True)
+```
+
+A pattern applies only to a route that would be unguarded: it never hides a
+guard. A pattern that matches no route is listed in
+`audit.unused_exemptions`, and fails the check with `strict`, so a stale
+exemption does not sit waiting for a new route to match it.
+
+## What counts as guarded
+
+**Django.** A function view with `DjangoAuthorizer.require()`, under any
+other decorators. A class-based view is read method by method: a method is
+guarded when its handler has `require()` (`method_decorator`), when `dispatch`
+has it, or when `require()` is around `as_view()` in the URLconf. A subclass
+that replaces the handler or `dispatch` that carried the guard has no guard,
+and is reported so. Function views are listed with the method `*`: the audit
+does not know which methods they accept.
+
+**Django REST framework.** A view whose `permission_classes` hold
+`AccessGatePermission`, alone or combined with `&`. The classes given to
+`as_view(...)` in the URLconf are the ones read. Each method or ViewSet action
+shows the action from `access_gate_actions`; one with no entry is guarded
+too, because the permission denies it, and says so. Three cases are not
+guarded:
+
+- combined with `|` or `~`, another permission can allow the request:
+  `unguarded`, with a note;
+- a view that overrides `dispatch()`, `initial()`, `check_permissions()` or
+  `get_permissions()` may never reach the permission: `declared`, with a note;
+- `require()` under `@api_view` is found; a view with neither is `unguarded`.
+
+**Flask.** A view with `FlaskAuthorizer.require()`, in the application or a
+blueprint. A `MethodView` is guarded for every method when `require()` is in
+its `decorators`, and otherwise for the methods whose handler has it. Flask's
+own static-file routes are reported as `exempt`.
+
+**FastAPI.** A route that depends on `FastAPIAuthorizer.require()`: in its
+parameters, in `dependencies=[...]` of the route, of a router that includes
+it, or of the application, or inside another dependency. Mounted applications
+are followed. A WebSocket route is listed with the method `WEBSOCKET`.
+
+**Starlette.** A plain Starlette endpoint awaits the dependency itself, so
+there is nothing for the audit to see: mark it with `@checks_inside`.
+
+## What it does not do
+
+- **It reads marks; it sends no request.** It shows that a decision is asked
+  for, not that the policy behind it is right. Test the policy with
+  [`access_gate.testing`](testing-policies.md), and its coverage.
+- **It does not see a check made elsewhere.** A `before_request` function,
+  middleware, a reverse proxy or a custom decorator of your own that calls
+  `check()` leaves the route `unguarded` here. Exempt it with the reason, or
+  put `@checks_inside` on the view.
+- **`declared` is your word.** Nothing verifies that the handler calls
+  `check()`, or that it acts on the answer. Use `strict` where you want none.
+- **A guard on the route is not a decision about the object.** A route
+  guarded with `report:read` and no `resource_resolver` decides whether the
+  caller may read reports, not this report.
+- **A mounted application with no routes to read** (static files, another
+  framework) is one `unguarded` row for everything under its path.
+- **FastAPI's `/docs`, `/redoc` and `/openapi.json` are routes**, and are
+  reported like any other. Exempt them, or turn them off in production.
+- **FastAPI's included routers are read through a FastAPI internal** on the
+  versions that keep them as one entry (tested with 0.168). If a later
+  version changes it, those routes are reported as unreadable and
+  `unguarded`: the check fails closed, not open.
+- **A FastAPI `dependency_overrides` entry replaces a dependency at run
+  time.** The audit reads what the routes declare.
+
+## The command
+
+```text
+python -m access_gate.routes {django,flask,fastapi,starlette} [TARGET]
+       [--urlconf MODULE] [--exempt PATTERN=REASON]... [--strict] [--json]
+```
+
+`TARGET` is `MODULE:ATTRIBUTE` for the application or for a factory that
+returns it. For Django it is the settings module, with
+`DJANGO_SETTINGS_MODULE` as the default. The current directory is added to
+the import path.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | No route is unguarded (with `--strict`: and none is only declared, and every exemption matched) |
+| `1` | A route is unguarded |
+| `2` | The application could not be loaded, or the arguments are wrong |
+
+The command **imports your application**, which runs its code, as starting it
+would. That is why it is not part of `accessgate`, which reads files and never
+runs any. Run it where you would run the application's tests.
+
+## In Python
+
+```python
+from access_gate.routes import django_routes, fastapi_routes, flask_routes
+
+audit = fastapi_routes(app, exempt={"/docs*": "public documentation"})
+audit.routes              # RouteReport: path, methods, view, status, actions, note, name
+audit.unguarded           # the rows that fail the check
+audit.declared
+audit.unused_exemptions
+audit.ok(strict=True)
+print(audit.describe())   # the table above
+audit.to_dict()           # for JSON
+```
+
+`starlette_routes` is the same function as `fastapi_routes`.
+`django_routes(urlconf=None)` reads `ROOT_URLCONF`, and needs Django set up.

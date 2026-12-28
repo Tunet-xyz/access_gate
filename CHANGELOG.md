@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Route audit: `access_gate.routes` lists every route of a Django (with
+  Django REST framework), Flask, FastAPI or Starlette application and says
+  whether an AccessGate decision is made before its handler runs.
+  `django_routes()`, `flask_routes()` and `fastapi_routes()` return a
+  `RouteAudit`; `assert_routes_guarded()` fails a test for a route with no
+  decision, and `python -m access_gate.routes` fails a build. `@exempt(reason)`
+  and `exempt={pattern: reason}` record the routes that are public on purpose,
+  `@checks_inside(action)` the handlers that ask for the decision themselves.
+  A route the audit cannot read is reported as unguarded. The adapters'
+  `require()` now marks what it returns so that the audit can see it; nothing
+  else about them changes.
 - Policy coverage: `access_gate.testing.policy_coverage(engine, cases)`
   reports every comparison and every `all_of` or `any_of` group of a
   declarative policy that no case made match, or no case made not match, and

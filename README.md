@@ -428,6 +428,11 @@ without policy evaluation through the same audit path.
   grant a deny rule always overrides.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
+- [Finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md) (new after 1.2):
+  `access_gate.routes` lists every route of a Django, Flask, FastAPI or
+  Starlette application and whether a decision is made before its handler
+  runs. `assert_routes_guarded()` fails a test for a route you forgot, and
+  `python -m access_gate.routes` does the same in CI.
 - [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md) (new after 1.2):
   `access_gate.adapters.fastmcp` decides every tool call, resource read,
   prompt and list of a FastMCP server, maps a tool to the object a call
