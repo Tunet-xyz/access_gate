@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
 
@@ -17,6 +18,8 @@ from access_gate import (
     SessionAssurancePolicy,
     Subject,
     TenantBoundaryPolicy,
+    impersonator,
+    session_challenge,
 )
 
 
@@ -143,6 +146,135 @@ def test_max_session_age_denies_an_old_sign_in_however_fresh_its_verification() 
     assert _assurance_failure(policy, established_at=40.0) is None
     # The default never limits the session's age.
     assert _assurance_failure(SessionAssurancePolicy(clock=lambda: 100.0)) is None
+
+
+# --- impersonated sessions --------------------------------------------------------------------
+
+_IMPERSONATED = {
+    "impersonator": "staff-7",
+    "impersonation_expires_at": 900.0,
+    "established_at": 95.0,
+}
+
+
+def test_an_impersonated_session_is_a_session_until_something_is_asked_about_the_user() -> None:
+    plain = SessionAssurancePolicy(clock=lambda: 100.0)
+
+    assert _assurance_failure(plain, **_IMPERSONATED) is None
+    # Evidence that names nobody, as before SessionArmor had impersonation.
+    assert _assurance_failure(plain, impersonator=None) is None
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"max_session_age": 60},
+        {"required_authentication_methods": {"otp"}},
+        {"max_authentication_age": 300},
+    ],
+)
+def test_it_meets_nothing_about_how_or_when_the_user_authenticated(asked: dict[str, Any]) -> None:
+    policy = SessionAssurancePolicy(clock=lambda: 100.0, **asked)
+    decision = policy.evaluate(
+        AuthorizationRequest(Subject("1"), "read", context=_session_context(**_IMPERSONATED))
+    )
+
+    # Started five seconds ago, which would be a recent sign-in if it were one.
+    assert decision is not None
+    assert decision.metadata["assurance_failure"] == "impersonation_not_allowed"
+    # Nothing the impersonator can do clears it.
+    assert session_challenge(decision) is None
+
+
+def test_allow_impersonation_false_denies_it_and_true_judges_it_like_any_session() -> None:
+    never = SessionAssurancePolicy(clock=lambda: 100.0, allow_impersonation=False)
+    assert _assurance_failure(never, **_IMPERSONATED) == "impersonation_not_allowed"
+    assert _assurance_failure(never) is None  # the user's own session
+
+    allowed = SessionAssurancePolicy(
+        clock=lambda: 100.0, max_session_age=60, allow_impersonation=True
+    )
+    assert _assurance_failure(allowed, **_IMPERSONATED) is None
+    # Judged like any session: it still proved no method.
+    methods = SessionAssurancePolicy(
+        clock=lambda: 100.0, required_authentication_methods={"otp"}, allow_impersonation=True
+    )
+    assert _assurance_failure(methods, **_IMPERSONATED) == "authentication_method_required"
+
+    for wrong in (1, "no", 0):
+        with pytest.raises(TypeError, match="allow_impersonation"):
+            SessionAssurancePolicy(allow_impersonation=wrong)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ["", "1", 7, ["staff-7"], "x" * 513, True])
+def test_an_impersonator_evidence_could_not_name_is_denied(value: object) -> None:
+    # "1" is the subject: nobody impersonates themselves.
+    policy = SessionAssurancePolicy(clock=lambda: 100.0, allow_impersonation=True)
+    evidence = {**_IMPERSONATED, "impersonator": value}
+
+    assert _assurance_failure(policy, **evidence) == "invalid_impersonation_evidence"
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"impersonation_expires_at": None},  # an impersonation always ends
+        {"impersonation_expires_at": "soon"},
+        {"impersonation_expires_at": float("inf")},
+        {"impersonation_expires_at": True},
+        {"impersonator": None},  # a deadline with nobody named
+        {"authentication": {"otp": 96.0}},  # it proved nothing of the user's
+        {"authentication": [["otp", 96.0]]},
+    ],
+)
+def test_impersonation_evidence_sessionarmor_would_not_write_is_denied(
+    changed: dict[str, object],
+) -> None:
+    # Whatever the policy accepts: such evidence describes no session.
+    for allow in (None, True, False):
+        policy = SessionAssurancePolicy(clock=lambda: 100.0, allow_impersonation=allow)
+        failure = _assurance_failure(policy, **{**_IMPERSONATED, **changed})
+        assert failure == "invalid_impersonation_evidence", (allow, changed)
+
+
+def test_evidence_of_an_impersonation_does_not_outlive_its_deadline() -> None:
+    def failure(expires: float, **options: Any) -> str | None:
+        policy = SessionAssurancePolicy(clock=lambda: 100.0, **options)
+        return _assurance_failure(policy, **{**_IMPERSONATED, "impersonation_expires_at": expires})
+
+    assert failure(100.0, clock_skew=0) is None and failure(99.0, clock_skew=1) is None
+    assert failure(99.0, clock_skew=0) == "impersonation_expired"
+    assert failure(98.0, clock_skew=1, allow_impersonation=True) == "impersonation_expired"
+    assert failure(50.0) == "impersonation_expired"  # whatever the default skew
+    decision = SessionAssurancePolicy(clock=lambda: 100.0).evaluate(
+        AuthorizationRequest(
+            Subject("1"),
+            "read",
+            context=_session_context(**{**_IMPERSONATED, "impersonation_expires_at": 50.0}),
+        )
+    )
+    assert decision is not None and session_challenge(decision) is None
+
+
+def test_the_helper_names_the_impersonator_only_from_evidence_it_can_read() -> None:
+    def named(**evidence: object) -> str | None:
+        return impersonator(
+            AuthorizationRequest(Subject("1"), "read", context=_session_context(**evidence))
+        )
+
+    assert named(**_IMPERSONATED) == "staff-7"
+    assert named() is None
+    assert named(**_IMPERSONATED, status="unverified") is None
+    assert named(**_IMPERSONATED, schema="other/v1") is None
+    assert named(**_IMPERSONATED, subject_identifier="2") is None
+    assert named(**{**_IMPERSONATED, "impersonator": "1"}) is None
+    assert named(**{**_IMPERSONATED, "impersonator": 7}) is None
+    assert named(impersonator="staff-7") is None  # no deadline: not SessionArmor's evidence
+    assert impersonator(AuthorizationRequest(Subject("1"), "read")) is None
+    assert (
+        impersonator(AuthorizationRequest(Subject("1"), "read", context={"session_assurance": 5}))
+        is None
+    )
 
 
 def test_stale_verification_is_reported_before_session_age() -> None:

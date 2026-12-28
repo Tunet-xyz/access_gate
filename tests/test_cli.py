@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from access_gate import (
+    AllOf,
     AttributePolicy,
     AttributeRef,
     AttributeSource,
@@ -1251,3 +1252,147 @@ def test_the_module_runs_as_a_script_and_imports_no_optional_dependency(tmp_path
     assert script.stdout == f"{policy}: 1 policy(ies) valid\n"
     assert script.stderr == "missing.json: could not be read: No such file or directory.\n"
     assert (imports.returncode, imports.stderr) == (0, "")
+
+
+# --- reports for CI: JUnit XML and SARIF ---------------------------------------------------
+
+
+def _cases_file(tmp_path: Path, *cases: dict[str, Any]) -> Path:
+    return write(tmp_path / "cases.json", {"cases": list(cases)})
+
+
+def test_junit_reports_one_test_for_each_case_and_keeps_the_exit_status(tmp_path: Path) -> None:
+    from xml.etree import ElementTree  # noqa: S405 - parsing our own output in a test
+
+    policies = set_file(tmp_path)
+    cases = _cases_file(
+        tmp_path,
+        {"name": "finance reads", "subject": FINANCE, "action": READ, "expect": "allow"},
+        {"name": 'sales <reads> & "more"', "subject": SALES, "action": READ, "expect": "allow"},
+    )
+
+    result = run("test", "--policies", policies, "--cases", cases, "--junit")
+
+    assert result.status == 1 and result.err == ""
+    assert result.out.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites ')
+    root = ElementTree.fromstring(result.out)  # noqa: S314
+    assert root.attrib == {"name": "accessgate", "tests": "2", "failures": "1", "errors": "0"}
+    (suite,) = root
+    assert suite.attrib["name"] == "accessgate test" and suite.attrib["failures"] == "1"
+    passed, failed = suite
+    assert passed.attrib["name"] == "1: finance reads" and len(passed) == 0
+    assert failed.attrib["name"] == '2: sales <reads> & "more"'
+    (failure,) = failed
+    assert failure.attrib["message"].startswith("expected allow, but the request was denied")
+    assert failure.text is not None and failure.text.startswith("DENY report.read")
+
+    ok = run(
+        "test",
+        "--policies",
+        policies,
+        "--cases",
+        _cases_file(tmp_path, {"subject": FINANCE, "action": READ, "expect": "allow"}),
+        "--junit",
+    )
+    assert ok.status == 0 and 'failures="0"' in ok.out
+
+
+def test_junit_also_reports_unexercised_policies_and_coverage(tmp_path: Path) -> None:
+    from xml.etree import ElementTree  # noqa: S405
+
+    policies = set_file(tmp_path)
+    cases = _cases_file(tmp_path, {"subject": FINANCE, "action": READ, "expect": "allow"})
+
+    result = run(
+        "test", "--policies", policies, "--cases", cases, "--junit",
+        "--require-exercised", "--min-coverage", "100",
+    )  # fmt: skip
+
+    assert result.status == 1
+    suite = ElementTree.fromstring(result.out)[0]  # noqa: S314
+    names = [test.attrib["name"] for test in suite]
+    assert names[0].startswith("1: ") and "exercised: blocked_device" in names
+    assert names[-1] == "coverage of at least 100%"
+    assert suite.attrib["failures"] == str(sum(len(test) for test in suite)) == "2"
+    # Without the flags those are not tests, as they do not fail the run.
+    plain = run("test", "--policies", policies, "--cases", cases, "--junit")
+    assert plain.status == 0 and "exercised:" not in plain.out and "coverage" not in plain.out
+
+
+def test_junit_output_is_ascii_and_holds_no_control_characters(tmp_path: Path) -> None:
+    policies = set_file(tmp_path)
+    cases = _cases_file(
+        tmp_path,
+        {
+            "name": "caf\u00e9 \x1b[31m\x00\x7f\u2028",
+            "subject": SALES,
+            "action": READ,
+            "expect": "allow",
+        },
+    )
+
+    result = run("test", "--policies", policies, "--cases", cases, "--junit")
+
+    assert result.out.isascii() and "\x1b" not in result.out and "\x00" not in result.out
+    assert 'name="1: caf&#233; ?[31m??&#8232;"' in result.out
+
+
+def test_sarif_lists_each_finding_with_its_rule_file_and_policy(tmp_path: Path) -> None:
+    never = AttributePolicy(
+        AllOf(
+            SubjectAttribute("department").equals("finance"),
+            SubjectAttribute("department").equals("sales"),
+        ),
+        actions={READ},
+        name="never",
+    )
+    path = set_file(tmp_path, STAFF, never, name="policies.json")
+
+    result = run("lint", path, "--sarif")
+    as_json = json.loads(run("lint", path, "--json").out)
+
+    log = json.loads(result.out)
+    assert result.status == 1 and log["version"] == "2.1.0"
+    assert log["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+    (sarif_run,) = log["runs"]
+    driver = sarif_run["tool"]["driver"]
+    assert driver["name"] == "accessgate lint" and driver["version"] == cli.__version__
+    rules = [rule["id"] for rule in driver["rules"]]
+    assert rules == sorted(set(rules)) and set(rules) <= set(LINT_CODES)
+    assert len(sarif_run["results"]) == len(as_json["findings"]) >= 1
+    for found, finding in zip(sarif_run["results"], as_json["findings"], strict=True):
+        assert found["ruleId"] == finding["code"] == rules[found["ruleIndex"]]
+        assert found["level"] == finding["severity"]
+        assert finding["message"] in found["message"]["text"]
+        (location,) = found["locations"]
+        assert location["physicalLocation"]["artifactLocation"]["uri"] == path.as_uri()
+        assert location["logicalLocations"][0]["name"] == finding["policy"]
+    for rule in driver["rules"]:
+        assert rule["shortDescription"]["text"] == LINT_CODES[rule["id"]]
+
+
+def test_sarif_for_a_clean_set_a_relative_path_and_standard_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean = json.loads(run("lint", policy_file(tmp_path), "--sarif").out)
+    assert clean["runs"][0]["results"] == [] and clean["runs"][0]["tool"]["driver"]["rules"] == []
+
+    everything = AttributePolicy(SubjectAttribute("department").equals("finance"), name="all")
+    set_file(tmp_path, everything, name="wide.json")
+    monkeypatch.chdir(tmp_path)
+    relative = json.loads(run("lint", "wide.json", "--sarif", "--strict").out)
+    (found,) = relative["runs"][0]["results"]
+    assert found["level"] == "note" and found["ruleId"] == "grants-every-action"
+    assert found["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "wide.json"
+
+    piped = run("lint", "-", "--sarif", stdin=json.dumps([everything.to_dict()]))
+    (found,) = json.loads(piped.out)["runs"][0]["results"]
+    assert "physicalLocation" not in found["locations"][0]
+
+
+def test_only_one_report_format_can_be_asked_for(tmp_path: Path) -> None:
+    policies = policy_file(tmp_path)
+    cases = _cases_file(tmp_path, {"subject": FINANCE, "action": READ, "expect": "allow"})
+
+    assert run("lint", policies, "--json", "--sarif").status == 2
+    assert run("test", "--policies", policies, "--cases", cases, "--json", "--junit").status == 2

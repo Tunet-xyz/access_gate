@@ -148,6 +148,57 @@ def test_the_subject_identifier_can_be_left_out(caplog: pytest.LogCaptureFixture
     assert event["authenticated"] is True
 
 
+def test_a_decision_in_an_impersonated_session_names_the_impersonator(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    evidence = {
+        "schema": "session-armor.assurance/v1",
+        "status": "trusted",
+        "subject_identifier": ADMIN.identifier,
+        "impersonator": "staff-7\n\x1b[31m",
+        "impersonation_expires_at": 900.0,
+    }
+    impersonated = AuthorizationRequest(
+        ADMIN, READ, REPORT, context={"session_assurance": evidence}
+    )
+    own = AuthorizationRequest(
+        ADMIN, READ, REPORT, context={"session_assurance": {**evidence, "impersonator": None}}
+    )
+
+    with caplog.at_level(logging.INFO, logger="access_gate.audit"):
+        LoggingAuditSink().record(impersonated, ALLOW)
+        LoggingAuditSink().record(own, ALLOW)
+        LoggingAuditSink(include_subject=False).record(impersonated, ALLOW)
+
+    (_, first), (_, second), (_, third) = logged(caplog)
+    assert first["impersonator"] == "staff-7" and first["subject"] == ADMIN.identifier
+    assert "impersonator" not in second
+    assert "impersonator" not in third and "subject" not in third
+
+
+def test_the_sink_reads_the_evidence_where_the_policy_does(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    evidence = {
+        "schema": "session-armor.assurance/v1",
+        "status": "trusted",
+        "subject_identifier": ADMIN.identifier,
+        "impersonator": "staff-7",
+        "impersonation_expires_at": 900.0,
+    }
+    moved = AuthorizationRequest(ADMIN, READ, REPORT, context={"armor": evidence})
+
+    with caplog.at_level(logging.INFO, logger="access_gate.audit"):
+        LoggingAuditSink().record(moved, ALLOW)
+        LoggingAuditSink(session_context_key="armor").record(moved, ALLOW)
+
+    (_, default), (_, named) = logged(caplog)
+    assert "impersonator" not in default and named["impersonator"] == "staff-7"
+    for wrong in ("", 5, None):
+        with pytest.raises(TypeError, match="session_context_key"):
+            LoggingAuditSink(session_context_key=wrong)  # type: ignore[arg-type]
+
+
 def test_attributes_roles_context_and_other_metadata_are_never_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

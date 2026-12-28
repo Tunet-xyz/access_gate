@@ -66,6 +66,7 @@
       "session_challenge",
       "SessionChallenge",
       "challenge_response",
+      "impersonator",
       "time_facts",
       "access_gate.authzen.AuthZENDecisionPoint",
       "access_gate.authzen.AuthZENResponse",
@@ -95,6 +96,8 @@
       "access_gate.testing.run_policy_cases",
       "access_gate.testing.policy_coverage",
       "access_gate.testing.PolicyCoverageReport",
+      "access_gate.testing.compare_policy_sets",
+      "access_gate.testing.PolicySetComparison",
       "access_gate.routes.django_routes",
       "access_gate.routes.flask_routes",
       "access_gate.routes.fastapi_routes",
@@ -115,7 +118,9 @@
     "cli": [
       "accessgate-mcp",
       "accessgate validate FILE...",
-      "accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json]",
+      "accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...",
+      "accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]",
+      "accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--fail-on widened|changed] [--json]",
       "accessgate explain --policies FILE... --request REQUEST.json [--json]",
       "accessgate fingerprint [--json] FILE...",
       "accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N [--expires-in SECONDS] [--audience NAME]] FILE...  (needs AccessGate[signing])",
@@ -376,6 +381,16 @@
           "id": "audit_routes",
           "goal": "Find the routes of a Django, Flask, FastAPI or Starlette application that no AccessGate decision guards, and fail a test or a build for them: assert_routes_guarded(flask_routes(app)), or python -m access_gate.routes (recipe audit_routes).",
           "approval": "none to run the audit in the user's tests; ask before adding @exempt, @checks_inside or an exempt= pattern, because each one records that a route needs no guard, and the audit cannot verify a declared check. The command imports the application, which runs its code"
+        },
+        {
+          "id": "guard_impersonated_sessions",
+          "goal": "Let support staff use a session in a user's place without reaching what is the user's alone: SessionAssurancePolicy(actions=..., allow_impersonation=False), the default refusal of max_session_age and method requirements, and the impersonator in every audit line (recipe impersonated_sessions).",
+          "approval": "required: the user decides who may impersonate whom (an ordinary AccessGate action of their own, such as user.impersonate) and which actions stay closed; SessionArmor starts and ends the session"
+        },
+        {
+          "id": "review_policy_change",
+          "goal": "Before a change to the policies is merged, show which of the test cases it decides differently: accessgate diff --old OLD --new NEW --cases CASES.json, or access_gate.testing.compare_policy_sets(). Read every newly allowed case as widened access.",
+          "approval": "none to run; a person reviews each newly allowed and newly denied case before the change is enforced. Cases decided alike do not prove the sets equivalent"
         }
       ]
     },
@@ -496,6 +511,11 @@
             "summary": "Require a one-time code proven in the last five minutes for a sensitive action, and tell the user what to do when the session lacks it with session_challenge().",
             "requires": "AccessGate 1.3 or later (the methods come from SessionArmor 1.3 or later: establish(authentication_methods=...) and record_authentication())",
             "code": "import time\n\nfrom access_gate import (\n    SESSION_ASSURANCE_CONTEXT_KEY,\n    SESSION_ASSURANCE_SCHEMA,\n    AuthorizationEngine,\n    RolePolicy,\n    SessionAssurancePolicy,\n    Subject,\n    challenge_response,\n    session_challenge,\n)\n\nengine = AuthorizationEngine(\n    [\n        # Every action needs a trusted session verified in the last 30 seconds.\n        SessionAssurancePolicy(),\n        # Approving a payout also needs a one-time code entered in the last 5 minutes.\n        SessionAssurancePolicy(\n            actions={\"payout.approve\"},\n            required_authentication_methods={\"otp\"},\n            max_authentication_age=300,\n            name=\"payout_step_up\",\n        ),\n        RolePolicy({\"treasurer\"}, actions={\"payout.approve\", \"payout.read\"}),\n    ]\n)\n\nnow = time.time()\n\n\ndef evidence(**seconds_ago: float) -> dict[str, object]:\n    # In Django this is request.session_assurance.to_authorization_context(); the\n    # adapter's default_context_resolver() puts it in the context for you. The\n    # method names are yours: the session lists what your code recorded.\n    return {\n        \"schema\": SESSION_ASSURANCE_SCHEMA,\n        \"status\": \"trusted\",\n        \"reason\": \"validated\",\n        \"subject_identifier\": \"user-42\",\n        \"session_identifier\": \"0\" * 64,\n        \"established_at\": now - 3_600,\n        \"verified_at\": now,\n        \"last_activity_at\": now,\n        \"binding_factors\": [\"ip\", \"user_agent\"],\n        \"claims_bound\": True,\n        \"authentication\": {method: now - ago for method, ago in seconds_ago.items()},\n    }\n\n\ntreasurer = Subject(\"user-42\", roles=frozenset({\"treasurer\"}))\n\n\ndef approve(**seconds_ago: float):\n    return engine.authorize(\n        treasurer,\n        \"payout.approve\",\n        context={SESSION_ASSURANCE_CONTEXT_KEY: evidence(**seconds_ago)},\n    )\n\n\n# Signed in with a password an hour ago: no code yet.\ndenied = approve(pwd=3_600)\nassert not denied.allowed\nchallenge = session_challenge(denied)\nassert challenge is not None\n# Answer 403 with this body, or redirect to the page that asks for the code.\nassert challenge.to_dict() == {\n    \"action\": \"step_up\",\n    \"reason\": \"authentication_method_required\",\n    \"methods\": [\"otp\"],\n    \"max_age\": 300,\n}\n\n# For an API: the status and JSON body. The adapters send exactly this when the\n# authorizer has denial_handler=challenge_denial (from access_gate.adapters.fastapi,\n# .flask or .django); 401 \"sign_in_required\" when the user must sign in.\nassert challenge_response(denied) == (\n    403,\n    {\"error\": \"step_up_required\", \"challenge\": challenge.to_dict()},\n)\n\n# After your view verified the code and SessionArmor recorded it.\nassert approve(pwd=3_600, otp=20).allowed\n\n# The code ages; the session does not have to end for it to be asked again.\nstale = session_challenge(approve(pwd=3_600, otp=301))\nassert stale is not None and stale.reason == \"recent_authentication_required\"\nassert stale.methods == (\"otp\",)\n\n# A denial that is not the user's to clear carries no challenge.\nother = engine.authorize(Subject(\"user-7\"), \"payout.approve\", context={})\nassert not other.allowed and session_challenge(other) is None\nassert challenge_response(other) is None  # answer it with the plain 403\n"
+          },
+          "impersonated_sessions": {
+            "summary": "Decide what support staff may do while they use a session in a user's place: SessionArmor's evidence names the impersonator, SessionAssurancePolicy closes what is the user's alone, and the audit line names who acted.",
+            "requires": "AccessGate 1.3 or later with SessionArmor 1.3 or later, which starts and ends the impersonated session (its recipe impersonate_a_user)",
+            "code": "import time\n\nfrom access_gate import (\n    SESSION_ASSURANCE_CONTEXT_KEY,\n    SESSION_ASSURANCE_SCHEMA,\n    AuthorizationEngine,\n    AuthorizationRequest,\n    RolePolicy,\n    SessionAssurancePolicy,\n    Subject,\n    impersonator,\n    session_challenge,\n)\n\nengine = AuthorizationEngine(\n    [\n        # Every action needs a trusted session. An impersonated one is a session.\n        SessionAssurancePolicy(),\n        # The user's alone: never for someone acting in their place.\n        SessionAssurancePolicy(\n            actions={\"account.delete\", \"password.change\"},\n            allow_impersonation=False,\n            name=\"users_alone\",\n        ),\n        # A recent sign-in. A session started a minute ago in the user's place\n        # is not one, so this is closed to an impersonator without saying so.\n        SessionAssurancePolicy(actions={\"payout.approve\"}, max_session_age=900, name=\"recent\"),\n        RolePolicy(\n            {\"customer\"},\n            actions={\"order.read\", \"account.delete\", \"password.change\", \"payout.approve\"},\n        ),\n    ]\n)\n\nnow = time.time()\ncustomer = Subject(\"user-42\", roles={\"customer\"})\n\n\ndef evidence(impersonated_by: str | None = None) -> dict[str, object]:\n    # In Django this is request.session_assurance.to_authorization_context(); the\n    # adapter's default_context_resolver() puts it in the context for you.\n    return {\n        SESSION_ASSURANCE_CONTEXT_KEY: {\n            \"schema\": SESSION_ASSURANCE_SCHEMA,\n            \"status\": \"trusted\",\n            \"reason\": \"validated\",\n            \"subject_identifier\": \"user-42\",\n            \"session_identifier\": \"session-1\",\n            \"established_at\": now - 60,\n            \"verified_at\": now,\n            \"last_activity_at\": now,\n            \"binding_factors\": (\"ip\", \"user_agent\"),\n            \"claims_bound\": True,\n            \"authentication\": {} if impersonated_by else {\"pwd\": now - 60},\n            \"impersonator\": impersonated_by,\n            \"impersonation_expires_at\": now + 840 if impersonated_by else None,\n        }\n    }\n\n\nown, support = evidence(), evidence(\"staff-7\")\n\n# The user, in their own session, may do all four.\nfor action in (\"order.read\", \"account.delete\", \"password.change\", \"payout.approve\"):\n    assert engine.authorize(customer, action, context=own).allowed\n\n# Support sees what the user sees ...\nassert engine.authorize(customer, \"order.read\", context=support).allowed\n# ... and nothing that is the user's alone or needs the user's own sign-in.\nfor action in (\"account.delete\", \"password.change\", \"payout.approve\"):\n    denied = engine.authorize(customer, action, context=support)\n    assert not denied.allowed\n    assert denied.metadata[\"assurance_failure\"] == \"impersonation_not_allowed\"\n    assert session_challenge(denied) is None  # nothing the impersonator can do clears it\n\n# Who is acting, for a banner or your own audit record. LoggingAuditSink adds\n# it to every decision line as \"impersonator\".\nassert impersonator(AuthorizationRequest(customer, \"order.read\", context=support)) == \"staff-7\"\nassert impersonator(AuthorizationRequest(customer, \"order.read\", context=own)) is None\n"
           },
           "fastmcp_tool_authorization": {
             "summary": "Decide every tool call, resource read, prompt and list of a FastMCP server with the engine, and map a tool to the object a call touches. Without a subject nothing is allowed, a denial says nothing, and a failure refuses.",
@@ -633,6 +653,21 @@
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
             "meaning": "A factor in required_binding_factors is not among the evidence's factors.",
             "fix": "Bind the session to that factor in SessionArmor, or require only factors the deployment provides."
+          },
+          "impersonation_not_allowed": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "SessionArmor's evidence says someone else is using the session in the user's place, and the policy does not accept that: allow_impersonation is False, or it is unset and the policy asks how or when the user authenticated (max_session_age, required_authentication_methods, max_authentication_age).",
+            "fix": "Expected for actions that are the user's alone: show the impersonator that it is not available. There is no challenge, because nothing they can do clears it. Set allow_impersonation=True only where support staff must reach the action."
+          },
+          "invalid_impersonation_evidence": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "What the evidence says about impersonation is not what SessionArmor writes: an impersonator that is not a bounded non-empty string or is the subject itself, an impersonator without a deadline (impersonation_expires_at), a deadline without an impersonator, or an impersonated session that lists authentication methods.",
+            "fix": "Pass SessionAssurance.to_authorization_context() unchanged. Do not set the keys yourself."
+          },
+          "impersonation_expired": {
+            "policy": "SessionAssurancePolicy (metadata assurance_failure)",
+            "meaning": "The evidence is of an impersonated session whose deadline (impersonation_expires_at) has passed by more than clock_skew.",
+            "fix": "Expected when a request outlives the impersonation: SessionArmor terminates the session on its next request. The actor signs in again. There is no challenge."
           },
           "claim_binding_required": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",

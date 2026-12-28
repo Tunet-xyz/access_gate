@@ -536,6 +536,42 @@ be allowed once it has it: the other policies are evaluated again. Evidence
 that lists no methods, including evidence from SessionArmor 1.2 or earlier,
 never meets a method requirement.
 
+### Impersonated sessions
+
+When support staff use a session in a user's place (SessionArmor's
+`impersonate()`, new after 1.2), the evidence names them, and the policy
+treats the session accordingly:
+
+```python
+SessionAssurancePolicy(),                      # an impersonated session is a session
+SessionAssurancePolicy(                        # the user's alone
+    actions={"account.delete", "password.change"},
+    allow_impersonation=False,
+    name="users_alone",
+),
+SessionAssurancePolicy(actions={"payout.approve"}, max_session_age=900),
+```
+
+The third needs no flag: by default an impersonated session meets no
+requirement about how or when the user authenticated (`max_session_age`,
+`required_authentication_methods`, `max_authentication_age`), because the user
+did not. A session someone started a minute ago in the user's place is not a
+recent sign-in. `allow_impersonation=True` judges it like any other session,
+for the few actions support must reach. The denial's `assurance_failure` is
+`impersonation_not_allowed`, and it has no challenge: nothing the impersonator
+can do clears it.
+
+`impersonator(request)` returns the subject of the person acting, or `None`,
+and `LoggingAuditSink` adds it to the decision line as `impersonator`, so the
+log says who did what in whose name. (If your policy reads the evidence from
+another `context_key`, give the sink the same one as `session_context_key`;
+`include_subject=False` leaves both names out.) Evidence about impersonation
+that SessionArmor would not write (an impersonator without a deadline, a
+deadline that has passed, methods on an impersonated session) is denied with
+`invalid_impersonation_evidence` or `impersonation_expired`. Who may impersonate whom is an
+ordinary decision of your own (an action such as `user.impersonate`);
+SessionArmor starts, limits and ends the session.
+
 `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY` name the
 evidence contract the two libraries share. See
 SessionArmor's [AccessGate integration guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md).

@@ -6,8 +6,9 @@ package.
 
 ```text
 accessgate validate FILE...
-accessgate lint [--ignore CODE]... [--strict] [--json] FILE...
-accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json]
+accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...
+accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]
+accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--fail-on widened|changed] [--json]
 accessgate explain --policies FILE... --request REQUEST.json [--json]
 accessgate fingerprint [--json] FILE...
 accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N ...] FILE...
@@ -58,7 +59,10 @@ each other. A **warning** is something that cannot do what it was written to
 do, and makes the exit status `1`. A **note** is a choice to review that may
 well be intended; it changes the exit status only with `--strict`.
 `--ignore CODE` leaves a code out, and `--json` prints the findings as an
-object. The codes, and what the analysis can and cannot see, are in
+object. `--sarif` (*new after 1.2*) prints them as a SARIF 2.1.0 log, which
+code-scanning tools read: each finding names its code as the rule, the file,
+and the policy. A policy file has no line numbers for a finding, so a result
+points at the file. The codes, and what the analysis can and cannot see, are in
 [testing and explaining policies](testing-policies.md#checking-policies-without-a-request).
 
 No finding does not mean the policies are right. Lint finds what is true of
@@ -131,8 +135,55 @@ With `--json` the report gains a `coverage` object. What a point is, and what
 the percentage does not tell you, is in
 [testing and explaining policies](testing-policies.md).
 
+`--junit` (*new after 1.2*) prints a JUnit XML report instead, with one test
+for each case, so a CI system lists the failing cases by name with their
+decision trace. With `--require-exercised` each policy no case exercised is a
+failed test, and with `--min-coverage` the percentage is one. The exit status
+is the same as without it.
+
 The command runs `access_gate.testing.run_policy_cases`; see
 [testing and explaining policies](testing-policies.md) for the Python form.
+
+## Diff
+
+*New after 1.2.* `diff` answers the question a reviewer of a policy change
+has: which requests does this decide differently? It decides every case with
+the old policies and with the new ones and prints the cases whose decision
+changed:
+
+```console
+$ git show main:policies.json > old.json
+$ accessgate diff --old old.json --new policies.json --cases cases.json
+Changed: finance_reads_reports.
+3 case(s): 1 newly allowed, 0 newly denied, 0 decided by another policy.
+Case 2 (audit reads): was denied (finance_reads_reports: The attribute condition did not match.), now allowed (finance_reads_reports: The attribute condition matched.)
+```
+
+| A case is | Meaning |
+| --- | --- |
+| newly allowed | Denied by the old policies, allowed by the new ones: the change widens access |
+| newly denied | Allowed before, denied now: someone loses access |
+| decided by another policy | The same outcome, from another policy or from none. A renamed policy shows here |
+
+The first lines name the policies added, removed and changed (by fingerprint),
+and say when the policies both sets hold are in another order. The cases file
+is the one `accessgate test` reads. What a case expects is not looked at here:
+`test` checks the new policies against the expectations, `diff` shows what
+changed since the old ones.
+
+The exit status is `0` whatever differs. `--fail-on widened` exits with `1`
+when a case is newly allowed, and `--fail-on changed` when a case is newly
+allowed or newly denied, so CI can stop a change that widens access until the
+cases were reviewed. `--json` prints the same report with both decision traces
+of every changed case; it holds names and reasons, never attribute values.
+
+Cases that are decided alike show only that. They do not show that the two
+sets are equivalent: a request you did not write a case for can still be
+decided differently. For real traffic, run the new set in shadow
+([shadow evaluation](abac.md#shadow-evaluation)).
+
+The command runs `access_gate.testing.compare_policy_sets`, which also
+compares engines that hold policies written in code.
 
 ## Explain
 
@@ -231,6 +282,12 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 - run: accessgate validate policies/*.json
 - run: accessgate lint policies/*.json
 - run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised --min-coverage 90
+# For a CI system that shows test reports and code-scanning results:
+- run: accessgate test --policies policies/*.json --cases policies/cases.json --junit > policy-tests.xml
+- run: accessgate lint policies/*.json --sarif > policy-lint.sarif
+# On a pull request: what the change does to the requests you test with.
+- run: git show origin/main:policies/policies.json > /tmp/old.json
+- run: accessgate diff --old /tmp/old.json --new policies/policies.json --cases policies/cases.json
 ```
 
 ## Editor support

@@ -28,6 +28,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.resources import files
+from pathlib import Path
 from typing import TYPE_CHECKING, TextIO, cast
 
 from . import __version__
@@ -45,7 +46,7 @@ from .integrity import (
     policy_fingerprint,
     policy_set_fingerprint,
 )
-from .testing import PolicyCase, policy_coverage, run_policy_cases
+from .testing import PolicyCase, compare_policy_sets, policy_coverage, run_policy_cases
 from .types import AuthorizationRequest, Resource, Subject
 
 if TYPE_CHECKING:
@@ -122,6 +123,56 @@ class _Streams:
     def out_json(self, value: object) -> None:
         # ASCII-only output: a name in a policy cannot reach the terminal raw.
         self.stdout.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+# --- reports for CI: JUnit XML and SARIF --------------------------------------------------
+
+# What XML 1.0 cannot hold at all, whatever the escaping.
+_NOT_XML = re.compile(r"[^\x09\x0a\x0d\x20-\x7e\x80-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_PROJECT_URL = "https://github.com/Tunet-xyz/access_gate"
+
+
+def _xml(text: str, *, attribute: bool = False) -> str:
+    """Escape text for an XML document, as ASCII: no name reaches a terminal raw."""
+
+    text = _NOT_XML.sub("?", text)
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if attribute:
+        text = text.replace('"', "&quot;").replace("\n", "&#10;").replace("\t", "&#9;")
+    text = text.replace("\r", "&#13;")
+    return text.encode("ascii", "xmlcharrefreplace").decode("ascii")
+
+
+def _junit(suite: str, tests: Sequence[tuple[str, str | None, str]]) -> str:
+    """A JUnit XML document: one test for each (name, failure message, detail)."""
+
+    failures = sum(message is not None for _, message, _ in tests)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<testsuites name="accessgate" tests="{len(tests)}" failures="{failures}" errors="0">',
+        f'  <testsuite name="{_xml(suite, attribute=True)}" tests="{len(tests)}" '
+        f'failures="{failures}" errors="0" skipped="0">',
+    ]
+    for name, message, detail in tests:
+        case = f'    <testcase classname="accessgate" name="{_xml(name, attribute=True)}"'
+        if message is None:
+            lines.append(case + "/>")
+            continue
+        lines.append(case + ">")
+        lines.append(
+            f'      <failure message="{_xml(message, attribute=True)}">{_xml(detail)}</failure>'
+        )
+        lines.append("    </testcase>")
+    lines += ["  </testsuite>", "</testsuites>"]
+    return "\n".join(lines) + "\n"
+
+
+def _sarif_uri(shown: str) -> str | None:
+    if shown == "<stdin>":
+        return None
+    path = Path(shown)
+    return path.as_uri() if path.is_absolute() else path.as_posix()
 
 
 def _display(name: str) -> str:
@@ -506,7 +557,61 @@ def _lint(args: argparse.Namespace, streams: _Streams) -> int:
     findings = [finding for finding in lint_policies(policies) if finding.code not in ignored]
     warnings = sum(finding.severity == "warning" for finding in findings)
     failed = bool(warnings) or (args.strict and bool(findings))
-    if args.json:
+    if args.sarif:
+        reported = sorted({finding.code for finding in findings})
+        results: list[dict[str, object]] = []
+        for finding in findings:
+            where = "" if finding.path is None else f" at {finding.path}"
+            location: dict[str, object] = {
+                "logicalLocations": [
+                    {
+                        "name": finding.policy,
+                        "fullyQualifiedName": finding.policy
+                        + ("" if finding.path is None else f".{finding.path}"),
+                    }
+                ]
+            }
+            uri = _sarif_uri(defined_in[finding.policy])
+            if uri is not None:
+                location["physicalLocation"] = {"artifactLocation": {"uri": uri}}
+            results.append(
+                {
+                    "ruleId": finding.code,
+                    "ruleIndex": reported.index(finding.code),
+                    "level": finding.severity,
+                    "message": {"text": f"{finding.policy!r}{where}: {finding.message}"},
+                    "locations": [location],
+                }
+            )
+        streams.out_json(
+            {
+                "$schema": _SARIF_SCHEMA,
+                "version": "2.1.0",
+                "runs": [
+                    {
+                        "tool": {
+                            "driver": {
+                                "name": "accessgate lint",
+                                "version": __version__,
+                                "informationUri": _PROJECT_URL,
+                                "rules": [
+                                    {
+                                        "id": code,
+                                        "shortDescription": {"text": LINT_CODES[code]},
+                                        "defaultConfiguration": {
+                                            "level": "note" if code in LINT_NOTES else "warning"
+                                        },
+                                    }
+                                    for code in reported
+                                ],
+                            }
+                        },
+                        "results": results,
+                    }
+                ],
+            }
+        )
+    elif args.json:
         streams.out_json(
             {
                 "ok": not failed,
@@ -570,7 +675,36 @@ def _test(args: argparse.Namespace, streams: _Streams) -> int:
         coverage = policy_coverage(engine, cases)
         if args.min_coverage is not None and not coverage.meets(args.min_coverage):
             failed = True
-    if args.json:
+    if args.junit:
+        failing = {failure.index: failure for failure in report.failures}
+        tests: list[tuple[str, str | None, str]] = []
+        for index, case in enumerate(cases, start=1):
+            failure = failing.get(index)
+            tests.append(
+                (f"{index}: {case.label}", None, "")
+                if failure is None
+                else (f"{index}: {case.label}", failure.message, failure.trace.describe())
+            )
+        if args.require_exercised:
+            for name in report.unexercised:
+                tests.append(
+                    (
+                        f"exercised: {name}",
+                        "No case made this policy allow or deny.",
+                        "Add a case this policy decides, or remove the policy.",
+                    )
+                )
+        if coverage is not None and args.min_coverage is not None:
+            below = not coverage.meets(args.min_coverage)
+            tests.append(
+                (
+                    f"coverage of at least {args.min_coverage:g}%",
+                    f"Coverage is {coverage.percent:.1f}%." if below else None,
+                    coverage.describe() if below else "",
+                )
+            )
+        streams.stdout.write(_junit("accessgate test", tests))
+    elif args.json:
         streams.out_json(
             {
                 "ok": not failed,
@@ -595,6 +729,36 @@ def _test(args: argparse.Namespace, streams: _Streams) -> int:
             streams.out_lines(coverage.describe())
             if args.min_coverage is not None and not coverage.meets(args.min_coverage):
                 streams.out(f"Coverage is below the required {args.min_coverage:g}%.")
+    return EXIT_FAILED if failed else EXIT_OK
+
+
+def _diff(args: argparse.Namespace, streams: _Streams) -> int:
+    # Each side is loaded by itself: the same policy name is expected in both.
+    problems: list[_Exit] = []
+    sides: list[tuple[AttributePolicy, ...]] = []
+    for names in (args.old, args.new):
+        try:
+            sides.append(_policies(names, streams))
+        except _Exit as problem:
+            problems.append(problem)
+    if problems:
+        raise _combined(problems)
+    cases = [] if args.cases is None else _load_cases(args.cases, streams)
+    comparison = compare_policy_sets(
+        AuthorizationEngine(sides[0]), AuthorizationEngine(sides[1]), cases
+    )
+    failed = (
+        args.fail_on == "widened"
+        and bool(comparison.newly_allowed)
+        or args.fail_on == "changed"
+        and not comparison.same_outcomes
+    )
+    if args.json:
+        streams.out_json({"ok": not failed, **comparison.to_dict()})
+    else:
+        streams.out_lines(comparison.describe())
+        if args.cases is None:
+            streams.out("Give --cases to see which requests are decided differently.")
     return EXIT_FAILED if failed else EXIT_OK
 
 
@@ -840,7 +1004,8 @@ _EPILOG = """\
 exit status:
   0  success
   1  the check failed: an invalid policy, a lint finding, a failing test case,
-     or a signature or release that does not verify
+     a difference `diff --fail-on` names, or a signature or release that does
+     not verify
   2  a usage error, or input that could not be read
 
 A policy FILE holds one access_gate.policy.v1 object or a JSON array of them.
@@ -851,7 +1016,7 @@ A FILE named - is read from standard input.
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="accessgate",
-        description="Check, test, explain, sign and verify AccessGate policy files.",
+        description="Check, test, compare, explain, sign and verify AccessGate policy files.",
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -907,7 +1072,13 @@ def _build_parser() -> argparse.ArgumentParser:
     lint.add_argument(
         "--strict", action="store_true", help="exit with 1 for a note as well as a warning"
     )
-    lint.add_argument("--json", action="store_true", help="print a JSON object")
+    lint_format = lint.add_mutually_exclusive_group()
+    lint_format.add_argument("--json", action="store_true", help="print a JSON object")
+    lint_format.add_argument(
+        "--sarif",
+        action="store_true",
+        help="print a SARIF 2.1.0 log, for code scanning (the exit status is unchanged)",
+    )
 
     fingerprint = command(
         "fingerprint",
@@ -952,7 +1123,45 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PERCENT",
         help="report coverage, and fail when it is below PERCENT (0 to 100)",
     )
-    test.add_argument("--json", action="store_true", help="print a JSON object")
+    test_format = test.add_mutually_exclusive_group()
+    test_format.add_argument("--json", action="store_true", help="print a JSON object")
+    test_format.add_argument(
+        "--junit",
+        action="store_true",
+        help="print a JUnit XML report, one test for each case (the exit status is unchanged)",
+    )
+
+    diff = command(
+        "diff",
+        _diff,
+        "Show what a change to the policies does to the requests you test with.",
+        "Decides every case with the old policies and with the new ones, and prints\n"
+        "the cases they decide differently: newly allowed (the change widens access),\n"
+        "newly denied (someone loses access), or decided by another policy. It also\n"
+        "lists the policies added, removed and changed. What a case expects is not\n"
+        "looked at; `accessgate test` does that.\n\n"
+        "The exit status is 0 whatever differs, unless --fail-on is given. Cases that\n"
+        "are decided alike do not show that the two sets are equivalent.\n\n"
+        "To compare with the policies on a branch:\n"
+        "  git show main:policies.json > old.json\n"
+        "  accessgate diff --old old.json --new policies.json --cases cases.json",
+    )
+    diff.add_argument(
+        "--old", nargs="+", required=True, metavar="FILE", help="the policy files in use"
+    )
+    diff.add_argument(
+        "--new", nargs="+", required=True, metavar="FILE", help="the proposed policy files"
+    )
+    diff.add_argument(
+        "--cases", metavar="CASES.json", help="the test cases, as for `accessgate test`"
+    )
+    diff.add_argument(
+        "--fail-on",
+        choices=("widened", "changed"),
+        help="exit with 1 when a case is newly allowed (widened), or when a case is "
+        "newly allowed or newly denied (changed)",
+    )
+    diff.add_argument("--json", action="store_true", help="print a JSON object")
 
     explain = command(
         "explain",

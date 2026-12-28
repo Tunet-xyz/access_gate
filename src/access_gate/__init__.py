@@ -66,6 +66,7 @@ from .policies import (
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
+    impersonator,
 )
 from .policy_source import (
     CallablePolicySource,
@@ -183,6 +184,7 @@ __all__ = [
     "dumps_signed_policy",
     "dumps_signed_policy_set",
     "lint_policies",
+    "impersonator",
     "load_policy_schema",
     "loads_policy",
     "loads_signed_policy",

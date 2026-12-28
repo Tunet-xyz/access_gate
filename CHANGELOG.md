@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `accessgate diff --old FILE... --new FILE... --cases CASES.json` shows what
+  a change to the policies does to the requests you test with: the cases that
+  are newly allowed (the change widens access), newly denied, or decided by
+  another policy, and the policies added, removed, changed or reordered.
+  `--fail-on widened` or `--fail-on changed` makes it a CI check, and `--json`
+  prints both decision traces of every changed case.
+  `access_gate.testing.compare_policy_sets(before, after, cases)` is the
+  Python form and returns a `PolicySetComparison`. Cases that are decided
+  alike do not show that two policy sets are equivalent.
+- Reports for CI: `accessgate test --junit` prints a JUnit XML report with one
+  test for each case (and, with `--require-exercised` or `--min-coverage`,
+  one for each unexercised policy and for the percentage), and
+  `accessgate lint --sarif` prints the findings as a SARIF 2.1.0 log for
+  code scanning. Both go to standard output, are ASCII, and leave the exit
+  status as it is.
+- Impersonated sessions. SessionArmor's evidence can now say that someone
+  else is using a session in the user's place (its `impersonate()`), and
+  `SessionAssurancePolicy` reads it. By default such a session meets no
+  requirement about how or when the user authenticated (`max_session_age`,
+  `required_authentication_methods`, `max_authentication_age`): a session a
+  support agent started a minute ago is not a recent sign-in of the user.
+  `allow_impersonation=False` denies it for the policy's actions whatever
+  else is asked, and `True` judges it like any session. The denial is
+  `impersonation_not_allowed`, with no challenge. Evidence about
+  impersonation that SessionArmor would not write is denied with
+  `invalid_impersonation_evidence`, and evidence past its deadline with
+  `impersonation_expired`. `impersonator(request)` returns who is acting,
+  and `LoggingAuditSink` adds it to the decision line as `impersonator`
+  (`session_context_key` names the context key when it is not the default). Evidence that names nobody, including evidence
+  from an earlier SessionArmor, is a user's own session as before.
 - Route audit: `access_gate.routes` lists every route of a Django (with
   Django REST framework), Flask, FastAPI or Starlette application and says
   whether an AccessGate decision is made before its handler runs.

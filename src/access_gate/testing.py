@@ -17,6 +17,10 @@ Nothing here is needed at runtime. Use it from your test suite::
 ``policy_coverage()`` goes further than "was this policy reached": it reports
 every comparison and group of a declarative policy that no case made true, or
 no case made false.
+
+``compare_policy_sets()`` decides the same cases with two policy sets and
+reports the cases they decide differently: what a change to the policies does
+to requests you know.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from .abac import (
     OperatorRegistry,
 )
 from .engine import AuthorizationEngine
+from .integrity import policy_fingerprint
 from .trace import DecisionTrace, StepOutcome
 from .types import AuthorizationRequest, Resource, Subject
 
@@ -224,6 +229,198 @@ def assert_policy_cases(
                 f"Policy coverage is below {min_coverage:g}%.\n" + coverage.describe()
             )
     return report
+
+
+# --- comparing two policy sets ---------------------------------------------------------------
+
+#: The request was denied before and is allowed now: access was widened.
+NEWLY_ALLOWED = "newly_allowed"
+#: The request was allowed before and is denied now: someone loses access.
+NEWLY_DENIED = "newly_denied"
+#: The outcome is the same, but another policy (or none) now decides it.
+DECIDED_DIFFERENTLY = "decided_differently"
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyCaseChange:
+    """A case that two policy sets decide differently, with both traces."""
+
+    index: int
+    case: PolicyCase
+    kind: str
+    before: DecisionTrace
+    after: DecisionTrace
+
+    @property
+    def message(self) -> str:
+        old, new = self.before.decision, self.after.decision
+        if self.kind == DECIDED_DIFFERENTLY:
+            outcome = "allowed" if new.allowed else "denied"
+            return (
+                f"still {outcome}, but decided by {new.policy or 'no policy'} "
+                f"instead of {old.policy or 'no policy'}"
+            )
+        was, now = ("denied", "allowed") if new.allowed else ("allowed", "denied")
+        return (
+            f"was {was} ({old.policy or 'no policy'}: {old.reason}), "
+            f"now {now} ({new.policy or 'no policy'}: {new.reason})"
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "index": self.index,
+            "case": self.case.label,
+            "kind": self.kind,
+            "message": self.message,
+            "before": self.before.to_dict(),
+            "after": self.after.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PolicySetComparison:
+    """What differs between two policy sets, and the cases they decide differently.
+
+    ``added``, ``removed`` and ``changed`` name policies. ``changed`` holds the
+    declarative policies whose fingerprint differs; a policy written in code
+    cannot be compared and is listed in ``uncompared`` unless both sets hold
+    the same object. No difference in the cases means only that these cases
+    are decided alike, not that the two sets are equivalent.
+    """
+
+    cases: int
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+    changed: tuple[str, ...]
+    uncompared: tuple[str, ...]
+    #: The policies both sets hold are in another order.
+    reordered: bool
+    changes: tuple[PolicyCaseChange, ...]
+
+    def _of(self, kind: str) -> tuple[PolicyCaseChange, ...]:
+        return tuple(change for change in self.changes if change.kind == kind)
+
+    @property
+    def newly_allowed(self) -> tuple[PolicyCaseChange, ...]:
+        return self._of(NEWLY_ALLOWED)
+
+    @property
+    def newly_denied(self) -> tuple[PolicyCaseChange, ...]:
+        return self._of(NEWLY_DENIED)
+
+    @property
+    def decided_differently(self) -> tuple[PolicyCaseChange, ...]:
+        return self._of(DECIDED_DIFFERENTLY)
+
+    @property
+    def same_outcomes(self) -> bool:
+        """Every case is allowed or denied as before, whichever policy decides it."""
+
+        return not self.newly_allowed and not self.newly_denied
+
+    @property
+    def same_policies(self) -> bool:
+        return not (self.added or self.removed or self.changed or self.uncompared or self.reordered)
+
+    def describe(self) -> str:
+        lines = []
+        for title, names in (
+            ("Added", self.added),
+            ("Removed", self.removed),
+            ("Changed", self.changed),
+            ("Not compared (not declarative)", self.uncompared),
+        ):
+            if names:
+                lines.append(f"{title}: {', '.join(names)}.")
+        if self.reordered:
+            lines.append("The policies are in another order.")
+        if self.same_policies:
+            lines.append("The two policy sets hold the same policies in the same order.")
+        lines.append(
+            f"{self.cases} case(s): {len(self.newly_allowed)} newly allowed, "
+            f"{len(self.newly_denied)} newly denied, "
+            f"{len(self.decided_differently)} decided by another policy."
+        )
+        for change in self.changes:
+            lines.append(f"Case {change.index} ({change.case.label}): {change.message}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "policies": {
+                "added": list(self.added),
+                "removed": list(self.removed),
+                "changed": list(self.changed),
+                "uncompared": list(self.uncompared),
+                "reordered": self.reordered,
+            },
+            "cases": self.cases,
+            "newly_allowed": len(self.newly_allowed),
+            "newly_denied": len(self.newly_denied),
+            "decided_differently": len(self.decided_differently),
+            "changes": [change.to_dict() for change in self.changes],
+        }
+
+
+def _named(engine: AuthorizationEngine) -> dict[str, object]:
+    return {str(policy.name): policy for policy in engine.policies}
+
+
+def compare_policy_sets(
+    before: AuthorizationEngine,
+    after: AuthorizationEngine,
+    cases: Iterable[PolicyCase] = (),
+) -> PolicySetComparison:
+    """Decide every case with both engines and report what differs.
+
+    ``before`` is the policy set in use and ``after`` the one proposed. Each
+    case's request is decided with ``explain()`` by both; nothing is audited
+    or enforced, and what a case expects is not looked at (``run_policy_cases``
+    does that). A request denied before and allowed after is ``newly_allowed``:
+    the change widens access for it.
+    """
+
+    for engine in (before, after):
+        if not isinstance(engine, AuthorizationEngine):
+            raise TypeError("compare_policy_sets requires two AuthorizationEngine objects.")
+    old, new = _named(before), _named(after)
+    changed: list[str] = []
+    uncompared: list[str] = []
+    for name, policy in new.items():
+        if name not in old or old[name] is policy:
+            continue
+        previous = old[name]
+        if isinstance(policy, AttributePolicy) and isinstance(previous, AttributePolicy):
+            if policy_fingerprint(policy) != policy_fingerprint(previous):
+                changed.append(name)
+        else:
+            uncompared.append(name)
+    kept_before = [name for name in old if name in new]
+    kept_after = [name for name in new if name in old]
+
+    changes: list[PolicyCaseChange] = []
+    count = 0
+    for index, case in enumerate(cases, start=1):
+        if not isinstance(case, PolicyCase):
+            raise TypeError("Every case must be a PolicyCase.")
+        count += 1
+        was, now = before.explain(case.request), after.explain(case.request)
+        if was.decision.allowed is not now.decision.allowed:
+            kind = NEWLY_ALLOWED if now.decision.allowed else NEWLY_DENIED
+        elif was.decision.policy != now.decision.policy:
+            kind = DECIDED_DIFFERENTLY
+        else:
+            continue
+        changes.append(PolicyCaseChange(index, case, kind, was, now))
+    return PolicySetComparison(
+        cases=count,
+        added=tuple(name for name in new if name not in old),
+        removed=tuple(name for name in old if name not in new),
+        changed=tuple(changed),
+        uncompared=tuple(uncompared),
+        reordered=kept_before != kept_after,
+        changes=tuple(changes),
+    )
 
 
 # --- coverage --------------------------------------------------------------------------------

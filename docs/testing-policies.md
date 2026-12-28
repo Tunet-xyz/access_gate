@@ -151,6 +151,33 @@ decisions were the right ones, and 100% does not mean every combination was
 tried. It is evaluated a second time after `explain()`, so it relies on
 conditions being pure, as the engine does.
 
+## What a change does to known requests
+
+*New after 1.2.* `compare_policy_sets()` decides the same cases with two
+engines, the policies in use and the ones proposed, and returns the cases they
+decide differently:
+
+```python
+from access_gate.testing import compare_policy_sets
+
+comparison = compare_policy_sets(current_engine, proposed_engine, cases)
+
+assert not comparison.newly_allowed, comparison.describe()   # nothing is widened
+for change in comparison.newly_denied:                       # who loses access
+    print(change.case.label, change.message)
+```
+
+`newly_allowed`, `newly_denied` and `decided_differently` (the same outcome
+from another policy) hold a `PolicyCaseChange` each, with the `before` and
+`after` trace. `added`, `removed`, `changed` and `reordered` describe the
+policies themselves; a policy written in code cannot be compared by content
+and is listed in `uncompared` unless both engines hold the same object.
+Nothing is audited, and what a case expects is not looked at. The command-line
+form is [`accessgate diff`](command-line.md#diff).
+
+Cases that are decided alike do not make two policy sets equivalent. They show
+that the requests you thought of are decided as before.
+
 ## Checking policies without a request
 
 Some mistakes do not need a test case to find, because they hold for every

@@ -19,7 +19,7 @@ Django adapter. These documents go further.
 | [Finding routes that nothing guards](route-audit.md) | `access_gate.routes`: list every route of a Django, Flask, FastAPI or Starlette application with the decision in front of it, fail a test or a build for one that has none, exemptions with reasons, and what the audit cannot see |
 | [MCP servers (FastMCP)](fastmcp.md) | Decide every tool call, resource read, prompt and list of a FastMCP server, map a tool to the object a call touches, and hide what a caller may not use |
 | [AuthZEN decision point](authzen.md) | Answer OpenID AuthZEN Authorization API 1.0 requests from gateways and other services with an engine's decisions: what is served, what is trusted, and what fails closed |
-| [The `accessgate` command and editor support](command-line.md) | Validate, lint, test, explain, fingerprint, sign and verify policy files; JSON Schemas for editors |
+| [The `accessgate` command and editor support](command-line.md) | Validate, lint, test, compare (`diff`), explain, fingerprint, sign and verify policy files; JSON Schemas for editors |
 | [Logs and metrics for decisions](observability.md) | The logging, Prometheus, OpenTelemetry and callback audit sinks, and why metric labels are limited |
 | [MCP server](../mcp/README.md) | The local stdio server: policy validation and evaluation, fingerprints, envelope inspection, reference tables, recipes, limits, and boundaries |
 

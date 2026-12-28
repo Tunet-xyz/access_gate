@@ -42,6 +42,7 @@ from collections.abc import Callable
 from inspect import isawaitable
 from typing import TYPE_CHECKING
 
+from .policies import SESSION_ASSURANCE_CONTEXT_KEY, impersonator
 from .protocols import AuditSink
 from .types import AuthorizationRequest, Decision
 
@@ -107,6 +108,13 @@ class LoggingAuditSink:
     keys are sorted. Roles, attributes, context and all other metadata are never
     logged. With ``include_subject=False`` the subject identifier is left out.
 
+    When SessionArmor's evidence in the request context says the session is
+    impersonated, the object also holds ``impersonator``: the subject of the
+    person who made the request in the user's place. It follows
+    ``include_subject`` too. If your ``SessionAssurancePolicy`` reads the
+    evidence from another ``context_key``, give the same key here as
+    ``session_context_key``.
+
     Control characters, newlines and terminal escape sequences are removed from
     every string and each is cut to 500 characters, so an identifier chosen by an
     attacker cannot forge or break a log line. Nothing is rendered when the
@@ -120,11 +128,15 @@ class LoggingAuditSink:
         allow_level: int = logging.INFO,
         deny_level: int = logging.WARNING,
         include_subject: bool = True,
+        session_context_key: str = SESSION_ASSURANCE_CONTEXT_KEY,
     ) -> None:
         if not isinstance(logger_name, str) or not logger_name:
             raise TypeError("logger_name must be a non-empty string.")
         if not isinstance(include_subject, bool):
             raise TypeError("include_subject must be a boolean.")
+        if not isinstance(session_context_key, str) or not session_context_key:
+            raise TypeError("session_context_key must be a non-empty string.")
+        self._session_context_key = session_context_key
         self._logger = logging.getLogger(logger_name)
         self._allow_level = _level(allow_level, "allow_level")
         self._deny_level = _level(deny_level, "deny_level")
@@ -151,6 +163,9 @@ class LoggingAuditSink:
         }
         if self._include_subject:
             event["subject"] = _loggable(request.subject.identifier)
+            acting = impersonator(request, context_key=self._session_context_key)
+            if acting is not None:
+                event["impersonator"] = _loggable(acting)
         policy_set_id = decision.metadata.get("policy_set_id")
         if isinstance(policy_set_id, str):
             event["policy_set_id"] = _loggable(policy_set_id)

@@ -42,8 +42,6 @@ _MAX_SESSION_AGE = 31_536_000
 _UNVERIFIED_BY_INTEGRATION = frozenset(
     {"exempt_path", "not_evaluated", "session_evaluation_error"}
 )
-
-
 def _assurance_timestamp(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -51,6 +49,60 @@ def _assurance_timestamp(value: object) -> float | None:
     if not math.isfinite(result) or result < 0:
         return None
     return result
+
+
+_MAX_IMPERSONATOR_LENGTH = 512
+# What evidence says about impersonation when it cannot be what SessionArmor wrote.
+_INVALID_IMPERSONATOR = object()
+
+
+def _impersonator(evidence: Mapping[str, object]) -> object:
+    """Who uses the session in the user's place: a subject, ``None`` or invalid.
+
+    ``None`` when the evidence names nobody, as evidence does for a user's own
+    session and as evidence from before SessionArmor had impersonation does.
+    """
+
+    value = evidence.get("impersonator")
+    deadline = evidence.get("impersonation_expires_at")
+    if value is None:
+        # A deadline with nobody named is not what SessionArmor writes.
+        return None if deadline is None else _INVALID_IMPERSONATOR
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _MAX_IMPERSONATOR_LENGTH
+        # Nobody impersonates themselves: such evidence describes no session.
+        or value == evidence.get("subject_identifier")
+        # An impersonated session always ends, and proved nothing of the user's.
+        or _assurance_timestamp(deadline) is None
+        or bool(evidence.get("authentication"))
+    ):
+        return _INVALID_IMPERSONATOR
+    return value
+
+
+def impersonator(
+    request: AuthorizationRequest, *, context_key: str = SESSION_ASSURANCE_CONTEXT_KEY
+) -> str | None:
+    """The subject of the person using this session in the user's place, or ``None``.
+
+    Read from SessionArmor's evidence in the request context. ``None`` for a
+    user's own session, and for evidence that is missing, not trusted, of
+    another subject or malformed: use it to describe a request (an audit
+    line, a banner), and :class:`SessionAssurancePolicy` to decide about one.
+    """
+
+    evidence = request.context.get(context_key)
+    if (
+        not isinstance(evidence, Mapping)
+        or evidence.get("schema") != SESSION_ASSURANCE_SCHEMA
+        or evidence.get("status") != "trusted"
+        or evidence.get("subject_identifier") != request.subject.identifier
+    ):
+        return None
+    found = _impersonator(evidence)
+    return found if isinstance(found, str) else None
 
 
 def _targets(action: str, actions: frozenset[str] | None) -> bool:
@@ -311,6 +363,16 @@ class SessionAssurancePolicy:
     most recent proof of any method. Evidence that lists no methods, including
     evidence from a SessionArmor release that predates the list, meets neither.
 
+    ``allow_impersonation`` decides about an impersonated session: one that
+    SessionArmor's evidence says someone else is using in the user's place.
+    By default (``None``) such a session meets no requirement about how or
+    when the user authenticated (``max_session_age``,
+    ``required_authentication_methods``, ``max_authentication_age``), because
+    the user did not. ``False`` denies it whatever else is asked: use it, with
+    ``actions``, for what is the user's alone. ``True`` judges it like any
+    session. The denial is ``impersonation_not_allowed`` and has no challenge:
+    nothing the impersonator can do clears it.
+
     A denial's metadata names the cause in ``assurance_failure``. When the
     user can clear it by signing in or by proving a method, it also carries a
     challenge that :func:`access_gate.session_challenge` reads.
@@ -326,6 +388,7 @@ class SessionAssurancePolicy:
     required_binding_factors: frozenset[str]
     required_authentication_methods: frozenset[str]
     max_authentication_age: int | None
+    allow_impersonation: bool | None
     name: str
     clock: Callable[[], float]
 
@@ -342,10 +405,13 @@ class SessionAssurancePolicy:
         required_binding_factors: Collection[str] = (),
         required_authentication_methods: Collection[str] = (),
         max_authentication_age: int | None = None,
+        allow_impersonation: bool | None = None,
         name: str = "session_assurance",
         clock: Callable[[], float] = time.time,
     ) -> None:
         object.__setattr__(self, "actions", _actions(actions))
+        if allow_impersonation is not None and not isinstance(allow_impersonation, bool):
+            raise TypeError("allow_impersonation must be True, False or None.")
         if not isinstance(context_key, str) or not context_key or len(context_key) > 128:
             raise TypeError("context_key must be a bounded non-empty string.")
         for field_name, value, minimum in (
@@ -399,6 +465,7 @@ class SessionAssurancePolicy:
         object.__setattr__(self, "required_binding_factors", required_factors)
         object.__setattr__(self, "required_authentication_methods", required_methods)
         object.__setattr__(self, "max_authentication_age", max_authentication_age)
+        object.__setattr__(self, "allow_impersonation", allow_impersonation)
         object.__setattr__(self, "name", _policy_name(name))
         object.__setattr__(self, "clock", clock)
 
@@ -450,6 +517,27 @@ class SessionAssurancePolicy:
             return self._deny("future_verification")
         if age > self.max_verification_age:
             return self._deny("stale_verification")
+        acting = _impersonator(evidence)
+        if acting is _INVALID_IMPERSONATOR:
+            return self._deny("invalid_impersonation_evidence")
+        if acting is not None and now > (
+            cast(float, _assurance_timestamp(evidence.get("impersonation_expires_at")))
+            + self.clock_skew
+        ):
+            # SessionArmor ends the session at its deadline; evidence from
+            # before it must not outlive it. No challenge: it is over.
+            return self._deny("impersonation_expired")
+        if acting is not None and self.allow_impersonation is not True:
+            about_the_user = (
+                self.max_session_age is not None
+                or self.max_authentication_age is not None
+                or bool(self.required_authentication_methods)
+            )
+            if self.allow_impersonation is False or about_the_user:
+                # A session someone started a minute ago in the user's place
+                # is not a recent sign-in of the user. No challenge: nothing
+                # the impersonator can do clears this.
+                return self._deny("impersonation_not_allowed")
         if self.max_session_age is not None and now - established > self.max_session_age:
             # Fresh verification does not make an old sign-in recent.
             return self._deny(
