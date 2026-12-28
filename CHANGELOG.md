@@ -89,7 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested more than 96 deep are refused before they are parsed. The Search
   APIs are not implemented, and the working group's conformance harness has
   not been run; the tests reproduce the Basic and Batch levels of its
-  certification scenario. See `docs/authzen.md`.
+  certification scenario. A caller cannot supply what a policy reads as
+  verified evidence: `reserved_context_keys` (by default `session_assurance`)
+  are removed from a request's context before `context_resolver` runs.
+  Failures are logged by the kind of error and where it was raised, never by
+  its text. See `docs/authzen.md`.
 - `SessionAssurancePolicy(required_authentication_methods=...,
   max_authentication_age=...)` requires authentication methods that
   SessionArmor's evidence lists (the release after SessionArmor 1.2), and how

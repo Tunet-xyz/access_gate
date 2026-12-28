@@ -131,9 +131,27 @@ that the decision point trusts the enforcement point. So:
 - **Each caller has a name.** Both resolvers get it, so one caller can be
   trusted for less than another.
 
-`SessionAssurancePolicy` needs SessionArmor's evidence object, which does not
-travel in JSON. Over AuthZEN it denies unless `context_resolver` supplies that
-evidence from a session your own application verified.
+`SessionAssurancePolicy` reads SessionArmor's evidence from the context key
+`session_assurance`, and believes it. A caller must therefore never be the
+one to supply it. The decision point removes that key from every request's
+context before `context_resolver` runs, and logs a warning that names the
+caller and the key, so over AuthZEN the policy denies unless your
+`context_resolver` adds evidence from a session your own application
+verified.
+
+`reserved_context_keys` names the keys removed in that way; the default is
+`("session_assurance",)`. Add every other context key a policy of yours
+treats as verified: the `context_key` you gave `SessionAssurancePolicy`, or
+a key such as `device_trusted` that only your resolver should set.
+
+```python
+AuthZENDecisionPoint(
+    engine,
+    subject_resolver=directory,
+    context_resolver=add_verified_facts,
+    reserved_context_keys={"session_assurance", "device_trusted"},
+)
+```
 
 ## Closed by default
 

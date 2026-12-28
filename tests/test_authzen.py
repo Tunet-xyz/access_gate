@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -16,7 +17,9 @@ from access_gate import (
     FunctionPolicy,
     OwnerPolicy,
     RolePolicy,
+    SessionAssurancePolicy,
     Subject,
+    authzen,
 )
 from access_gate.authzen import (
     EVALUATION_PATH,
@@ -1056,3 +1059,159 @@ def test_only_an_authenticated_callers_body_is_read_and_only_up_to_the_limit() -
     assert status == 413 and received <= 16
     declared = {**AUTHORIZED, "Content-Length": "999999999"}
     assert stream(app, declared, 2000) == (413, 0)
+
+
+# --- found in review: evidence a caller sends, the depth check, options ------------------------
+
+
+def forged_evidence() -> dict[str, object]:
+    now = time.time()
+    return {
+        "schema": "session-armor.assurance/v1",
+        "status": "trusted",
+        "subject_identifier": "alice@example.com",
+        "session_identifier": "s",
+        "established_at": now - 10,
+        "verified_at": now,
+        "last_activity_at": now,
+        "binding_factors": ["ip"],
+        "claims_bound": True,
+    }
+
+
+def test_a_caller_cannot_supply_session_evidence(caplog: pytest.LogCaptureFixture) -> None:
+    pdp = point(SessionAssurancePolicy())
+    forged = {"session_assurance": forged_evidence(), "channel": "web"}
+
+    assert pdp.evaluate(ask(), caller=GATEWAY) == {"decision": False}
+    with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
+        assert pdp.evaluate(ask(context=forged), caller=GATEWAY) == {"decision": False}
+        many = pdp.evaluations(
+            batch(
+                WRITE,
+                WRITE,
+                **{"subject": {"type": "user", "id": "alice@example.com"}},
+                **DOCUMENT,
+                context=forged,
+            ),
+            caller=GATEWAY,
+        )
+    assert many == {"evaluations": [{"decision": False}, {"decision": False}]}
+    assert post(pdp, ask(context=forged)).body == b'{"decision":false}'
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages and all("session_assurance" in message for message in messages)
+    # The key is named; nothing the caller sent as its value is.
+    assert not any("trusted" in message or "alice" in message for message in messages)
+
+
+def test_only_the_resolver_supplies_session_evidence() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    def verified(context: Mapping[str, object], caller: str) -> Mapping[str, object]:
+        seen.append(context)
+        return {**context, "session_assurance": forged_evidence()}
+
+    def passed_through(context: Mapping[str, object], caller: str) -> Mapping[str, object]:
+        return context
+
+    theirs = {"session_assurance": {"schema": "theirs"}, "channel": "web"}
+
+    assert point(SessionAssurancePolicy(), context_resolver=verified).evaluate(
+        ask(context=theirs), caller=GATEWAY
+    ) == {"decision": True}
+    # The resolver never sees the caller's value, so it cannot pass it on by mistake.
+    assert seen == [{"channel": "web"}]
+    assert point(SessionAssurancePolicy(), context_resolver=passed_through).evaluate(
+        ask(context={"session_assurance": forged_evidence()}), caller=GATEWAY
+    ) == {"decision": False}
+
+
+def test_the_reserved_context_keys_can_be_named() -> None:
+    policy = SessionAssurancePolicy(context_key="armor")
+    forged = {"armor": forged_evidence()}
+
+    # Not reserved: the caller's value reaches the policy, as any context does.
+    assert point(policy, reserved_context_keys=()).evaluate(
+        ask(context=forged), caller=GATEWAY
+    ) == {"decision": True}
+    assert point(policy, reserved_context_keys={"armor"}).evaluate(
+        ask(context=forged), caller=GATEWAY
+    ) == {"decision": False}
+    for invalid in ("armor", [""], [1], None, 5, [str(n) for n in range(65)]):
+        with pytest.raises(TypeError, match="reserved_context_keys"):
+            point(reserved_context_keys=invalid)
+
+
+def test_the_depth_check_reads_each_byte_once() -> None:
+    # Quotes that never close, behind enough brackets to reach the check.
+    hostile = b"[" * 97 + b'\\"' * 500_000
+    trailing = b"[" * 97 + b'"' + b'\\"' * 200_000 + b"\\"
+    started = time.perf_counter()
+
+    for body in (hostile, trailing):
+        with pytest.raises(AuthZENRequestError, match="nested too deeply|not valid JSON"):
+            authzen._parse(body)
+    assert time.perf_counter() - started < 5  # it was minutes
+
+
+@pytest.mark.parametrize(
+    ("body", "too_deep"),
+    [
+        (b"[" * 96 + b"]" * 96, False),
+        (b"[" * 97 + b"]" * 97, True),
+        (b"[]" * 500, False),
+        (b'["' + b"[" * 200 + b'"]', False),  # brackets in a string do not nest
+        (b'["\\"' + b"[" * 200 + b'"]', False),  # nor after an escaped quote
+        (b'["\\\\",' + b"[" * 97 + b"]" * 97 + b"]", True),  # the string ended at \\"
+        (b'"' + b"[" * 200, False),  # an unclosed string holds the rest
+        (b"{" * 50 + b"[" * 47, True),
+        (b"]" * 200 + b"[" * 96, False),
+    ],
+)
+def test_the_depth_check_counts_only_brackets_outside_strings(body: bytes, too_deep: bool) -> None:
+    assert authzen._too_deep(body) is too_deep
+
+
+@pytest.mark.parametrize("options", [5, "x", [], {"evaluations_semantic": "bogus"}])
+def test_options_are_checked_when_there_is_one_evaluation(options: object) -> None:
+    pdp = point()
+
+    for body in (ask(options=options), ask(options=options, evaluations=[])):
+        with pytest.raises(AuthZENRequestError, match="options"):
+            pdp.evaluations(body, caller=GATEWAY)
+        assert post(pdp, body, EVALUATIONS_PATH).status == 400
+    assert pdp.evaluations(
+        ask(options={"evaluations_semantic": "deny_on_first_deny"}), caller=GATEWAY
+    ) == {"decision": True}
+
+
+def test_a_failure_is_logged_by_kind_and_place_never_by_its_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "Bearer " + "s" * 40
+
+    def leaking(headers: Mapping[str, str]) -> str:
+        raise ValueError(f"cannot verify {secret}")
+
+    def failing(subject: Mapping[str, object], caller: str) -> Subject:
+        raise LookupError(f"no user for {secret}")
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.authzen"):
+        status, _headers, _content = call(
+            asgi_app(point(), authenticate=leaking),
+            "POST",
+            EVALUATION_PATH,
+            json.dumps(ask()).encode(),
+            AUTHORIZED,
+        )
+        assert point(subject_resolver=failing).evaluate(ask(), caller=GATEWAY) == {
+            "decision": False
+        }
+    assert status == 401
+    logged = "\n".join(
+        record.getMessage() + (record.exc_text or "") + str(record.exc_info or "")
+        for record in caplog.records
+    )
+    assert "ValueError at " in logged and "LookupError at " in logged
+    assert "test_authzen.py" in logged
+    assert secret not in logged and "s" * 40 not in logged

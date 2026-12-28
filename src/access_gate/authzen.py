@@ -30,12 +30,13 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 
 from .challenge import challenge_response
+from .policies import SESSION_ASSURANCE_CONTEXT_KEY
 from .types import AuthorizationRequest, Decision, Resource, Subject, _freeze_mapping
 
 __all__ = [
@@ -65,8 +66,9 @@ _SEMANTICS = ("execute_all", "deny_on_first_deny", "permit_on_first_permit")
 # Deeper than the engine accepts in any value (64) inside the deepest place a
 # request can put one. Checked before parsing: a JSON parser recurses.
 _MAX_JSON_DEPTH = 96
-_JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
-_JSON_BRACKET = re.compile(rb"[\[\]{}]")
+# A string, or a bracket outside one. A string that never closes runs to the
+# end of the body and still matches, so no position is scanned twice.
+_JSON_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 _MISSING = object()
 _MAX_REQUEST_ID_CHARS = 256
 _REQUEST_ID = re.compile(r"[\x20-\x7e]+", re.ASCII)
@@ -231,6 +233,13 @@ class AuthZENDecisionPoint:
     - ``context`` is the context, after ``context_resolver(context, caller)``
       when there is one.
 
+    A caller cannot supply what a policy reads as verified evidence: the keys
+    in ``reserved_context_keys`` (by default ``session_assurance``, which
+    :class:`~access_gate.SessionAssurancePolicy` reads) are removed from a
+    request's context before the resolver sees it. Only the resolver can put
+    them there. Name here every context key your policies trust in that way,
+    such as a ``context_key`` you gave that policy.
+
     The answer is ``{"decision": true}`` or ``{"decision": false}``, and
     nothing more unless ``decision_context`` adds a ``context`` (see
     :func:`denial_context`). A subject the resolver returns ``None`` for, a
@@ -255,6 +264,7 @@ class AuthZENDecisionPoint:
         issuer: str | None = None,
         max_evaluations: int = DEFAULT_MAX_EVALUATIONS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        reserved_context_keys: Collection[str] = (SESSION_ASSURANCE_CONTEXT_KEY,),
     ) -> None:
         if not callable(getattr(decider, "decide", None)):
             raise TypeError("decider must have a decide() method.")
@@ -272,6 +282,14 @@ class AuthZENDecisionPoint:
         ):
             if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= most:
                 raise ValueError(f"{name} must be an integer between 1 and {most}.")
+        if isinstance(reserved_context_keys, (str, bytes)) or not isinstance(
+            reserved_context_keys, Collection
+        ):
+            raise TypeError("reserved_context_keys must be a collection of strings.")
+        reserved = frozenset(reserved_context_keys)
+        if len(reserved) > 64 or not all(isinstance(key, str) and key for key in reserved):
+            raise TypeError("reserved_context_keys must be at most 64 non-empty strings.")
+        self._reserved_context_keys = reserved
         self._decider = decider
         self._subject_resolver = subject_resolver
         self._context_resolver = context_resolver
@@ -303,6 +321,8 @@ class AuthZENDecisionPoint:
         _caller(caller)
         request = _object(body, "the request")
         items = request.get("evaluations")
+        # Checked whether or not it is used: a request that is not valid is refused.
+        semantic = _semantic(request.get("options"))
         if items is None or items == []:
             return self._decide(_evaluation(request, {}, {}), caller, {})
         if not isinstance(items, list):
@@ -311,7 +331,6 @@ class AuthZENDecisionPoint:
             raise AuthZENRequestError(
                 f"evaluations holds more than {self.max_evaluations} requests."
             )
-        semantic = _semantic(request.get("options"))
         # Every evaluation is checked before any is decided: a request that is
         # not valid is refused whole, and has changed nothing in the audit log.
         no_context: dict[str, object] = {}
@@ -429,8 +448,8 @@ class AuthZENDecisionPoint:
             )
         except AuthZENRequestError as error:
             return _text(400, str(error), echoed)
-        except Exception:
-            logger.exception("AccessGate AuthZEN request failed")
+        except Exception as error:
+            _log_failure("AccessGate AuthZEN request failed", error)
             return _text(500, "Internal error.", echoed)
         return _json(200, answer, (*echoed, ("Cache-Control", "no-store")))
 
@@ -455,6 +474,19 @@ class AuthZENDecisionPoint:
 
         def resolved_context() -> object:
             context = evaluation.context
+            claimed = sorted(self._reserved_context_keys.intersection(context))
+            if claimed:
+                # Evidence a policy trusts is the resolver's to supply, never the caller's.
+                context = {
+                    key: value
+                    for key, value in context.items()
+                    if key not in self._reserved_context_keys
+                }
+                logger.warning(
+                    "AccessGate AuthZEN removed reserved context keys sent by caller %r: %s",
+                    caller,
+                    ", ".join(claimed),
+                )
             if self._context_resolver is not None:
                 context = self._context_resolver(context, caller)
                 if not isinstance(context, Mapping):
@@ -500,9 +532,9 @@ class AuthZENDecisionPoint:
             )
             if not isinstance(decision, Decision):
                 raise TypeError("decide() must return a Decision.")
-        except Exception:
+        except Exception as error:
             # Closed by default: what cannot be evaluated is not permitted.
-            logger.exception("AccessGate AuthZEN evaluation failed; the decision is false")
+            _log_failure("AccessGate AuthZEN evaluation failed; the decision is false", error)
             self._record_refusal(evaluation, caller, "The request could not be evaluated.")
             return {"decision": False}
         result: dict[str, object] = {"decision": decision.allowed is True}
@@ -514,8 +546,8 @@ class AuthZENDecisionPoint:
                         raise TypeError("decision_context must return a mapping or None.")
                     # A context that cannot be sent is left out, not half sent.
                     result["context"] = json.loads(json.dumps(dict(extra), allow_nan=False))
-            except Exception:
-                logger.exception("AccessGate AuthZEN decision context failed; it is left out")
+            except Exception as error:
+                _log_failure("AccessGate AuthZEN decision context failed; it is left out", error)
                 result.pop("context", None)
         return result
 
@@ -541,8 +573,8 @@ class AuthZENDecisionPoint:
                 ),
                 Decision.deny(reason, policy="access_gate.authzen"),
             )
-        except Exception:
-            logger.exception("AccessGate AuthZEN could not audit a refused evaluation")
+        except Exception as error:
+            _log_failure("AccessGate AuthZEN could not audit a refused evaluation", error)
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,6 +587,24 @@ class _Evaluation:
     resource_id: str
     resource: Mapping[str, object]
     context: Mapping[str, object]
+
+
+def _log_failure(message: str, error: BaseException) -> None:
+    """Log a failure by the kind of error and where it was raised.
+
+    Not its text, and no traceback with it: an exception's message can hold a
+    header, a token or an attribute value, and a traceback prints the message.
+    """
+
+    where = error.__traceback__
+    while where is not None and where.tb_next is not None:
+        where = where.tb_next
+    place = (
+        "unknown"
+        if where is None
+        else f"{where.tb_frame.f_code.co_filename}:{where.tb_lineno}"
+    )
+    logger.error("%s (%s at %s)", message, type(error).__name__, place)
 
 
 def _object(value: object, name: str) -> Mapping[str, object]:
@@ -656,12 +706,13 @@ def _too_deep(body: bytes) -> bool:
         return False
     depth = 0
     # Brackets inside strings do not nest. Malformed text is the parser's to refuse.
-    for match in _JSON_BRACKET.finditer(_JSON_STRING.sub(b"", body)):
-        if match.group() in (b"[", b"{"):
+    for match in _JSON_TOKEN.finditer(body):
+        token = match.group()
+        if token in (b"[", b"{"):
             depth += 1
             if depth > _MAX_JSON_DEPTH:
                 return True
-        elif depth:
+        elif depth and token in (b"]", b"}"):
             depth -= 1
     return False
 
@@ -796,8 +847,10 @@ def asgi_app(point: AuthZENDecisionPoint, *, authenticate: Authenticator) -> Any
                 if inspect.isawaitable(answer):
                     answer = await answer
                 caller = answer if isinstance(answer, str) and answer else None
-            except Exception:
-                logger.exception("AccessGate AuthZEN authentication failed; the caller is refused")
+            except Exception as error:
+                _log_failure(
+                    "AccessGate AuthZEN authentication failed; the caller is refused", error
+                )
 
         # Only an authenticated caller's body is read, and no more of it than
         # the limit: everything else is answered from the headers alone.
