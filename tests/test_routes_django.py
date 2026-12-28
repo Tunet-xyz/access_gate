@@ -15,6 +15,7 @@ from django.http import HttpResponse  # noqa: E402
 from django.urls import include, path, re_path  # noqa: E402
 from django.utils.decorators import method_decorator  # noqa: E402
 from django.views import View  # noqa: E402
+from django.views.decorators.cache import cache_page, never_cache  # noqa: E402
 from django.views.decorators.csrf import csrf_exempt  # noqa: E402
 from django.views.decorators.http import require_http_methods  # noqa: E402
 from rest_framework.decorators import action, api_view  # noqa: E402
@@ -31,6 +32,7 @@ from access_gate.adapters.drf import (  # noqa: E402
     object_action,
 )
 from access_gate.routes import (  # noqa: E402
+    RouteStatus,
     assert_routes_guarded,
     checks_inside,
     django_routes,
@@ -97,6 +99,47 @@ class PerMethod(View):
 class ReplacesGet(PerMethod):
     def get(self, request: Any) -> HttpResponse:
         return HttpResponse("no decision was made")
+
+
+class OwnHeadAndOptions(View):
+    @method_decorator(authz.require("page:read"))
+    def get(self, request: Any) -> HttpResponse:
+        return HttpResponse("x")
+
+    def head(self, request: Any) -> HttpResponse:
+        return HttpResponse("no decision was made")
+
+    def options(self, request: Any, *args: Any, **kwargs: Any) -> HttpResponse:
+        return HttpResponse("no decision was made")
+
+
+class HandlerUnderOwnDispatch(PerMethod):
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        return HttpResponse("no decision was made")
+
+
+@cache_page(60)
+@authz.require("report:read")
+def cached_outside(request: Any) -> HttpResponse:
+    return HttpResponse("report")
+
+
+@authz.require("report:read")
+@cache_page(60)
+def cached_inside(request: Any) -> HttpResponse:
+    return HttpResponse("report")
+
+
+@never_cache
+@authz.require("report:read")
+def never_cached(request: Any) -> HttpResponse:
+    return HttpResponse("report")
+
+
+@authz.require("report:read")
+@authz.require("report:export")
+def guarded_twice(request: Any) -> HttpResponse:
+    return HttpResponse("report")
 
 
 @exempt("a public page")
@@ -195,6 +238,13 @@ urlpatterns = [
     path("replaces-get/", ReplacesGet.as_view()),
     path("wrapped/", authz.require("wrapped:any")(PerMethod.as_view())),
     path("public/", Public.as_view()),
+    path("own-head-and-options/", OwnHeadAndOptions.as_view()),
+    path("handler-under-own-dispatch/", HandlerUnderOwnDispatch.as_view()),
+    path("cached-outside/", cached_outside),
+    path("cached-inside/", cached_inside),
+    path("never-cached/", never_cached),
+    path("guarded-twice/", guarded_twice),
+    path("cached-class/", cache_page(60)(Guarded.as_view())),
     path("public-child/", PublicChild.as_view()),
     path("api/", Api.as_view()),
     path("both/", Both.as_view()),
@@ -369,3 +419,85 @@ def test_the_command_audits_a_urlconf(monkeypatch: pytest.MonkeyPatch) -> None:
     lines = out.getvalue().splitlines()
     assert any(line.startswith("guarded    *") and "/report/" in line for line in lines)
     assert lines[-1].endswith("unguarded") and "guarded," in lines[-1]
+
+
+# --- found in review ---------------------------------------------------------------------------
+
+
+def _get(path: str, method: str = "GET") -> Any:
+    from django.test import RequestFactory
+
+    request = RequestFactory().generic(method, path)
+    request.user = type("Anonymous", (), {"is_authenticated": False, "pk": None})()
+    return request
+
+
+def test_a_classes_own_head_and_options_handlers_are_rows() -> None:
+    routes_ = found()
+
+    # Django answers OPTIONS itself and sends HEAD to get(), unless the class
+    # has handlers of its own: those are reached without get()'s guard.
+    assert routes_["/per-method/"][0][0] == ("GET",)
+    assert routes_["/own-head-and-options/"] == [
+        (("GET",), "guarded", ("page:read",), ""),
+        (("HEAD", "OPTIONS"), "unguarded", (), ""),
+    ]
+    anonymous = _get("/own-head-and-options/", "OPTIONS")
+    assert OwnHeadAndOptions.as_view()(anonymous).content == b"no decision was made"
+
+
+def test_a_handlers_guard_under_a_replaced_dispatch_is_only_declared() -> None:
+    routes_ = found()
+    note = "dispatch() is replaced, so the handler's guard is not verified"
+
+    assert routes_["/handler-under-own-dispatch/"] == [
+        (("GET",), "declared", ("page:read",), note),
+        (("POST",), "unguarded", (), ""),
+    ]
+    anonymous = _get("/handler-under-own-dispatch/")
+    assert HandlerUnderOwnDispatch.as_view()(anonymous).content == b"no decision was made"
+    # Declared is not verified: strictness refuses it.
+    with pytest.raises(AssertionError, match="handler-under-own-dispatch"):
+        assert_routes_guarded(django_routes(__name__, exempt={"/*": "x"}), strict=True)
+
+
+def test_a_guard_under_a_cache_is_only_declared() -> None:
+    routes_ = found()
+    note = "a caching decorator outside the guard can answer without it"
+
+    assert routes_["/cached-outside/"] == [(("*",), "declared", ("report:read",), note)]
+    assert routes_["/cached-class/"] == [(("GET", "POST"), "declared", ("page:any",), note)]
+    # A cache under the guard is behind the decision, and never_cache is no cache.
+    assert routes_["/cached-inside/"] == [(("*",), "guarded", ("report:read",), "")]
+    assert routes_["/never-cached/"] == [(("*",), "guarded", ("report:read",), "")]
+    assert routes_["/guarded-twice/"] == [(("*",), "guarded", ("report:export", "report:read"), "")]
+
+
+def test_functools_caches_count_as_caches() -> None:
+    import functools
+
+    @authz.require("report:read")
+    def view(request: Any) -> HttpResponse:
+        return HttpResponse("x")
+
+    for cached in (functools.lru_cache(view), functools.cache(view)):
+        assert [mark.status for mark in routes._marks(cached)] == [RouteStatus.DECLARED]
+    assert [mark.status for mark in routes._marks(view)] == [RouteStatus.GUARDED]
+
+
+def test_a_viewsets_own_head_action_is_a_row() -> None:
+    class Heads(AccessGateViewMixin, ViewSet):
+        permission_classes = [AccessGatePermission]
+        access_gate_authorizer = authz
+        access_gate_actions = {"list": "report:list"}
+
+        def list(self, request: Any) -> None: ...
+
+        def peek(self, request: Any) -> None: ...
+
+    usual = list(routes._drf_rows("/h/", "", Heads.as_view({"get": "list"})))
+    own = list(routes._drf_rows("/h/", "", Heads.as_view({"get": "list", "head": "peek"})))
+
+    assert [row.method for row in usual] == ["GET"]
+    assert [row.method for row in own] == ["GET", "HEAD"]
+    assert routes._answer(own[1].marks)[2] == "no action is mapped, so it is always denied"

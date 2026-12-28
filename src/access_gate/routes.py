@@ -118,13 +118,15 @@ class RouteAudit:
     def ok(self, *, strict: bool = False) -> bool:
         """True when no route is unguarded.
 
-        ``strict`` also refuses a route that only declares its check, and an
-        exemption pattern that matched no route.
+        ``strict`` also refuses a route that only declares its check, an
+        exemption pattern that matched no route, and an audit that found no
+        route at all.
         """
 
         if self.unguarded:
             return False
-        return not (strict and (self.declared or self.unused_exemptions))
+        # No routes at all is the wrong application or URLconf, not a clean one.
+        return not (strict and (self.declared or self.unused_exemptions or not self.routes))
 
     def describe(self) -> str:
         """A table of the routes and a line of totals, for a terminal."""
@@ -187,6 +189,8 @@ def assert_routes_guarded(audit: RouteAudit, *, strict: bool = False) -> None:
     if strict:
         failing.extend(audit.declared)
     lines = [f"{len(failing)} route(s) without an AccessGate decision:"]
+    if strict and not audit.routes:
+        lines = ["No route was found: is this the right application or URLconf?"]
     lines.extend(
         f"  {route.status.value}  {','.join(route.methods)} {route.path}  ({route.view})"
         + (f"  {_detail(route)}" if _detail(route) else "")
@@ -252,27 +256,97 @@ def _own_marks(target: object) -> tuple[_Mark, ...]:
     return tuple(mark for mark in found if isinstance(mark, _Mark)) if found else ()
 
 
+_CACHED_NOTE = "a caching decorator outside the guard can answer without it"
+
+
+def _inner(target: object) -> object:
+    """What a wrapper wraps, or None."""
+
+    return (
+        getattr(target, "__wrapped__", None)
+        or getattr(target, "__func__", None)
+        or (target.func if isinstance(target, partial) else None)
+    )
+
+
+def _caches(target: object, helper: bool = False) -> bool:
+    """Whether a wrapper answers from a cache, as far as can be told.
+
+    ``functools.lru_cache`` and ``cache``, and a wrapper that holds a cache
+    object in its closure or in the closure of a helper it calls (Django's
+    ``cache_page``, Flask-Caching's ``cached``). What the wrapper wraps is
+    not looked into: a cache under the guard is behind the decision.
+    """
+
+    if "cache" in type(target).__name__.lower():
+        return True
+    wrapped = _inner(target)
+    for cell in getattr(target, "__closure__", None) or ():
+        try:
+            held = cell.cell_contents
+        except ValueError:
+            continue
+        if held is wrapped:
+            continue
+        if "cache" in type(held).__name__.lower():
+            return True
+        if not helper and getattr(held, "__closure__", None) and _caches(held, True):
+            return True
+    return False
+
+
 def _marks(target: object) -> tuple[_Mark, ...]:
-    """The marks on a callable and on what it wraps."""
+    """The marks on a callable and on what it wraps.
+
+    A mark says that the guard is there, not that it runs first. A guard
+    under a wrapper that answers from a cache is not verified: it counts as
+    a declared check, with a note.
+    """
 
     found: list[_Mark] = []
     seen: set[int] = set()
+    cached = False
     for _ in range(_MAX_DEPTH):
         if target is None or id(target) in seen:
             break
         seen.add(id(target))
+        # A caching wrapper made with functools.wraps carries a copy of the
+        # marks of what it wraps, so its own marks are under the cache too.
+        cached = cached or _caches(target)
         # Only what the object itself carries: a function found on a class
         # through inheritance has its marks in its own __dict__, and a
         # subclass of an exempt view is not exempt.
         for mark in _own_marks(target):
+            if cached and mark.status is RouteStatus.GUARDED:
+                mark = _Mark(RouteStatus.DECLARED, mark.actions, _CACHED_NOTE)
             if mark not in found:
                 found.append(mark)
-        target = (
-            getattr(target, "__wrapped__", None)
-            or getattr(target, "__func__", None)
-            or (target.func if isinstance(target, partial) else None)
-        )
+        target = _inner(target)
     return tuple(found)
+
+
+_FRAMEWORKS = frozenset({"django", "rest_framework", "flask", "starlette", "fastapi"})
+
+
+def _replaced(view_class: type, name: str) -> bool:
+    """Whether a class's ``name`` is the application's own code.
+
+    False when the class has none, or has the framework's, decorated or not
+    (``method_decorator(..., name="dispatch")`` wraps the framework's).
+    """
+
+    target: object = getattr(view_class, name, None)
+    seen: set[int] = set()
+    for _ in range(_MAX_DEPTH):
+        inner = _inner(target)
+        if inner is None or id(inner) in seen:
+            break
+        seen.add(id(inner))
+        target = inner
+    if target is None:
+        return False
+    module = getattr(target, "__module__", None)
+    return not (isinstance(module, str) and module.split(".", 1)[0] in _FRAMEWORKS)
 
 
 def _answer(marks: Iterable[_Mark]) -> tuple[RouteStatus, tuple[str, ...], str]:
@@ -363,13 +437,32 @@ def _class_rows(
     callback: object,
     view_class: type,
     methods: Iterable[str],
+    dispatcher: str = "dispatch",
 ) -> Iterator[_Row]:
-    """A class-based view: what covers every method, then each method's own."""
+    """A class-based view: what covers every method, then each method's own.
+
+    A class that replaces the framework's dispatcher may never call its
+    handlers, so a guard on a handler is then not verified: it counts as a
+    declared check, with a note.
+    """
 
     shared = (*_marks(callback), *_own_marks(view_class))
+    unverified = _replaced(view_class, dispatcher)
     for method in methods:
         handler = getattr(view_class, method.lower(), None)
-        yield _Row(path, method.upper(), _name(view_class), (*shared, *_marks(handler)), name)
+        own = _marks(handler)
+        if unverified:
+            own = tuple(
+                _Mark(
+                    RouteStatus.DECLARED,
+                    mark.actions,
+                    f"{dispatcher}() is replaced, so the handler's guard is not verified",
+                )
+                if mark.status is RouteStatus.GUARDED
+                else mark
+                for mark in own
+            )
+        yield _Row(path, method.upper(), _name(view_class), (*shared, *own), name)
 
 
 # --- Django and Django REST framework ----------------------------------------------------------
@@ -451,12 +544,16 @@ def _handled(view_class: type) -> tuple[str, ...]:
     """The HTTP methods a class-based view has a handler for.
 
     ``OPTIONS`` is left out where the framework answers it, and ``HEAD``
-    where it goes to the ``get`` handler.
+    where it goes to the ``get`` handler. A class's own ``options`` or
+    ``head`` handler is a handler like any other.
     """
 
     names = getattr(view_class, "http_method_names", ())
     methods = [
-        name for name in names if name not in ("options", "head") and hasattr(view_class, name)
+        name
+        for name in names
+        if hasattr(view_class, name)
+        and (name not in ("options", "head") or _replaced(view_class, name))
     ]
     return tuple(methods) or (_ANY_METHOD,)
 
@@ -467,8 +564,13 @@ def _drf_rows(route: str, name: str, callback: Any) -> Iterator[_Row]:
     permissions = initkwargs.get("permission_classes", getattr(cls, "permission_classes", ()))
     actions = getattr(callback, "actions", None)
     # A ViewSet maps each method to an action; a plain view is keyed by method.
+    # DRF sends HEAD to the action of GET unless the routes map it elsewhere.
     keyed = (
-        [(method, action) for method, action in actions.items() if method != "head"]
+        [
+            (method, action)
+            for method, action in actions.items()
+            if not (method == "head" and action == actions.get("get"))
+        ]
         if isinstance(actions, Mapping)
         else [(method, method) for method in _handled(cls)]
     )
@@ -614,7 +716,15 @@ def _flask_rows(app: Any) -> Iterator[_Row]:
         view_class = getattr(view, "view_class", None)
         if isinstance(view_class, type):
             handled = [method for method in methods if hasattr(view_class, method.lower())]
-            yield from _class_rows(rule.rule, endpoint, view, view_class, handled or methods)
+            # The class's own HEAD or OPTIONS handler is a handler like any other.
+            handled += [
+                method
+                for method in ("HEAD", "OPTIONS")
+                if method in (rule.methods or ()) and _replaced(view_class, method.lower())
+            ]
+            yield from _class_rows(
+                rule.rule, endpoint, view, view_class, handled or methods, "dispatch_request"
+            )
             continue
         for method in methods:
             yield _Row(rule.rule, method, _name(view), _marks(view), endpoint)
@@ -690,7 +800,7 @@ def _asgi_route(route: Any, prefix: str) -> Iterator[_Row]:
         # A Starlette HTTPEndpoint: a class with a handler for each method.
         handled = [
             method
-            for method in ("get", "post", "put", "patch", "delete")
+            for method in ("get", "head", "post", "put", "patch", "delete", "options")
             if hasattr(endpoint, method)
         ]
         yield from _class_rows(path, name, None, endpoint, handled or [_ANY_METHOD])

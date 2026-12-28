@@ -65,6 +65,24 @@ def build() -> flask.Flask:
     class Undecorated(Item):
         decorators = []
 
+    class OwnHeadAndOptions(MethodView):
+        @authz.require("own:read")
+        def get(self) -> str:
+            return "x"
+
+        def head(self) -> str:
+            return "no decision was made"
+
+        def options(self) -> str:
+            return "no decision was made"
+
+    class OwnDispatch(Mixed):
+        def dispatch_request(self, **kwargs: object) -> str:
+            return "no decision was made"
+
+    app.add_url_rule("/own", view_func=OwnHeadAndOptions.as_view("own"))
+    app.add_url_rule("/own-dispatch", view_func=OwnDispatch.as_view("own_dispatch"))
+
     app.add_url_rule("/item", view_func=Item.as_view("item"))
     app.add_url_rule("/mixed", view_func=Mixed.as_view("mixed"))
     app.add_url_rule("/undecorated", view_func=Undecorated.as_view("undecorated"))
@@ -140,7 +158,7 @@ def test_the_assertion_names_what_is_open() -> None:
     with pytest.raises(AssertionError) as caught:
         assert_routes_guarded(flask_routes(app))
     message = str(caught.value)
-    assert "4 route(s) without an AccessGate decision" in message
+    assert "6 route(s) without an AccessGate decision" in message
     assert "unguarded  DELETE /mixed" in message
 
     audit = flask_routes(
@@ -150,6 +168,7 @@ def test_the_assertion_names_what_is_open() -> None:
             "/admin/log": "checked in before_request",
             "/mixed": "to be fixed",
             "/undecorated": "to be fixed",
+            "/own*": "to be fixed",
         },
     )
     assert_routes_guarded(audit)
@@ -167,3 +186,33 @@ def test_a_rule_without_a_view_function_is_unguarded() -> None:
 def test_only_a_flask_application_is_taken() -> None:
     with pytest.raises(TypeError, match="Flask application"):
         flask_routes(object())
+
+
+# --- found in review ---------------------------------------------------------------------------
+
+
+def test_a_classes_own_head_and_options_handlers_are_rows() -> None:
+    app = build()
+    routes = found(app)
+
+    # Flask answers HEAD with get() and OPTIONS itself, unless the class has its own.
+    assert sorted(routes["/mixed"])[1][0] == ("GET",)
+    assert sorted(routes["/own"]) == [
+        (("GET",), "guarded", ("own:read",), ""),
+        (("HEAD", "OPTIONS"), "unguarded", (), ""),
+    ]
+    client = app.test_client()
+    assert client.get("/own").status_code == 403
+    assert client.options("/own").data == b"no decision was made"
+    assert client.head("/own").status_code == 200
+
+
+def test_a_handlers_guard_under_a_replaced_dispatch_is_only_declared() -> None:
+    app = build()
+    note = "dispatch_request() is replaced, so the handler's guard is not verified"
+
+    assert sorted(found(app)["/own-dispatch"]) == [
+        (("DELETE",), "unguarded", (), ""),
+        (("GET",), "declared", ("mixed:read",), note),
+    ]
+    assert app.test_client().get("/own-dispatch").data == b"no decision was made"

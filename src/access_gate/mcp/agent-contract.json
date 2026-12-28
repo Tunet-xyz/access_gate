@@ -380,7 +380,7 @@
         {
           "id": "audit_routes",
           "goal": "Find the routes of a Django, Flask, FastAPI or Starlette application that no AccessGate decision guards, and fail a test or a build for them: assert_routes_guarded(flask_routes(app)), or python -m access_gate.routes (recipe audit_routes).",
-          "approval": "none to run the audit in the user's tests; ask before adding @exempt, @checks_inside or an exempt= pattern, because each one records that a route needs no guard, and the audit cannot verify a declared check. The command imports the application, which runs its code"
+          "approval": "none to run the audit in the user's tests; ask before adding @exempt, @checks_inside or an exempt= pattern, because each one records that a route needs no guard, and the audit cannot verify a declared check. A guard under a caching decorator, or on a handler of a class that replaces the framework's dispatcher, is reported as declared with a note: move the guard outside the cache or onto the dispatcher rather than exempting the route. The command imports the application, which runs its code"
         },
         {
           "id": "guard_impersonated_sessions",

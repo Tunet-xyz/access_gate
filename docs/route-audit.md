@@ -98,7 +98,9 @@ guarded when its handler has `require()` (`method_decorator`), when `dispatch`
 has it, or when `require()` is around `as_view()` in the URLconf. A subclass
 that replaces the handler or `dispatch` that carried the guard has no guard,
 and is reported so. Function views are listed with the method `*`: the audit
-does not know which methods they accept.
+does not know which methods they accept. `HEAD` goes to `get()` and Django
+answers `OPTIONS` itself, so neither is a row, unless the class has a `head`
+or `options` handler of its own: that one is a row like any other.
 
 **Django REST framework.** A view whose `permission_classes` hold
 `AccessGatePermission`, alone or combined with `&`. The classes given to
@@ -115,8 +117,9 @@ guarded:
 
 **Flask.** A view with `FlaskAuthorizer.require()`, in the application or a
 blueprint. A `MethodView` is guarded for every method when `require()` is in
-its `decorators`, and otherwise for the methods whose handler has it. Flask's
-own static-file routes are reported as `exempt`.
+its `decorators`, and otherwise for the methods whose handler has it. Its own
+`head` or `options` handler is a row. Flask's own static-file routes are
+reported as `exempt`.
 
 **FastAPI.** A route that depends on `FastAPIAuthorizer.require()`: in its
 parameters, in `dependencies=[...]` of the route, of a router that includes
@@ -124,7 +127,25 @@ it, or of the application, or inside another dependency. Mounted applications
 are followed. A WebSocket route is listed with the method `WEBSOCKET`.
 
 **Starlette.** A plain Starlette endpoint awaits the dependency itself, so
-there is nothing for the audit to see: mark it with `@checks_inside`.
+there is nothing for the audit to see: mark it with `@checks_inside`. An
+`HTTPEndpoint`'s own `head` or `options` handler is a row.
+
+### A guard that is there but may not run
+
+A mark says the guard is on the view, not that it runs first. Two cases are
+reported as `declared`, with a note, instead of `guarded`:
+
+- **A class that replaces the dispatcher** (`dispatch()` in Django and
+  Starlette, `dispatch_request()` in Flask) with code that is not the
+  framework's. It may never call the handler that carries the guard. This
+  includes a base class from another library: the audit cannot tell that its
+  dispatcher calls the handler.
+- **A caching decorator outside the guard**: `cache_page(...)` around a
+  guarded view, `functools.lru_cache`, Flask-Caching's `cached`. A cached
+  response is served to the next caller without a decision. Put the guard
+  outside the cache. A cache is recognised by its name (a wrapper that holds
+  an object whose type has `cache` in its name), so one the audit does not
+  recognise is still reported as `guarded`.
 
 ## What it does not do
 
@@ -165,7 +186,7 @@ the import path.
 
 | Exit status | Meaning |
 | --- | --- |
-| `0` | No route is unguarded (with `--strict`: and none is only declared, and every exemption matched) |
+| `0` | No route is unguarded (with `--strict`: and none is only declared, every exemption matched, and at least one route was found) |
 | `1` | A route is unguarded |
 | `2` | The application could not be loaded, or the arguments are wrong |
 

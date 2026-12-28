@@ -51,9 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision, and `python -m access_gate.routes` fails a build. `@exempt(reason)`
   and `exempt={pattern: reason}` record the routes that are public on purpose,
   `@checks_inside(action)` the handlers that ask for the decision themselves.
-  A route the audit cannot read is reported as unguarded. The adapters'
-  `require()` now marks what it returns so that the audit can see it; nothing
-  else about them changes.
+  A route the audit cannot read is reported as unguarded. A guard that is
+  there but may not run is `declared`, with a note, and not `guarded`: a
+  handler's guard in a class that replaces the framework's dispatcher, and a
+  guard under a caching decorator such as `cache_page`. A class's own `head`
+  or `options` handler is a row of its own, and `strict` refuses an audit
+  that found no route at all. The adapters' `require()` now marks what it
+  returns so that the audit can see it; nothing else about them changes.
 - Policy coverage: `access_gate.testing.policy_coverage(engine, cases)`
   reports every comparison and every `all_of` or `any_of` group of a
   declarative policy that no case made match, or no case made not match, and

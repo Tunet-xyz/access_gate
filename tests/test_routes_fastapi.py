@@ -56,6 +56,18 @@ class Endpoint(HTTPEndpoint):
         return PlainTextResponse("x")
 
 
+class OwnHeadAndOptions(HTTPEndpoint):
+    @checks_inside("endpoint:read")
+    async def get(self, request: Request) -> PlainTextResponse:
+        return PlainTextResponse("x")
+
+    async def head(self, request: Request) -> PlainTextResponse:
+        return PlainTextResponse("no decision was made")
+
+    async def options(self, request: Request) -> PlainTextResponse:
+        return PlainTextResponse("no decision was made")
+
+
 class NotAnApp:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None: ...
 
@@ -244,3 +256,26 @@ def test_a_route_that_cannot_be_read_is_unguarded() -> None:
     ]
     with pytest.raises(TypeError, match="FastAPI or Starlette"):
         fastapi_routes(object())
+
+
+# --- found in review ---------------------------------------------------------------------------
+
+
+def test_an_endpoints_own_head_and_options_handlers_are_rows() -> None:
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    app = Starlette(routes=[Route("/own", OwnHeadAndOptions), Route("/usual", Endpoint)])
+    routes = found(app)
+
+    # Starlette sends HEAD to get() unless the class has a handler for it.
+    assert sorted(routes["/usual"]) == [
+        (("GET",), "declared", ("endpoint:read",)),
+        (("POST",), "unguarded", ()),
+    ]
+    assert sorted(routes["/own"]) == [
+        (("GET",), "declared", ("endpoint:read",)),
+        (("HEAD", "OPTIONS"), "unguarded", ()),
+    ]
+    assert TestClient(app).options("/own").text == "no decision was made"
