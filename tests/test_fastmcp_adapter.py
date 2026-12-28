@@ -1,0 +1,793 @@
+"""The FastMCP middleware, driven through a real FastMCP server and client."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Mapping
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fastmcp")
+
+from fastmcp import Client, FastMCP  # noqa: E402
+from fastmcp.exceptions import MCPError  # noqa: E402
+from fastmcp.server.middleware import MiddlewareContext  # noqa: E402
+
+from access_gate import (  # noqa: E402
+    AuthorizationEngine,
+    AuthorizationRequest,
+    Decision,
+    FunctionPolicy,
+    Resource,
+    Subject,
+)
+from access_gate.adapters.fastmcp import (  # noqa: E402
+    DENIED,
+    MAPPING_FAILED,
+    UNAVAILABLE,
+    AccessGateMiddleware,
+    challenge_data,
+    subject_from_token,
+)
+
+LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+SERVER = "https://mcp.example.com"
+
+
+def token(subject: str = "alice", **claims: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        subject=subject,
+        client_id="agent-1",
+        scopes=["mcp"],
+        claims={"sub": subject, "iss": "https://idp.example.com", "aud": SERVER, **claims},
+    )
+
+
+def house_rules(request: AuthorizationRequest) -> Decision:
+    resource = request.resource
+    assert resource is not None
+    if request.action in LISTS:
+        allowed = True
+    elif resource.kind == "tool":
+        allowed = "admin" not in resource.attributes["tags"] or "admin" in request.subject.roles
+    elif resource.kind == "customer":
+        allowed = resource.identifier == "42" or request.action == "customer:read-any"
+    elif resource.kind == "resource":
+        owner = resource.attributes.get("parameters", {}).get("user_id")
+        allowed = owner in (None, request.subject.identifier)
+    else:
+        allowed = resource.kind == "prompt" and resource.identifier != "internal"
+    return Decision.allow("house rules") if allowed else Decision.deny("house rules")
+
+
+class World:
+    """A FastMCP server behind the middleware, with everything a test looks at."""
+
+    def __init__(
+        self, policy: Callable[[AuthorizationRequest], Decision] = house_rules, **options: Any
+    ):
+        self.audit: list[tuple[AuthorizationRequest, Decision]] = []
+        self.ran: list[str] = []
+        self.token: Any = token(roles=["user"])
+        world = self
+
+        class Sink:
+            def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+                world.audit.append((request, decision))
+
+        self.engine = AuthorizationEngine([FunctionPolicy("house", policy)], audit_sink=Sink())
+        options.setdefault("subject_resolver", subject_from_token(roles=lambda c: c["roles"]))
+        options.setdefault(
+            "objects",
+            {"get_customer": lambda a: ("customer:read", Resource("customer", a["id"]))},
+        )
+        self.middleware = AccessGateMiddleware(
+            options.pop("decider", self.engine), get_token=lambda: self.token, **options
+        )
+        self.mcp = mcp = FastMCP("demo", middleware=[self.middleware])
+
+        @mcp.tool(tags={"admin"})
+        def wipe() -> str:
+            world.ran.append("wipe")
+            return "wiped"
+
+        @mcp.tool(annotations={"readOnlyHint": True})
+        def get_customer(id: str) -> str:
+            world.ran.append(f"get_customer {id}")
+            return f"customer {id}"
+
+        @mcp.tool
+        def copy_customer(source: str, target: str) -> str:
+            world.ran.append("copy_customer")
+            return "copied"
+
+        @mcp.resource("docs://readme")
+        def readme() -> str:
+            return "hi"
+
+        @mcp.resource("users://{user_id}/profile")
+        def profile(user_id: str) -> str:
+            world.ran.append(f"profile {user_id}")
+            return user_id
+
+        @mcp.prompt
+        def greet(name: str) -> str:
+            return f"hi {name}"
+
+        @mcp.prompt
+        def internal() -> str:
+            return "secret"
+
+    def do(self, call: Callable[[Client], Any]) -> Any:
+        async def main() -> Any:
+            async with Client(self.mcp) as client:
+                return await call(client)
+
+        return asyncio.run(main())
+
+    def refused(self, call: Callable[[Client], Any]) -> MCPError:
+        with pytest.raises(MCPError) as caught:
+            self.do(call)
+        return caught.value
+
+    def trail(self, *, lists: bool = True) -> list[tuple[str, str, str, str | None, bool]]:
+        # The MCP client lists the tools after a call that succeeded, to check
+        # the result against the tool's output schema.
+        return [
+            (
+                request.subject.identifier,
+                request.action,
+                request.resource.kind,
+                request.resource.identifier,
+                decision.allowed,
+            )
+            for request, decision in self.audit
+            if request.resource is not None and (lists or request.action not in LISTS)
+        ]
+
+
+# --- tool calls ------------------------------------------------------------------------------
+
+
+def test_a_call_is_decided_for_the_tool_and_for_the_object_it_touches() -> None:
+    world = World()
+
+    result = world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    assert result.content[0].text == "customer 42"
+    assert world.ran == ["get_customer 42"]
+    assert world.trail(lists=False) == [
+        ("alice", "tools/call", "tool", "get_customer", True),
+        ("alice", "customer:read", "customer", "42", True),
+    ]
+
+
+def test_a_denied_object_refuses_the_call_before_the_tool_runs() -> None:
+    world = World()
+
+    error = world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "7"}))
+
+    assert (error.error.code, error.error.message, error.error.data) == (
+        DENIED,
+        "Access denied.",
+        None,
+    )
+    assert world.ran == []
+    assert world.trail()[-1] == ("alice", "customer:read", "customer", "7", False)
+
+
+def test_a_denied_tool_and_a_tool_that_does_not_exist_look_the_same() -> None:
+    world = World()
+
+    denied = world.refused(lambda c: c.call_tool_mcp("wipe", {}))
+    missing = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {}))
+
+    assert (denied.error.code, denied.error.message) == (missing.error.code, missing.error.message)
+    assert denied.error.code == DENIED
+    assert world.ran == []
+    assert world.trail() == [
+        ("alice", "tools/call", "tool", "wipe", False),
+        ("alice", "tools/call", "tool", "no_such_tool", False),
+    ]
+    assert world.audit[-1][1].policy == "access_gate.fastmcp"
+
+
+def test_roles_from_the_token_and_the_tools_tags_reach_the_policy() -> None:
+    world = World()
+    world.token = token(roles=["admin"])
+
+    assert world.do(lambda c: c.call_tool_mcp("wipe", {})).content[0].text == "wiped"
+    request = world.audit[0][0]
+    assert request.subject.roles == frozenset({"admin"})
+    assert dict(request.subject.attributes) == {
+        "type": "identity",
+        "issuer": "https://idp.example.com",
+    }
+    assert request.resource.attributes["tags"] == ("admin",)
+    assert dict(request.context) == {
+        "method": "tools/call",
+        "agent": "agent-1",
+        "scopes": ("mcp",),
+    }
+
+
+def test_a_tools_annotations_reach_the_policy() -> None:
+    world = World()
+
+    world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    tool = world.audit[0][0].resource
+    assert tool.attributes["annotations"]["readOnlyHint"] is True
+    assert tool.attributes["name"] == "get_customer"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{}, {"id": {"nested": 1}}, {"id": 42}],
+)
+def test_a_mapping_that_cannot_be_evaluated_refuses_the_call(
+    arguments: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    world = World()
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        error = world.refused(lambda c: c.call_tool_mcp("get_customer", arguments))
+
+    assert error.error.code == MAPPING_FAILED
+    assert "get_customer" in error.error.message
+    assert world.ran == []
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        lambda a: None,
+        lambda a: [],
+        lambda a: "customer",
+        lambda a: ("customer:read", "42"),
+        lambda a: ("", Resource("customer", "42")),
+        lambda a: [("customer:read", Resource("customer", "42"))] * 17,
+        lambda a: a.update(id="42"),  # the arguments are read-only
+    ],
+)
+def test_a_mapping_must_return_actions_and_resources(mapping: Any) -> None:
+    world = World(objects={"get_customer": mapping})
+
+    with pytest.raises(MCPError) as caught, _quiet():
+        world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    assert caught.value.error.code == MAPPING_FAILED
+    assert world.ran == []
+
+
+def test_every_object_a_call_touches_must_be_allowed() -> None:
+    world = World(
+        objects={
+            "copy_customer": lambda a: [
+                ("customer:read", Resource("customer", a["source"])),
+                ("customer:write", Resource("customer", a["target"])),
+            ]
+        }
+    )
+
+    world.refused(lambda c: c.call_tool_mcp("copy_customer", {"source": "42", "target": "7"}))
+    assert world.ran == []
+    assert world.trail()[-2:] == [
+        ("alice", "customer:read", "customer", "42", True),
+        ("alice", "customer:write", "customer", "7", False),
+    ]
+    world.do(lambda c: c.call_tool_mcp("copy_customer", {"source": "42", "target": "42"}))
+    assert world.ran == ["copy_customer"]
+
+
+def test_a_tool_without_a_mapping_is_decided_as_the_tool_alone() -> None:
+    world = World(objects=None)
+
+    world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "7"}))
+
+    assert world.trail(lists=False) == [("alice", "tools/call", "tool", "get_customer", True)]
+
+
+# --- lists -----------------------------------------------------------------------------------
+
+
+def test_lists_are_decided_and_then_show_only_what_the_caller_may_use() -> None:
+    world = World()
+
+    tools = world.do(lambda c: c.list_tools())
+    resources = world.do(lambda c: c.list_resources())
+    templates = world.do(lambda c: c.list_resource_templates())
+    prompts = world.do(lambda c: c.list_prompts())
+
+    assert sorted(tool.name for tool in tools) == ["copy_customer", "get_customer"]
+    assert [str(resource.uri) for resource in resources] == ["docs://readme"]
+    assert [template.uri_template for template in templates] == ["users://{user_id}/profile"]
+    assert [prompt.name for prompt in prompts] == ["greet"]
+    # One audited decision for each list; the entries are checked without an audit record.
+    assert world.trail() == [("alice", method, "mcp_server", SERVER, True) for method in LISTS]
+
+    world.token = token(roles=["admin"])
+    assert "wipe" in [tool.name for tool in world.do(lambda c: c.list_tools())]
+
+
+def test_a_denied_list_is_refused_whole() -> None:
+    def no_lists(request: AuthorizationRequest) -> Decision:
+        if request.action in LISTS:
+            return Decision.deny("no lists")
+        return house_rules(request)
+
+    world = World(no_lists)
+
+    for call in (
+        lambda c: c.list_tools(),
+        lambda c: c.list_resources(),
+        lambda c: c.list_resource_templates(),
+        lambda c: c.list_prompts(),
+    ):
+        assert world.refused(call).error.code == DENIED
+    # A call is still decided on its own, and the tool runs. The MCP client
+    # then lists the tools to check the result, and reports that refusal: let
+    # a caller who may call tools list them.
+    assert (
+        world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "42"})).error.code == DENIED
+    )
+    assert world.ran == ["get_customer 42"]
+
+
+def test_an_entry_that_cannot_be_checked_is_left_out(caplog: pytest.LogCaptureFixture) -> None:
+    world = World()
+    real = world.engine.permitted_actions
+
+    def flaky(subject: Subject, actions: Any, resource: Any = None, **options: Any) -> Any:
+        if resource.identifier == "get_customer":
+            raise RuntimeError("down")
+        return real(subject, actions, resource, **options)
+
+    world.middleware._decider = SimpleNamespace(  # type: ignore[assignment]
+        decide=world.engine.decide, permitted_actions=flaky
+    )
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        tools = world.do(lambda c: c.list_tools())
+
+    assert [tool.name for tool in tools] == ["copy_customer"]
+
+
+# --- resources and prompts -------------------------------------------------------------------
+
+
+def test_a_resource_read_is_decided_with_what_the_uri_resolves_to() -> None:
+    world = World()
+
+    world.do(lambda c: c.read_resource("docs://readme"))
+    world.do(lambda c: c.read_resource("users://alice/profile"))
+
+    readme, profile = (request.resource for request, _ in world.audit)
+    assert (readme.kind, readme.identifier, readme.attributes["name"]) == (
+        "resource",
+        "docs://readme",
+        "readme",
+    )
+    assert "uri_template" not in readme.attributes
+    assert profile.identifier == "users://alice/profile"
+    assert profile.attributes["uri_template"] == "users://{user_id}/profile"
+    assert dict(profile.attributes["parameters"]) == {"user_id": "alice"}
+
+
+def test_another_users_resource_is_refused_however_the_uri_is_written() -> None:
+    world = World()
+
+    for uri in ("users://bob/profile", "users://b%6Fb/profile"):
+        assert world.refused(lambda c, uri=uri: c.read_resource(uri)).error.code == DENIED
+    assert world.ran == []
+    # The policy saw the decoded parameter both times.
+    assert [dict(r.resource.attributes["parameters"]) for r, _ in world.audit] == [
+        {"user_id": "bob"},
+        {"user_id": "bob"},
+    ]
+    # And an encoded spelling of the caller's own is the caller's own.
+    world.do(lambda c: c.read_resource("users://al%69ce/profile"))
+    assert world.ran == ["profile alice"]
+
+
+def test_a_resource_that_does_not_exist_is_denied_like_one_that_is_not_allowed() -> None:
+    world = World()
+
+    missing = world.refused(lambda c: c.read_resource("docs://no-such"))
+
+    assert missing.error.code == DENIED
+    assert world.trail() == [("alice", "resources/read", "resource", "docs://no-such", False)]
+
+
+def test_prompts_are_decided_by_name() -> None:
+    world = World()
+
+    assert world.do(lambda c: c.get_prompt("greet", {"name": "a"})).messages
+    assert world.refused(lambda c: c.get_prompt("internal")).error.code == DENIED
+    assert world.refused(lambda c: c.get_prompt("no_such_prompt")).error.code == DENIED
+    assert world.trail() == [
+        ("alice", "prompts/get", "prompt", "greet", True),
+        ("alice", "prompts/get", "prompt", "internal", False),
+        ("alice", "prompts/get", "prompt", "no_such_prompt", False),
+    ]
+
+
+# --- who is asking ---------------------------------------------------------------------------
+
+
+def test_without_a_token_nothing_is_allowed_and_the_refusal_is_audited() -> None:
+    world = World()
+    world.token = None
+
+    for call in (
+        lambda c: c.list_tools(),
+        lambda c: c.call_tool_mcp("get_customer", {"id": "42"}),
+        lambda c: c.read_resource("docs://readme"),
+        lambda c: c.get_prompt("greet", {"name": "a"}),
+    ):
+        assert world.refused(call).error.code == DENIED
+    assert world.ran == []
+    assert len(world.audit) == 4
+    request, decision = world.audit[1]
+    assert (request.subject.identifier, request.subject.authenticated) == ("", False)
+    assert (request.action, request.resource.kind, request.resource.identifier) == (
+        "tools/call",
+        "mcp_server",
+        "demo",
+    )
+    assert not decision.allowed and decision.policy == "access_gate.fastmcp"
+
+
+def test_a_resolver_can_name_the_local_user_of_a_server_without_tokens() -> None:
+    async def local(access_token: Any) -> Subject | None:
+        return Subject("local-user") if access_token is None else None
+
+    world = World(subject_resolver=local)
+    world.token = None
+
+    assert (
+        world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"})).content[0].text
+        == "customer 42"
+    )
+    assert dict(world.audit[0][0].context) == {"method": "tools/call"}
+    world.token = token()
+    assert (
+        world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "42"})).error.code == DENIED
+    )
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [
+        lambda access_token: 1 / 0,
+        lambda access_token: "alice",
+        lambda access_token: {"sub": "alice"},
+    ],
+)
+def test_a_resolver_that_fails_refuses_as_unavailable(
+    resolver: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = World(subject_resolver=resolver)
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        error = world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    assert (error.error.code, error.error.message) == (UNAVAILABLE, "Authorization is unavailable.")
+    assert world.ran == []
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("policy store is down"), True, None])
+def test_an_engine_that_fails_refuses_as_unavailable(
+    answer: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    def decide(request: AuthorizationRequest) -> Any:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    world = World(
+        decider=SimpleNamespace(decide=decide, permitted_actions=lambda *a, **k: frozenset())
+    )
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        for call in (
+            lambda c: c.call_tool_mcp("get_customer", {"id": "42"}),
+            lambda c: c.list_tools(),
+            lambda c: c.read_resource("docs://readme"),
+        ):
+            assert world.refused(call).error.code == UNAVAILABLE
+    assert world.ran == []
+
+
+def test_the_context_resolver_adds_facts_and_a_broken_one_refuses(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def tenant(context: Mapping[str, object], access_token: Any) -> Mapping[str, object]:
+        return {**context, "tenant": access_token.claims["tenant"]}
+
+    world = World(context_resolver=tenant)
+    world.token = token(roles=["user"], tenant="t1")
+    world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+    assert world.audit[0][0].context["tenant"] == "t1"
+    assert world.audit[1][0].context["tenant"] == "t1"
+
+    broken = World(context_resolver=lambda context, access_token: "nope")
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        assert broken.refused(lambda c: c.list_tools()).error.code == UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("options", "claims", "expected"),
+    [
+        ({"server_id": "urn:configured"}, {"aud": SERVER}, "urn:configured"),
+        ({}, {"aud": SERVER}, SERVER),
+        ({}, {"aud": [SERVER]}, SERVER),
+        ({}, {"aud": [SERVER, "https://other.example.com"]}, "demo"),
+        ({}, {"aud": 7}, "demo"),
+    ],
+)
+def test_the_server_is_named_by_configuration_then_audience_then_its_name(
+    options: dict[str, Any], claims: dict[str, Any], expected: str
+) -> None:
+    world = World(**options)
+    world.token = token(roles=["user"], **claims)
+
+    world.do(lambda c: c.list_tools())
+
+    assert world.audit[0][0].resource.identifier == expected
+
+
+# --- what a denial says ----------------------------------------------------------------------
+
+
+def step_up(request: AuthorizationRequest) -> Decision:
+    return Decision.deny(
+        "Sign in again.",
+        metadata={
+            "assurance_failure": "authentication_too_old",
+            "challenge": {"action": "step_up", "max_age": 300, "methods": ["otp"]},
+        },
+    )
+
+
+def test_a_denial_says_nothing_unless_denial_data_is_set() -> None:
+    silent = World(step_up)
+    assert silent.refused(lambda c: c.list_tools()).error.data is None
+
+    world = World(step_up, denial_data=challenge_data)
+    data = world.refused(lambda c: c.list_tools()).error.data
+    assert data is not None and "challenge" in data
+    assert "house" not in str(data)
+
+    assert data == {
+        "error": "step_up_required",
+        "challenge": {
+            "action": "step_up",
+            "reason": "authentication_too_old",
+            "methods": ["otp"],
+            "max_age": 300,
+        },
+    }
+
+    plain = World(denial_data=challenge_data)
+    assert plain.refused(lambda c: c.call_tool_mcp("wipe", {})).error.data is None
+
+
+@pytest.mark.parametrize("denial_data", [lambda decision: 1 / 0, lambda decision: "text"])
+def test_a_failing_denial_data_still_denies(
+    denial_data: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = World(denial_data=denial_data)
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        error = world.refused(lambda c: c.call_tool_mcp("wipe", {}))
+
+    assert (error.error.code, error.error.data) == (DENIED, None)
+
+
+# --- every other request ---------------------------------------------------------------------
+
+
+def passed(world: World, **context: Any) -> bool:
+    reached: list[bool] = []
+
+    async def call_next(request: Any) -> str:
+        reached.append(True)
+        return "ok"
+
+    context.setdefault("message", {})
+    asyncio.run(world.middleware.on_request(MiddlewareContext(**context), call_next))
+    return bool(reached)
+
+
+def test_the_handshake_and_the_servers_own_requests_are_not_decided() -> None:
+    world = World()
+    world.token = None
+
+    for method in ("initialize", "ping", "server/discover"):
+        assert passed(world, method=method)
+    assert passed(world, method="sampling/createMessage", source="server")
+    # The methods with a hook of their own are decided there, not twice.
+    assert passed(world, method="tools/call")
+    assert world.audit == []
+
+
+def test_any_other_request_is_an_action_on_the_server_and_denied_by_default() -> None:
+    def may_set_log_level(request: AuthorizationRequest) -> Decision:
+        if request.action == "logging/setLevel":
+            return Decision.allow("ok")
+        return Decision.deny("not listed")
+
+    world = World(may_set_log_level)
+
+    assert passed(world, method="logging/setLevel")
+    for method in ("tasks/cancel", "resources/subscribe", "something/new"):
+        with pytest.raises(MCPError) as caught:
+            passed(world, method=method)
+        assert caught.value.error.code == DENIED
+    with pytest.raises(MCPError):
+        passed(world, method=None)
+    assert world.trail() == [
+        ("alice", "logging/setLevel", "mcp_server", SERVER, True),
+        ("alice", "tasks/cancel", "mcp_server", SERVER, False),
+        ("alice", "resources/subscribe", "mcp_server", SERVER, False),
+        ("alice", "something/new", "mcp_server", SERVER, False),
+    ]
+
+
+def test_a_completion_is_decided_for_the_prompt_or_resource_it_completes() -> None:
+    world = World()
+
+    assert passed(
+        world,
+        method="completion/complete",
+        message={"ref": {"type": "ref/prompt", "name": "greet"}},
+    )
+    reference = SimpleNamespace(ref=SimpleNamespace(type="ref/resource", uri="docs://readme"))
+    assert passed(world, method="completion/complete", message=reference)
+    with pytest.raises(MCPError):
+        passed(
+            world,
+            method="completion/complete",
+            message={"ref": {"type": "ref/prompt", "name": "internal"}},
+        )
+    assert world.trail() == [
+        ("alice", "completion/complete", "prompt", "greet", True),
+        ("alice", "completion/complete", "resource", "docs://readme", True),
+        ("alice", "completion/complete", "prompt", "internal", False),
+    ]
+
+
+# --- when something underneath fails ---------------------------------------------------------
+
+
+def test_a_refusal_is_answered_even_where_it_cannot_be_audited(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing(request: AuthorizationRequest, decision: Decision) -> Decision:
+        raise RuntimeError("audit store is down")
+
+    for extra in ({}, {"record_denial": failing}):
+        world = World()
+        world.middleware._decider = SimpleNamespace(  # type: ignore[assignment]
+            decide=world.engine.decide,
+            permitted_actions=world.engine.permitted_actions,
+            **extra,
+        )
+        with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+            assert world.refused(lambda c: c.call_tool_mcp("no_such_tool", {})).error.code == DENIED
+            world.token = None
+            assert world.refused(lambda c: c.list_tools()).error.code == DENIED
+
+
+def test_a_request_the_server_cannot_resolve_is_denied(caplog: pytest.LogCaptureFixture) -> None:
+    world = World()
+
+    async def call_next(context: Any) -> str:
+        raise AssertionError("the tool must not run")
+
+    # No server behind the request: nothing can be looked up, so nothing is allowed.
+    orphan = MiddlewareContext(
+        message=SimpleNamespace(name="get_customer", arguments={"id": "42"}), method="tools/call"
+    )
+    with pytest.raises(MCPError) as caught:
+        asyncio.run(world.middleware.on_call_tool(orphan, call_next))
+    assert caught.value.error.code == DENIED
+
+    class Broken:
+        name = "broken"
+
+        async def get_tool(self, name: str) -> Any:
+            raise RuntimeError("provider is down")
+
+    failing = MiddlewareContext(
+        message=SimpleNamespace(name="get_customer", arguments={}),
+        method="tools/call",
+        fastmcp_context=SimpleNamespace(fastmcp=Broken()),  # type: ignore[arg-type]
+    )
+    with pytest.raises(MCPError) as caught:
+        asyncio.run(world.middleware.on_call_tool(failing, call_next))
+    assert caught.value.error.code == DENIED
+    assert [row[1:] for row in world.trail()] == [("tools/call", "tool", "get_customer", False)] * 2
+
+
+# --- the token reader and the constructor ----------------------------------------------------
+
+
+def test_subject_from_token_reads_the_subject_and_no_role_by_default() -> None:
+    resolve = subject_from_token()
+
+    subject = resolve(token(roles=["admin"]))
+    assert isinstance(subject, Subject)
+    assert (subject.identifier, subject.roles, subject.authenticated) == (
+        "alice",
+        frozenset(),
+        True,
+    )
+    assert resolve(None) is None
+    assert resolve(SimpleNamespace(subject=None, claims={})) is None
+    assert resolve(SimpleNamespace(subject=None, claims={"sub": 7})) is None
+    assert resolve(SimpleNamespace(subject=None, claims=None)) is None
+    by_claim = resolve(SimpleNamespace(subject=None, claims={"sub": "carol"}))
+    assert isinstance(by_claim, Subject) and by_claim.identifier == "carol"
+    assert dict(by_claim.attributes) == {"type": "identity"}
+
+
+def test_subject_from_token_takes_roles_only_from_where_you_say() -> None:
+    resolve = subject_from_token(roles=lambda claims: claims["realm_access"]["roles"])
+
+    nested = resolve(token(realm_access={"roles": ["admin", "user"]}))
+    assert isinstance(nested, Subject) and nested.roles == frozenset({"admin", "user"})
+    single = subject_from_token(roles=lambda claims: claims["role"])(token(role="admin"))
+    assert isinstance(single, Subject) and single.roles == frozenset({"admin"})
+    # No claim, or something that is not a list of names: no subject, so no access.
+    assert resolve(token()) is None
+    assert resolve(token(realm_access={"roles": [1]})) is None
+    assert resolve(token(realm_access={"roles": [""]})) is None
+    assert resolve(token(realm_access={"roles": 5})) is None
+    with pytest.raises(TypeError):
+        subject_from_token(roles="roles")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"decider": object()},
+        {"decider": SimpleNamespace(decide=lambda request: None)},
+        {"subject_resolver": "alice"},
+        {"objects": {"get_customer": "customer"}},
+        {"objects": [("get_customer", len)]},
+        {"server_id": ""},
+        {"server_id": 5},
+        {"context_resolver": {}},
+        {"denial_data": "challenge"},
+        {"get_token": None},
+    ],
+)
+def test_the_middleware_refuses_an_unusable_configuration(options: dict[str, Any]) -> None:
+    engine = AuthorizationEngine([FunctionPolicy("house", house_rules)])
+    settings: dict[str, Any] = {"decider": engine, "subject_resolver": subject_from_token()}
+    settings.update(options)
+
+    with pytest.raises(TypeError):
+        AccessGateMiddleware(settings.pop("decider"), **settings)
+
+
+def test_a_subject_resolver_is_required() -> None:
+    engine = AuthorizationEngine([FunctionPolicy("house", house_rules)])
+
+    with pytest.raises(TypeError):
+        AccessGateMiddleware(engine)  # type: ignore[call-arg]
+
+
+class _quiet:
+    """Keep an expected error out of the test log."""
+
+    def __enter__(self) -> None:
+        logging.getLogger("access_gate.fastmcp").disabled = True
+
+    def __exit__(self, *exc: object) -> None:
+        logging.getLogger("access_gate.fastmcp").disabled = False

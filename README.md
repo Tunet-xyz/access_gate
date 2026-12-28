@@ -88,7 +88,7 @@ pip install AccessGate
 For a framework adapter, install its extra:
 
 ```bash
-pip install "AccessGate[django]"     # or [drf], [fastapi], [flask]
+pip install "AccessGate[django]"     # or [drf], [fastapi], [flask], [fastmcp]
 ```
 
 The package root remains framework-neutral. A framework integration is
@@ -428,6 +428,11 @@ without policy evaluation through the same audit path.
   grant a deny rule always overrides.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
+- [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md) (new after 1.2):
+  `access_gate.adapters.fastmcp` decides every tool call, resource read,
+  prompt and list of a FastMCP server, maps a tool to the object a call
+  touches, and leaves what a caller may not use out of the lists. A request
+  without a subject is denied, over stdio too.
 - [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md) (new after 1.2):
   `access_gate.authzen` answers OpenID AuthZEN Authorization API 1.0 requests,
   so an API gateway or another service can ask the engine over HTTP. Callers

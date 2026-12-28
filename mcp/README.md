@@ -119,6 +119,7 @@ from working code:
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
 | `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
 | `time_based_rules` | `time_facts()` in the context: office hours and a grant that expires, with policies that read no clock |
+| `fastmcp_tool_authorization` | `AccessGateMiddleware` for FastMCP: decide every tool call, read, prompt and list, and the object a call touches |
 | `authzen_decision_point` | `AuthZENDecisionPoint`: answer OpenID AuthZEN evaluation requests with the engine, from an authenticated caller only |
 | `show_permitted_actions` | `engine.permitted_actions()`: which controls to show, unaudited, with the audited check at the attempt |
 | `lint_policy_set` | `lint_policies()`: mistakes that hold for every request, and keeping a set clean in a test |

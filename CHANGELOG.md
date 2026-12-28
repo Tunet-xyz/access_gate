@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `access_gate.adapters.fastmcp` (`AccessGate[fastmcp]`, Python 3.11 or
+  later): `AccessGateMiddleware` decides every request of a FastMCP server.
+  A tool call, a resource read, a prompt and each list are audited decisions
+  made before the server acts; `objects` maps a tool to the object a call
+  touches, which is decided as well; lists leave out what the caller may not
+  use. `subject_resolver` is required and `subject_from_token()` reads no
+  role unless told where the token keeps them. A request without a subject is
+  denied, over stdio too; a name the server does not have is denied like one
+  that is not allowed; a failure to decide refuses. The names and error codes
+  follow the default mapping of the AuthZEN working group's binding for MCP;
+  it is not an implementation of that binding. Tested with FastMCP 4.2.11
+  and its in-memory client only. See `docs/fastmcp.md`.
 - `access_gate.authzen`: an OpenID AuthZEN Authorization API 1.0 decision
   point over an engine or a `ManagedPolicySet`. `AuthZENDecisionPoint` answers
   Access Evaluation and Access Evaluations requests (with
