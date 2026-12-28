@@ -1396,3 +1396,145 @@ def test_only_one_report_format_can_be_asked_for(tmp_path: Path) -> None:
 
     assert run("lint", policies, "--json", "--sarif").status == 2
     assert run("test", "--policies", policies, "--cases", cases, "--json", "--junit").status == 2
+
+
+# --- prove ---------------------------------------------------------------------------------
+
+_ROLES = AttributeRef(AttributeSource.SUBJECT, "roles")
+ADMINS = AttributePolicy(_ROLES.contains("admin"), actions={"document.delete"}, name="admins")
+WALL = AttributePolicy(
+    AttributeRef(AttributeSource.SUBJECT, "attributes.tenant").not_equals(
+        AttributeRef(AttributeSource.RESOURCE, "attributes.tenant")
+    ),
+    match_effect=Effect.DENY,
+    name="tenant wall",
+)
+
+
+def _not_admin() -> dict[str, object]:
+    return {"type": "not", "condition": _ROLES.contains("admin").to_dict()}
+
+
+def invariants_file(tmp_path: Path, *invariants: dict[str, object], name: str = "inv.json") -> Path:
+    return write(
+        tmp_path / name,
+        {
+            "$schema": "for editors",
+            "schema_version": "access_gate.invariants.v1",
+            "invariants": list(invariants),
+        },
+    )
+
+
+ONLY_ADMINS: dict[str, object] = {
+    "name": "only admins delete",
+    "actions": ["document.delete"],
+    "when": _not_admin(),
+    "expect": "deny",
+}
+
+
+def test_prove_reports_each_invariant_and_exits_with_zero_when_all_are_proved(
+    tmp_path: Path,
+) -> None:
+    policies = set_file(tmp_path, ADMINS, WALL)
+    result = run("prove", "--invariants", invariants_file(tmp_path, ONLY_ADMINS), policies)
+
+    assert (result.status, result.err) == (0, "")
+    first, assumed, summary = result.out.splitlines()
+    assert first.startswith("'only admins delete': proved for every request (")
+    assert assumed.startswith("  assuming: Attributes that are compared with each other")
+    assert summary == "1 invariant(s) over 2 policy(ies): 1 proved, 0 violated, 0 unknown"
+
+
+def test_prove_prints_the_request_that_breaks_an_invariant_and_exits_with_one(
+    tmp_path: Path,
+) -> None:
+    always = {
+        "name": "admins always delete",
+        "actions": ["document.delete"],
+        "when": _ROLES.contains("admin").to_dict(),
+        "expect": "allow",
+    }
+    invariants = invariants_file(tmp_path, ONLY_ADMINS, always)
+    result = run("prove", "--invariants", invariants, set_file(tmp_path, ADMINS, WALL))
+
+    assert result.status == 1
+    assert "'admins always delete': VIOLATED by this request:" in result.out
+    assert "  decided deny by 'tenant wall'; the invariant expects allow." in result.out
+    assert result.out.splitlines()[-1].endswith("1 proved, 1 violated, 0 unknown")
+
+    as_json = run(
+        "prove", "--json", "--invariants", invariants, set_file(tmp_path, ADMINS, WALL)
+    )
+    document = json.loads(as_json.out)
+    assert as_json.status == 1 and document["ok"] is False and document["policies"] == 2
+    proved, violated = document["results"]
+    assert (proved["status"], violated["status"]) == ("proved", "violated")
+    assert violated["counterexample"]["subject"]["roles"] == ["admin"]
+    assert violated["decision"]["policy"] == "tenant wall"
+
+
+def test_prove_fails_for_what_it_cannot_prove_unless_told_otherwise(tmp_path: Path) -> None:
+    groups = AttributePolicy(
+        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").contains("staff"),
+        actions={"document.read"},
+        name="staff read",
+    )
+    invariant = {"name": "reading needs a group", "actions": ["document.read"], "expect": "deny",
+                 "when": {"type": "not", "condition": groups.condition.to_dict()}}  # fmt: skip
+    arguments = ("--invariants", invariants_file(tmp_path, invariant), set_file(tmp_path, groups))
+
+    unknown = run("prove", *arguments)
+    assert unknown.status == 1
+    assert "'reading needs a group': unknown: no request that breaks it was found" in unknown.out
+    assert "reads subject.attributes.groups as a collection." in unknown.out
+    assert run("prove", "--allow-unknown", *arguments).status == 0
+
+    only_admins = invariants_file(tmp_path, ONLY_ADMINS)
+    policies = set_file(tmp_path, ADMINS, WALL)
+    small = run("prove", "--max-requests", "3", "--invariants", only_admins, policies)
+    assert small.status == 1 and "more than the limit of 3" in small.out
+
+
+def test_prove_says_when_an_invariant_applies_to_nothing(tmp_path: Path) -> None:
+    typo = {**ONLY_ADMINS, "name": "typo", "when": {
+        "type": "comparison", "operator": "eq",
+        "left": {"source": "subject", "path": "role"}, "right": {"value": "x"}}}  # fmt: skip
+    arguments = ("--invariants", invariants_file(tmp_path, typo), set_file(tmp_path, ADMINS))
+
+    result = run("prove", *arguments)
+    assert result.status == 0
+    assert "'typo': proved, but it applies to no request at all" in result.out
+    assert run("prove", "--strict", *arguments).status == 1
+
+
+def test_prove_refuses_a_bad_invariants_file_and_proves_nothing_of_part_of_a_set(
+    tmp_path: Path,
+) -> None:
+    policies = set_file(tmp_path, ADMINS)
+    wrong = write(tmp_path / "wrong.json", {"schema_version": "x", "invariants": []})
+    unnamed = invariants_file(tmp_path, {"expect": "deny"}, name="unnamed.json")
+
+    for path, message in ((wrong, "schema_version must be"), (unnamed, "index 0: an invariant")):
+        result = run("prove", "--invariants", path, policies)
+        assert (result.status, result.out) == (2, "") and message in result.err
+    missing = run(
+        "prove", "--invariants", invariants_file(tmp_path, ONLY_ADMINS), policies, tmp_path / "no"
+    )
+    assert missing.status != 0 and missing.out == ""
+    assert run("prove", policies).status == 2
+    assert "accessgate prove" in run("prove", "--help").out
+
+
+def test_lint_knows_the_built_in_operators_of_a_policy_loaded_from_a_file(tmp_path: Path) -> None:
+    # A loaded policy has an operator registry of its own; neq, in, gt and the
+    # others were taken for custom operators there and nothing was concluded.
+    status = AttributeRef(AttributeSource.SUBJECT, "attributes.status")
+    never = AttributePolicy(
+        AllOf(status.not_equals("active"), status.equals("active")), name="never"
+    )
+    result = run("lint", "--ignore", "grants-every-action", policy_file(tmp_path, never))
+
+    assert result.status == 1
+    assert "contradiction" in result.out and "condition-never-matches" in result.out

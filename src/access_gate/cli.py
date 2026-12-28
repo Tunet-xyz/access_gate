@@ -46,6 +46,14 @@ from .integrity import (
     policy_fingerprint,
     policy_set_fingerprint,
 )
+from .proofs import (
+    DEFAULT_MAX_REQUESTS,
+    UNKNOWN,
+    VIOLATED,
+    InvariantError,
+    invariants_from_dict,
+    prove,
+)
 from .testing import PolicyCase, compare_policy_sets, policy_coverage, run_policy_cases
 from .types import AuthorizationRequest, Resource, Subject
 
@@ -636,6 +644,67 @@ def _lint(args: argparse.Namespace, streams: _Streams) -> int:
     return EXIT_FAILED if failed else EXIT_OK
 
 
+def _prove(args: argparse.Namespace, streams: _Streams) -> int:
+    shown = _display(args.invariants)
+    document = _parse_json(args.invariants, _read_text(args.invariants, streams))
+    if isinstance(document, dict):
+        # "$schema" is for editors and is not read.
+        document = {key: value for key, value in document.items() if key != "$schema"}
+    try:
+        invariants = invariants_from_dict(document)
+    except InvariantError as error:
+        raise _Exit(EXIT_USAGE, f"{shown}: {error}") from None
+    loaded, problems = _load_policy_files(args.files, streams)
+    if problems:
+        # Proving something of part of a policy set proves nothing of the set.
+        raise _combined(problems)
+    policies = [policy for _, group in loaded for policy in group]
+    report = prove(AuthorizationEngine(policies), invariants, max_requests=args.max_requests)
+    failed = bool(report.violated) or any(
+        (result.status == UNKNOWN and not args.allow_unknown) or (result.vacuous and args.strict)
+        for result in report.results
+    )
+    if args.json:
+        streams.out_json({**report.to_dict(), "ok": not failed, "policies": len(policies)})
+        return EXIT_FAILED if failed else EXIT_OK
+    for result in report.results:
+        name = repr(result.invariant.name)
+        if result.status == VIOLATED:
+            details = result.to_dict()
+            streams.out(f"{name}: VIOLATED by this request:")
+            streams.out_lines(json.dumps(details["counterexample"], indent=2, sort_keys=True))
+            decision = cast("dict[str, object]", details["decision"])
+            streams.out(
+                f"  decided {decision['effect']} by {decision['policy']!r}; "
+                f"the invariant expects {result.invariant.expect.value}."
+            )
+        elif result.status == UNKNOWN:
+            streams.out(
+                f"{name}: unknown: no request that breaks it was found in "
+                f"{result.requests_checked} case(s), but it is not proved:"
+            )
+            for limit in result.limits:
+                streams.out(f"  {limit}")
+        elif result.vacuous:
+            streams.out(
+                f"{name}: proved, but it applies to no request at all: check its "
+                "actions and its condition."
+            )
+        else:
+            streams.out(
+                f"{name}: proved for every request ({result.requests_applied} of "
+                f"{result.requests_checked} case(s) apply)."
+            )
+            for assumption in result.assumptions:
+                streams.out(f"  assuming: {assumption}")
+    proved = sum(result.proved for result in report.results)
+    streams.out(
+        f"{len(report.results)} invariant(s) over {len(policies)} policy(ies): {proved} proved, "
+        f"{len(report.violated)} violated, {len(report.unknown)} unknown"
+    )
+    return EXIT_FAILED if failed else EXIT_OK
+
+
 def _lint_code(value: str) -> str:
     if value not in LINT_CODES:
         raise argparse.ArgumentTypeError(
@@ -1004,8 +1073,8 @@ _EPILOG = """\
 exit status:
   0  success
   1  the check failed: an invalid policy, a lint finding, a failing test case,
-     a difference `diff --fail-on` names, or a signature or release that does
-     not verify
+     a difference `diff --fail-on` names, an invariant that is not proved, or a
+     signature or release that does not verify
   2  a usage error, or input that could not be read
 
 A policy FILE holds one access_gate.policy.v1 object or a JSON array of them.
@@ -1079,6 +1148,48 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print a SARIF 2.1.0 log, for code scanning (the exit status is unchanged)",
     )
+
+    proving = command(
+        "prove",
+        _prove,
+        "Prove that a rule holds for every request, or show the request that breaks it.",
+        "Give every policy file of the set. Each invariant in the invariants file names\n"
+        "the decision every request it applies to must get:\n\n"
+        '  {"schema_version": "access_gate.invariants.v1", "invariants": [\n'
+        '    {"name": "only admins delete", "actions": ["document:delete"],\n'
+        '     "when": {"type": "not", "condition": {"type": "comparison",\n'
+        '       "operator": "contains", "left": {"source": "subject", "path": "roles"},\n'
+        '       "right": {"value": "admin"}}},\n'
+        '     "expect": "deny"}]}\n\n'
+        "An invariant is proved (no request can break it), violated (a request that\n"
+        "breaks it is printed), or unknown (none was found, but the policies hold\n"
+        "something that is not worked out for every request). The exit status is 1\n"
+        "when one is violated or unknown. The default deny-overrides strategy is\n"
+        "assumed.",
+    )
+    proving.add_argument("files", nargs="+", metavar="FILE", help="a policy file")
+    proving.add_argument(
+        "--invariants", required=True, metavar="FILE", help="the invariants to prove"
+    )
+    proving.add_argument(
+        "--max-requests",
+        type=_positive_integer,
+        default=DEFAULT_MAX_REQUESTS,
+        metavar="N",
+        help=f"the most cases to check for one invariant (default {DEFAULT_MAX_REQUESTS}); "
+        "an invariant that needs more is unknown",
+    )
+    proving.add_argument(
+        "--allow-unknown",
+        action="store_true",
+        help="do not fail for an invariant that could be neither proved nor broken",
+    )
+    proving.add_argument(
+        "--strict",
+        action="store_true",
+        help="also fail for an invariant that is proved only because it applies to no request",
+    )
+    proving.add_argument("--json", action="store_true", help="print a JSON object")
 
     fingerprint = command(
         "fingerprint",

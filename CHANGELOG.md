@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Policy proofs. `accessgate prove --invariants INVARIANTS.json FILE...` and
+  `access_gate.proofs.prove(engine, invariants)` check rules that must hold
+  for every request, not for a list of cases: "nobody without the role admin
+  is ever allowed document.delete", "a tenant mismatch is always denied". An
+  `Invariant` names the decision every request must get whose action is in
+  `actions` and for which `when` matches. Each is answered `proved`,
+  `violated` with a real request that breaks it and the engine's decision
+  for it, or `unknown` when the policies hold something that is not worked
+  out for every request (a custom condition or operator, a Python policy
+  with logic of its own, an attribute read as a collection, another
+  strategy), which is never counted as proved. An invariant that applies to
+  no request is marked vacuous. The exit status is 1 for a violated or
+  unknown invariant; `--allow-unknown`, `--strict`, `--max-requests` and
+  `--json` adjust that. The MCP tool `prove_invariants` does the same for an
+  agent. See `docs/policy-proofs.md`.
 - `accessgate diff --old FILE... --new FILE... --cases CASES.json` shows what
   a change to the policies does to the requests you test with: the cases that
   are newly allowed (the change widens access), newly denied, or decided by
@@ -215,6 +230,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `guard_web_framework`, `check_policy_files` and `observe_decisions`.
 - Guides: framework adapters, the `accessgate` command and editor support, and
   logs and metrics.
+
+### Fixed
+
+- The linter, which is new after 1.2: `accessgate lint`, the `lint_policies`
+  MCP tool and `lint_policies()` on a policy loaded from a file or a
+  document took `neq`, `in`, `not_in`,
+  `not_contains`, `superset_of`, `gt`, `gte`, `lt` and `lte` for custom
+  operators, and concluded nothing from a comparison that uses one: a
+  contradiction such as `status neq "active"` together with
+  `status eq "active"` went unreported. A loaded policy has an operator
+  registry of its own, and each registry had its own copy of those
+  functions. Every registry now holds the same ones.
 
 ## [1.2.0] - 2026-12-26
 

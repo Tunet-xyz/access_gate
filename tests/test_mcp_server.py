@@ -216,6 +216,8 @@ def valid_arguments(tool: dict[str, Any]) -> dict[str, object]:
             arguments[name] = [valid_policy()]
         elif name == "requests":
             arguments[name] = [{"subject": {"identifier": "user-1"}, "action": "document.read"}]
+        elif name == "invariants":
+            arguments[name] = [{"name": "nothing else", "actions": ["x"], "expect": "deny"}]
         elif name == "document":
             arguments[name] = json.dumps(
                 {

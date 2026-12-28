@@ -7,6 +7,7 @@ package.
 ```text
 accessgate validate FILE...
 accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...
+accessgate prove --invariants INVARIANTS.json [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...
 accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]
 accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--fail-on widened|changed] [--json]
 accessgate explain --policies FILE... --request REQUEST.json [--json]
@@ -24,7 +25,7 @@ accepts exactly what your application accepts.
 | Exit status | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | The check failed: an invalid policy, a lint warning, a failing test case, or a signature or release that does not verify |
+| `1` | The check failed: an invalid policy, a lint warning, a failing test case, an invariant that is not proved, or a signature or release that does not verify |
 | `2` | A usage error, or input that could not be read |
 
 Error messages name the file and the field. They never print a file's contents
@@ -67,6 +68,27 @@ points at the file. The codes, and what the analysis can and cannot see, are in
 
 No finding does not mean the policies are right. Lint finds what is true of
 every request; whether the right people are allowed is what test cases show.
+
+## Prove
+
+`lint` finds mistakes nobody stated; `prove` checks the rules you state. An
+invariants file names decisions that must hold for every request, and each
+invariant is answered proved, violated with a request that breaks it, or
+unknown:
+
+```console
+$ accessgate prove --invariants invariants.json policies/*.json
+'only admins delete': proved for every request (60 of 120 case(s) apply).
+1 invariant(s) over 2 policy(ies): 1 proved, 0 violated, 0 unknown
+```
+
+The exit status is `1` when an invariant is violated or unknown.
+`--allow-unknown` passes an invariant that could be neither proved nor
+broken, `--strict` fails one that is proved only because it applies to no
+request, `--max-requests N` bounds the work, and `--json` prints the report
+with every counterexample. The file format, what can be proved and what a
+proof does not cover are in
+[Proving a rule for every request](policy-proofs.md).
 
 ## Test
 
@@ -281,6 +303,7 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 - run: pip install AccessGate
 - run: accessgate validate policies/*.json
 - run: accessgate lint policies/*.json
+- run: accessgate prove --invariants policies/invariants.json policies/*.json
 - run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised --min-coverage 90
 # For a CI system that shows test reports and code-scanning results:
 - run: accessgate test --policies policies/*.json --cases policies/cases.json --junit > policy-tests.xml

@@ -570,9 +570,82 @@ def test_computing_tools_are_marked_local_read_and_read_only() -> None:
         "evaluate_policy",
         "fingerprint_policies",
         "lint_policies",
+        "prove_invariants",
         "inspect_signed_policy",
         "get_reference",
     }
     for tool in CONTRACT["tools"]:
         assert tool["annotations"]["readOnlyHint"] is True
         assert tool["annotations"]["destructiveHint"] is False
+
+
+def test_proving_invariants_answers_each_one_and_claims_nothing_it_cannot_show() -> None:
+    from access_gate import AttributeRef, AttributeSource, Effect, Not
+
+    roles = AttributeRef(AttributeSource.SUBJECT, "roles")
+    tenants = (
+        AttributeRef(AttributeSource.SUBJECT, "attributes.tenant"),
+        AttributeRef(AttributeSource.RESOURCE, "attributes.tenant"),
+    )
+    admins = AttributePolicy(roles.contains("admin"), actions={"document.delete"}, name="admins")
+    wall = AttributePolicy(tenants[0].not_equals(tenants[1]), match_effect=Effect.DENY, name="wall")
+    groups = AttributePolicy(
+        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").contains("staff"),
+        actions={"document.read"},
+        name="staff",
+    )
+    invariants = [
+        {
+            "name": "only admins delete",
+            "actions": ["document.delete"],
+            "when": Not(roles.contains("admin")).to_dict(),
+            "expect": "deny",
+        },
+        {"name": "admins delete", "actions": ["document.delete"], "expect": "allow",
+         "when": roles.contains("admin").to_dict()},
+        {"name": "readers", "actions": ["document.read"], "expect": "deny",
+         "when": Not(groups.condition).to_dict()},
+        {"name": "typo", "actions": ["document.remove"], "expect": "allow",
+         "when": roles.contains("nobody").to_dict() | {"operator": "gt"}},
+    ]  # fmt: skip
+
+    result = call_tool(
+        CONTRACT,
+        "prove_invariants",
+        {
+            "policies": [admins.to_dict(), dumps_policy(wall), groups.to_dict()],
+            "invariants": invariants,
+        },
+    )
+
+    content = result["structuredContent"]
+    assert result["isError"] is False and content["ok"] is False and content["errors"] == []
+    assert [item["status"] for item in content["results"]] == [
+        "proved",
+        "violated",
+        "unknown",
+        "proved",
+    ]
+    assert content["results"][1]["counterexample"]["subject"]["roles"] == ["admin"]
+    assert content["results"][3]["vacuous"] is True
+    text = result["content"][0]["text"]
+    assert text.startswith("4 invariant(s) over 3 policy(ies): 2 proved, 1 violated, 1 unknown.")
+    assert "- readers: unknown" in text and "as a collection" in text
+    assert "- typo: proved (it applies to no request at all)" in text
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"policies": [], "invariants": [{"name": "a", "expect": "deny"}]},
+        {"policies": [policy().to_dict()], "invariants": []},
+        {"policies": [policy().to_dict()], "invariants": [{"name": "a"}]},
+        {"policies": [policy().to_dict()], "invariants": [{"name": "a", "expect": "deny"}] * 17},
+        {"policies": [policy().to_dict()], "invariants": [5]},
+    ],
+)
+def test_proving_reports_unusable_input(arguments: Any) -> None:
+    result = call_tool(CONTRACT, "prove_invariants", arguments)
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith("Proof failed: ")

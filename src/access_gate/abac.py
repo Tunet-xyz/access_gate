@@ -13,7 +13,7 @@ from importlib.resources import files
 from inspect import isawaitable
 from math import isfinite, isnan
 from types import MappingProxyType
-from typing import Protocol, cast, runtime_checkable
+from typing import Final, Protocol, cast, runtime_checkable
 
 from .policies import MissEffect
 from .types import AuthorizationRequest, Decision, Effect, _freeze_value
@@ -357,8 +357,11 @@ def _ordered(left: object, right: object, operation: str) -> bool:
     return left_number <= right_number
 
 
-def _builtins() -> dict[str, OperatorFunction]:
-    return {
+# One function object per built-in operator, whichever registry holds it: the
+# linter and the prover know a built-in by identity, also in a policy that was
+# loaded from a file and so has a registry of its own.
+_BUILTIN_FUNCTIONS: Final[Mapping[str, OperatorFunction]] = MappingProxyType(
+    {
         "eq": _equals,
         "neq": lambda left, right: not _equals(left, right),
         "in": lambda left, right: _contains(right, left),
@@ -373,6 +376,11 @@ def _builtins() -> dict[str, OperatorFunction]:
         "lt": lambda left, right: _ordered(left, right, "lt"),
         "lte": lambda left, right: _ordered(left, right, "lte"),
     }
+)
+
+
+def _builtins() -> dict[str, OperatorFunction]:
+    return dict(_BUILTIN_FUNCTIONS)
 
 
 class OperatorRegistry:

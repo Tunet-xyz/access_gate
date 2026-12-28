@@ -27,6 +27,7 @@ from ..integrity import (
     policy_fingerprint,
     policy_set_fingerprint,
 )
+from ..proofs import INVARIANT_SCHEMA_VERSION, InvariantError, invariants_from_dict, prove
 from ..types import AuthorizationRequest, Resource, Subject
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -481,6 +482,49 @@ def _lint_result(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: The most invariants one prove_invariants call reads, and the most cases it
+#: checks for each: enough for a policy set a tool call can hold, and bounded.
+MAX_TOOL_INVARIANTS = 16
+MAX_TOOL_PROOF_REQUESTS = 10_000
+
+
+def _prove_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    try:
+        policies = _tool_policies(arguments)
+    except PolicySchemaError as error:
+        return _tool_error(f"Proof failed: {_shorten(error)}")
+    items = arguments.get("invariants")
+    if not isinstance(items, list) or not 0 < len(items) <= MAX_TOOL_INVARIANTS:
+        return _tool_error(
+            f"Proof failed: invariants must be a list of 1 to {MAX_TOOL_INVARIANTS} invariants."
+        )
+    try:
+        invariants = invariants_from_dict(
+            {"schema_version": INVARIANT_SCHEMA_VERSION, "invariants": items}
+        )
+    except InvariantError as error:
+        return _tool_error(f"Proof failed: {_shorten(error)}")
+    report = prove(
+        AuthorizationEngine(policies), invariants, max_requests=MAX_TOOL_PROOF_REQUESTS
+    )
+    lines = [
+        f"{len(invariants)} invariant(s) over {len(policies)} policy(ies): "
+        f"{sum(result.proved for result in report.results)} proved, "
+        f"{len(report.violated)} violated, {len(report.unknown)} unknown. Proved means no "
+        "request can break it; violated comes with a request that does; unknown means "
+        "none was found but nothing is claimed."
+    ]
+    for result in report.results:
+        note = " (it applies to no request at all)" if result.vacuous else ""
+        lines.append(f"- {_shorten(result.invariant.name)}: {result.status}{note}")
+        lines.extend(f"  {_shorten(limit)}" for limit in result.limits)
+    return {
+        "content": [{"type": "text", "text": "\n".join(lines)}],
+        "structuredContent": {**report.to_dict(), "errors": []},
+        "isError": False,
+    }
+
+
 def _policy_names(value: object) -> list[str]:
     documents = value if isinstance(value, list) else [value]
     return [
@@ -628,6 +672,8 @@ def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) ->
         return _fingerprint_result(arguments)
     if name == "lint_policies":
         return _lint_result(arguments)
+    if name == "prove_invariants":
+        return _prove_result(arguments)
     if name == "inspect_signed_policy":
         return _inspection_result(arguments)
     if name == "get_reference":

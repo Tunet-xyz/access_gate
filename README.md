@@ -426,6 +426,11 @@ without policy evaluation through the same audit path.
   `accessgate lint` (new after 1.2) reports mistakes that hold for every
   request: a path that can never resolve, a condition that can never match, a
   grant a deny rule always overrides.
+- [Proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md) (new after 1.2):
+  state what must always hold, such as "nobody without the role admin is
+  allowed document.delete" or "a tenant mismatch is always denied", and
+  `accessgate prove` answers proved, violated with a real request that
+  breaks it, or unknown. Unknown is never counted as proved.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
 - [Finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md) (new after 1.2):

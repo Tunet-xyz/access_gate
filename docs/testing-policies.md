@@ -178,6 +178,9 @@ form is [`accessgate diff`](command-line.md#diff).
 Cases that are decided alike do not make two policy sets equivalent. They show
 that the requests you thought of are decided as before.
 
+To state what must hold for every request, and have it proved or broken
+with a real request, see [Proving a rule for every request](policy-proofs.md).
+
 ## Checking policies without a request
 
 Some mistakes do not need a test case to find, because they hold for every
