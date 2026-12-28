@@ -1215,3 +1215,21 @@ def test_a_failure_is_logged_by_kind_and_place_never_by_its_text(
     assert "ValueError at " in logged and "LookupError at " in logged
     assert "test_authzen.py" in logged
     assert secret not in logged and "s" * 40 not in logged
+
+
+def test_a_session_policy_whose_key_is_not_reserved_is_warned_of(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
+        point(SessionAssurancePolicy())
+        point(SessionAssurancePolicy(context_key="armor"), reserved_context_keys={"armor"})
+    assert caplog.records == []
+
+    with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
+        point(SessionAssurancePolicy(context_key="armor"))
+        point(SessionAssurancePolicy(), reserved_context_keys=())
+    assert [record.getMessage().count("a caller can supply it") for record in caplog.records] == [
+        1,
+        1,
+    ]
+    assert "'armor'" in caplog.records[0].getMessage()

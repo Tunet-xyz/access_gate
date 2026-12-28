@@ -36,7 +36,7 @@ from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 
 from .challenge import challenge_response
-from .policies import SESSION_ASSURANCE_CONTEXT_KEY
+from .policies import SESSION_ASSURANCE_CONTEXT_KEY, SessionAssurancePolicy
 from .types import AuthorizationRequest, Decision, Resource, Subject, _freeze_mapping
 
 __all__ = [
@@ -290,6 +290,15 @@ class AuthZENDecisionPoint:
         if len(reserved) > 64 or not all(isinstance(key, str) and key for key in reserved):
             raise TypeError("reserved_context_keys must be at most 64 non-empty strings.")
         self._reserved_context_keys = reserved
+        for policy in getattr(decider, "policies", None) or ():
+            key = getattr(policy, "context_key", None)
+            if isinstance(policy, SessionAssurancePolicy) and key not in reserved:
+                logger.warning(
+                    "AccessGate AuthZEN: a SessionAssurancePolicy reads its evidence from "
+                    "the context key %r, which is not in reserved_context_keys, so a "
+                    "caller can supply it",
+                    key,
+                )
         self._decider = decider
         self._subject_resolver = subject_resolver
         self._context_resolver = context_resolver

@@ -142,7 +142,9 @@ verified.
 `reserved_context_keys` names the keys removed in that way; the default is
 `("session_assurance",)`. Add every other context key a policy of yours
 treats as verified: the `context_key` you gave `SessionAssurancePolicy`, or
-a key such as `device_trusted` that only your resolver should set.
+a key such as `device_trusted` that only your resolver should set. A
+`SessionAssurancePolicy` among the engine's policies whose key is not
+reserved is logged as a warning when the decision point is created.
 
 ```python
 AuthZENDecisionPoint(

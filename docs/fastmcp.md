@@ -109,6 +109,11 @@ When a request pins a version of a tool, resource or prompt, that version is
 the one that is decided, with its own tags and annotations. A tool, resource,
 prompt or version that the server does not have is denied like one the caller
 may not use, with the same answer, so a caller cannot tell which names exist.
+With `denial_data`, the data is the same too: what a denial of that name
+would carry (a step-up challenge, for one) is worked out for the unknown name
+as well, without a second audit record. One limit: the unknown name has no
+tags or annotations, so a policy that decides by a tool's tags can answer a
+hidden tool and an unknown one with different data.
 
 The server's id is `server_id` if you pass one, else the FastMCP server's
 name. It is never taken from the caller's token.
@@ -174,7 +179,10 @@ allowed, the entries are filtered: a tool stays when `tools/call` on it would
 be allowed, a resource or template when `resources/read` would be, a prompt
 when `prompts/get` would be. These checks use `permitted_actions()`, so they
 are not audited, and they are made without arguments: a tool that is allowed
-only for some objects is listed when its `tools/call` rule allows it. A
+only for some objects is listed when its `tools/call` rule allows it. Each
+entry is checked with the context its call would have (`context["method"]`
+is `tools/call`, and `context_resolver` is asked for that method), not the
+list's. A
 template is listed when a read of the template itself (no identifier, the
 `uri_template` attribute) is allowed. An entry that cannot be checked is left
 out.

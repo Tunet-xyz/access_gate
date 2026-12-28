@@ -1222,3 +1222,75 @@ def test_scopes_given_as_one_string_are_split_into_scopes() -> None:
     world.do(lambda c: c.list_prompts())
 
     assert seen[0]["scopes"] == ("mcp", "read")
+
+
+# --- found in review ---------------------------------------------------------------------------
+
+
+def test_a_denials_data_does_not_tell_a_hidden_tool_from_an_unknown_one() -> None:
+    def calls_need_step_up(request: AuthorizationRequest) -> Decision:
+        return Decision.allow("lists") if request.action in LISTS else step_up(request)
+
+    world = World(calls_need_step_up, denial_data=challenge_data)
+
+    hidden = world.refused(lambda c: c.call_tool_mcp("wipe", {}))
+    unknown = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {}))
+    prompt = world.refused(lambda c: c.get_prompt_mcp("internal"))
+    no_prompt = world.refused(lambda c: c.get_prompt_mcp("no_such_prompt"))
+
+    assert hidden.error.data is not None
+    for one, other in ((hidden, unknown), (prompt, no_prompt)):
+        assert (one.error.code, one.error.message, one.error.data) == (
+            other.error.code,
+            other.error.message,
+            other.error.data,
+        )
+    # Working out that data audited nothing more: one record for each refusal.
+    assert [allowed for *_rest, allowed in world.trail()] == [False] * 4
+    assert world.ran == []
+
+
+def test_an_unknown_name_carries_no_data_where_a_denial_would_carry_none() -> None:
+    world = World(denial_data=challenge_data)
+
+    unknown = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {}))
+
+    assert (unknown.error.code, unknown.error.data) == (DENIED, None)
+
+
+def test_a_listed_entry_is_checked_with_the_context_its_call_would_have() -> None:
+    seen: list[tuple[str, object]] = []
+
+    def by_method(request: AuthorizationRequest) -> Decision:
+        seen.append((request.action, request.context.get("method")))
+        # A policy that reads the method: calls are for agents with the scope.
+        if request.context.get("method") == "tools/call":
+            allowed = "call" in request.context.get("scopes", ())
+        else:
+            allowed = True
+        return Decision.allow("by method") if allowed else Decision.deny("by method")
+
+    world = World(by_method, objects={})
+
+    # Without the scope no tool can be called, so none is listed.
+    assert world.do(lambda c: c.list_tools()) == []
+    assert world.refused(lambda c: c.call_tool_mcp("copy_customer", {})).error.code == DENIED
+    world.token = SimpleNamespace(**{**vars(token(roles=["user"])), "scopes": ["mcp", "call"]})
+    assert len(world.do(lambda c: c.list_tools())) == 3
+    assert ("tools/call", "tools/list") not in seen
+    assert ("tools/list", "tools/list") in seen and ("tools/call", "tools/call") in seen
+
+
+def test_a_context_that_cannot_be_built_for_the_entries_lists_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def resolver(context: Mapping[str, object], token: Any) -> Mapping[str, object]:
+        if context["method"] == "tools/call":
+            raise RuntimeError("down")
+        return context
+
+    world = World(context_resolver=resolver)
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        assert world.do(lambda c: c.list_tools()) == []
+    assert "could not build the context" in caplog.text

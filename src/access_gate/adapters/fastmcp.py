@@ -420,20 +420,7 @@ class AccessGateMiddleware(Middleware):
                 subject = await subject
             if subject is not None and not isinstance(subject, Subject):
                 raise TypeError("subject_resolver must return a Subject or None.")
-            decision_context: Mapping[str, object] = {"method": method}
-            if token is not None:
-                scopes = getattr(token, "scopes", None)
-                if isinstance(scopes, str):
-                    scopes = scopes.split()
-                decision_context = {
-                    "method": method,
-                    "agent": _text(getattr(token, "client_id", "")),
-                    "scopes": tuple(_text(scope) for scope in scopes or ()),
-                }
-            if self._context_resolver is not None:
-                decision_context = self._context_resolver(decision_context, token)
-                if not isinstance(decision_context, Mapping):
-                    raise TypeError("context_resolver must return a mapping.")
+            decision_context = self._decision_context(token, method)
         except Exception as error:
             _log("AccessGate could not identify the caller of an MCP request", error)
             if audit:
@@ -454,6 +441,25 @@ class AccessGateMiddleware(Middleware):
                 )
             raise MCPError(code=DENIED, message="Access denied.")
         return token, subject, decision_context
+
+    def _decision_context(self, token: Any, method: str) -> Mapping[str, object]:
+        """The context a request of ``method`` from this token is decided with."""
+
+        decision_context: Mapping[str, object] = {"method": method}
+        if token is not None:
+            scopes = getattr(token, "scopes", None)
+            if isinstance(scopes, str):
+                scopes = scopes.split()
+            decision_context = {
+                "method": method,
+                "agent": _text(getattr(token, "client_id", "")),
+                "scopes": tuple(_text(scope) for scope in scopes or ()),
+            }
+        if self._context_resolver is not None:
+            decision_context = self._context_resolver(decision_context, token)
+            if not isinstance(decision_context, Mapping):
+                raise TypeError("context_resolver must return a mapping.")
+        return decision_context
 
     def _refuse_behind_a_cache(self, context: MiddlewareContext[Any]) -> None:
         """Refuse to run after a middleware that can answer without a decision."""
@@ -534,7 +540,35 @@ class AccessGateMiddleware(Middleware):
         """Deny what the server does not have, as it would deny what is not allowed."""
 
         self._record(caller[1], action, resource, "The server has nothing by that name.", caller[2])
-        raise MCPError(code=DENIED, message="Access denied.")
+        raise self._denial_of_unknown(caller, action, resource)
+
+    def _denial_of_unknown(
+        self,
+        caller: tuple[Any, Subject, Mapping[str, object]],
+        action: str,
+        resource: Resource,
+    ) -> MCPError:
+        """The error for a name the server does not have.
+
+        With ``denial_data``, a denial of something that exists can carry
+        data, such as a step-up challenge. The same is worked out for the
+        unknown name, without auditing a second decision, so that the data
+        does not tell a hidden tool from one that does not exist.
+        """
+
+        explain = getattr(self._decider, "explain", None)
+        if self._denial_data is not None and callable(explain):
+            try:
+                decision = explain(
+                    AuthorizationRequest(
+                        subject=caller[1], action=action, resource=resource, context=caller[2]
+                    )
+                ).decision
+                if isinstance(decision, Decision) and decision.allowed is not True:
+                    return self._denial(decision)
+            except Exception as error:
+                _log("AccessGate could not work out the denial of an unknown name", error)
+        return MCPError(code=DENIED, message="Access denied.")
 
     def _record(
         self,
@@ -631,11 +665,18 @@ class AccessGateMiddleware(Middleware):
         caller = await self._caller(context, method)
         self._decide(caller, method, self._server(context))
         entries = await call_next(context)
+        try:
+            # An entry is shown when calling it would be allowed, so it is
+            # checked with the context that call would have, not the list's.
+            call_context = self._decision_context(caller[0], action)
+        except Exception as error:
+            _log("AccessGate could not build the context of a listed MCP entry", error)
+            return []
         shown = []
         for entry in entries:
             try:
                 permitted = self._decider.permitted_actions(
-                    caller[1], (action,), resource_of(entry), context=caller[2]
+                    caller[1], (action,), resource_of(entry), context=call_context
                 )
             except Exception as error:
                 # What cannot be checked is not shown.
