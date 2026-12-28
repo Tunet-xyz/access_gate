@@ -59,8 +59,20 @@ mcp = FastMCP(
 )
 ```
 
-List it last when you have other middleware: FastMCP runs them in the order
-given, and the decision should be made on the request the tool will get.
+**List it first, on the outermost server.** FastMCP runs middleware in the
+order given, and one listed before this sees every request before any
+decision is made. A middleware that answers by itself, such as a response
+cache, would then serve a stored result with no decision and no audit record.
+The middleware refuses every request (`-32603`, with an error in the log) when
+FastMCP's `ResponseCachingMiddleware` is listed before it; it cannot recognise
+a caching middleware of your own. The one reason to list something earlier is
+a middleware that rewrites a request's arguments, so that the decision is made
+on what the tool will get.
+
+On a server that is mounted into another, put the middleware on the outer
+server. On the inner one it still refuses what it should, but the outer
+server reports a denied tool and a missing tool differently, and its own
+middleware runs first.
 
 ## What is decided
 
@@ -79,26 +91,33 @@ table does not name is denied until a policy allows that action on the server.
 
 The resource a policy sees carries attributes:
 
-- `name` and `tags` (a sorted tuple) of the tool, resource or prompt;
+- `name` and `tags` (a sorted tuple) of the tool, resource or prompt, and its
+  `version` when it has one;
 - for a tool, `annotations`: the hints its author declared, such as
   `readOnlyHint` and `destructiveHint`, so a policy can say "this agent may
   only call read-only tools";
 - for a resource read from a template, `uri_template` and `parameters`
   (`{"user_id": "alice"}` for `users://alice/profile`).
 
-The decision is made with what the server resolved, after FastMCP decoded the
-URI: `users://b%6Fb/profile` reaches the policy as `users://bob/profile` with
-`user_id` `bob`. A tool, resource or prompt that the server does not have is
-denied like one the caller may not use, with the same answer, so a caller
-cannot tell which names exist.
+The decision is made with what the server resolved. FastMCP decodes the path
+of a URI first: `users://b%6Fb/profile` reaches the policy as
+`users://bob/profile` with `user_id` `bob`. A query string is not normalised
+that way, so **write rules for a template on `parameters`, not on the text of
+the URI**: `parameters` holds what the handler receives.
 
-The server's id is `server_id` if you pass one, else the token's audience
-(`aud`) when it is a single value, else the FastMCP server's name.
+When a request pins a version of a tool, resource or prompt, that version is
+the one that is decided, with its own tags and annotations. A tool, resource,
+prompt or version that the server does not have is denied like one the caller
+may not use, with the same answer, so a caller cannot tell which names exist.
+
+The server's id is `server_id` if you pass one, else the FastMCP server's
+name. It is never taken from the caller's token.
 
 ### The context
 
-Every decision's context holds `method`, `agent` (the token's `client_id`:
-the application acting for the user) and `scopes`. The user is the subject and
+Every decision's context holds `method` and, when the request has a token,
+`agent` (the token's `client_id`: the application acting for the user) and
+`scopes`. The user is the subject and
 the agent is context, so a policy can allow a user something through one agent
 and not another. `context_resolver(context, token)` returns the context to
 use: add facts your policies need there.
@@ -120,13 +139,33 @@ objects = {
 
 The call is decided as `tools/call` on the tool first, then once for each
 object, and all must be allowed: write a rule for the tool and a rule for the
-object. The function gets a read-only copy of the arguments. If it raises (a
-missing argument, an identifier that is not a string) or returns anything
-else, the call is refused with the JSON-RPC error `-32602` and the tool does
-not run. At most 16 objects per call.
+object. If the function raises (a missing argument, an identifier that is not
+a string) or returns anything else, the call is refused with the JSON-RPC
+error `-32602`, the refusal is audited, and the tool does not run. At most 16
+objects per call.
 
-The arguments stay in the process. They are in no audit record unless your
-mapping puts one in a `Resource`.
+Three things to know about the arguments:
+
+- **They are as the client sent them.** FastMCP validates and converts
+  arguments for the tool after the middleware has run: a tool that takes
+  `id: int` receives `7` for `"7"`, `"07"` and `" 7"` alike. Return the
+  canonical form, `Resource("customer", str(int(arguments["id"])))`, so that
+  a rule that names customer `7` is decided for every spelling of it. A rule
+  that only allows listed identifiers is safe either way; a rule that denies
+  listed ones is not.
+- **They are a frozen copy**, all the way down: lists arrive as tuples and
+  objects as read-only mappings. The mapping cannot change what the tool gets.
+- **A default the tool fills in is not there.** Decide for the value the tool
+  will use when an argument is left out, or refuse.
+
+The key is the tool's name as the server has it, with the namespace for a
+tool of a mounted server (`crm_get_customer`). A key that names no tool is
+reported once in the log; it cannot be told from a tool this caller may not
+see, so nothing is refused for it.
+
+The arguments are in no audit record unless your mapping puts one in a
+`Resource`. A failure is logged by its exception type; the exception's text,
+which can hold an argument, goes to the `DEBUG` level only.
 
 ## Lists
 
@@ -151,9 +190,11 @@ verified, or `None` when the request has none.
 
 `subject_from_token()` takes the token's `sub` as the subject and reads **no
 role** unless you say where they are: `roles=` receives the claims and returns
-the role names, because every identity provider keeps them somewhere else. A
-token without a subject, without that claim, or with something else in it has
-no subject, and the request is denied.
+the role names, because every identity provider keeps them somewhere else. It
+must return a list, tuple or set of names, or one name; a mapping is refused,
+because its keys would all become roles. A token without a subject, with a
+subject that is not a plain printable name, without that claim, or with
+something else in it has no subject, and the request is denied.
 
 Without a token there is no subject. **That includes every request over
 stdio**, which has no token: with `subject_from_token()` a stdio server
@@ -179,8 +220,8 @@ authentication: there, a request without a token is anyone.
 | An `objects` mapping could not be evaluated | `-32602`, naming the tool |
 | The resolver, the context resolver or the engine failed | `-32603` "Authorization is unavailable." |
 
-In all three the request is refused and the tool does not run. The denial
-carries no reason and no policy name. `denial_data=challenge_data` adds, to a
+In all three the request is refused, the refusal is audited, and the tool
+does not run. The denial carries no reason and no policy name. `denial_data=challenge_data` adds, to a
 denial by `SessionAssurancePolicy` that the user can clear, the same
 [challenge](frameworks.md) the HTTP adapters send (which methods to prove, and
 how recently) in the error's `data`; any other denial still carries nothing.
@@ -202,6 +243,9 @@ therefore use the same names. This is not an implementation of the binding:
 - Lists are filtered by entry as well as decided once.
 - `initialize` and `ping` are passed through, and a method the binding does
   not name is decided as an action on the server and not refused outright.
+- The server is named by `server_id` or the FastMCP server's name, not by the
+  token's audience. Pass `server_id=` with your audience to use the binding's
+  name.
 - Decisions are made by the engine in the process, not requested from a
   decision point over HTTP.
 
@@ -214,14 +258,22 @@ therefore use the same names. This is not an implementation of the binding:
   `get_resource_template()` or `get_prompt()` does not return is denied.
   FastMCP features that address a tool by another name or synthesize a
   resource on demand were not tested and may be refused.
-- A decision is by name: every version of a tool, resource or prompt gets the
-  same one.
+- A completion (`completion/complete`) is decided for the prompt or resource
+  it is for, with the same attributes; one for anything the server does not
+  have is refused.
+- FastMCP's Skills extension asks the middleware whether a file could be read
+  when it lists skills. Those questions are decided and not audited, because
+  nothing is read; reading a file is a `resources/read` like any other.
 - FastMCP's own `auth=` checks on a component still apply, before or after
   this middleware.
 - What a tool does once it runs is its own: this decides whether it is
   called, with which object, by whom. A tool that reads a second customer the
   arguments did not name is not seen.
-- Server-initiated requests (sampling, elicitation) and background tasks'
-  later results are not decided.
+- Server-initiated requests (sampling, elicitation) are not decided. Requests
+  about background tasks (`tasks/*`) are decided as actions on the server and
+  so denied unless a policy allows them; they were not tested with a task
+  backend.
+- It was reviewed adversarially once, and the findings were fixed and are
+  covered by tests. That is not an audit.
 - Policies are evaluated on the event loop. They are pure and fast; a resolver
   that blocks, blocks the server.

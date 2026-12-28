@@ -18,17 +18,28 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from inspect import isawaitable
-from types import MappingProxyType
+from itertools import islice
 from typing import Any, Protocol, TypeVar, cast
 
 # FastMCP re-exports the SDK's error; importing it from the SDK would collide
 # with this repository's own mcp/ directory where the SDK is not installed.
-from fastmcp.exceptions import MCPError  # type: ignore[attr-defined]
+from fastmcp.exceptions import (  # type: ignore[attr-defined]
+    AuthorizationError,
+    MCPError,
+)
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 
 from ..challenge import challenge_response
-from ..types import AuthorizationRequest, Decision, Resource, Subject
+from ..types import AuthorizationRequest, Decision, Resource, Subject, _freeze_value
+
+_requested_version: Callable[[Any], Any] | None
+try:
+    # The reader FastMCP itself uses to choose the version it runs. Using the
+    # same one is what keeps the version decided and the version run the same.
+    from fastmcp.server.middleware.authorization import _requested_version
+except ImportError:  # pragma: no cover - a FastMCP without it: pinned versions are refused
+    _requested_version = None
 
 __all__ = [
     "DENIED",
@@ -50,6 +61,9 @@ UNAVAILABLE = -32603
 
 _POLICY = "access_gate.fastmcp"
 _MAX_OBJECTS = 16
+# Middleware that answers from a store without calling on. Listed before this
+# one, it would serve a result with no decision and no audit record.
+_ANSWERS_WITHOUT_CALLING_ON = frozenset({"ResponseCachingMiddleware"})
 # Decided by a hook of their own, with the tool, resource or prompt they name.
 _COMPONENT_METHODS = frozenset(
     {
@@ -99,8 +113,9 @@ def subject_from_token(
     No role is read unless you say where they are. ``roles`` receives the
     token's claims and returns the user's roles, because every identity
     provider keeps them somewhere else (``lambda claims:
-    claims["realm_access"]["roles"]`` for Keycloak). A token without that
-    claim, or with something other than role names in it, has no subject.
+    claims["realm_access"]["roles"]`` for Keycloak). It must return a list,
+    tuple or set of names, or one name. A token without that claim, or with
+    anything else in it (a mapping included), has no subject.
     """
 
     if roles is not None and not callable(roles):
@@ -112,7 +127,12 @@ def subject_from_token(
         claims = getattr(token, "claims", None)
         claims = claims if isinstance(claims, Mapping) else {}
         identifier = getattr(token, "subject", None) or claims.get("sub")
-        if not isinstance(identifier, str) or not identifier:
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or not identifier.isprintable()
+            or identifier != identifier.strip()
+        ):
             return None
         granted: frozenset[str] = frozenset()
         if roles is not None:
@@ -122,7 +142,9 @@ def subject_from_token(
                 return None
             if isinstance(extracted, str):
                 extracted = (extracted,)
-            if not isinstance(extracted, Iterable):
+            # A mapping is not a list of names: its keys would all become roles,
+            # whatever their values say.
+            if not isinstance(extracted, list | tuple | set | frozenset):
                 return None
             names = tuple(extracted)
             if not all(isinstance(name, str) and name for name in names):
@@ -168,6 +190,7 @@ class AccessGateMiddleware(Middleware):
     ``tools/call``                ``tools/call``         ``tool``, the tool's name
     ``resources/read``            ``resources/read``     ``resource``, the URI
     ``prompts/get``               ``prompts/get``        ``prompt``, the prompt's name
+    ``completion/complete``       ``completion/complete``  the prompt or resource it is for
     the four lists                the method             ``mcp_server``, ``server_id``
     any other request             the method             ``mcp_server``, ``server_id``
     ============================  =====================  ==================================
@@ -175,9 +198,16 @@ class AccessGateMiddleware(Middleware):
     ``initialize``, ``ping``, ``server/discover`` and notifications are not
     decided. A tool, resource or prompt that the server does not have is
     denied like one the caller may not use, so the answer does not say which
-    exist. A resource carries the tags of what it names in its attributes, a
-    tool its annotations too, and a resource read from a template its
-    ``uri_template`` and ``parameters``.
+    exist. A resource carries the tags of what it names in its attributes, its
+    ``version`` when it has one, a tool its annotations too, and a resource
+    read from a template its ``uri_template`` and ``parameters``. When a
+    request pins a version, that version is the one decided.
+
+    List this middleware first on the outermost server. One listed before it
+    sees every request before any decision, and it refuses to run behind
+    FastMCP's ``ResponseCachingMiddleware``, which would answer from its
+    store. ``server_id`` names the server in decisions; it defaults to the
+    FastMCP server's name.
 
     A list is also filtered: an entry stays when the caller would be allowed
     to call, read or get it. Those checks use ``permitted_actions()``, are
@@ -187,10 +217,14 @@ class AccessGateMiddleware(Middleware):
     returns the action and :class:`~access_gate.Resource` the call touches, or
     several of them. Each is decided after ``tools/call`` and all must be
     allowed. A mapping that raises refuses the call with ``MAPPING_FAILED``.
+    The arguments are the ones the client sent, before FastMCP validates and
+    converts them for the tool: have the mapping return the canonical form of
+    an identifier (``str(int(arguments["id"]))``), not its spelling.
 
-    The context of every decision holds ``agent`` (the token's client),
-    ``scopes`` and ``method``; ``context_resolver(context, token)`` can add to
-    it or replace it. A denial is the JSON-RPC error ``DENIED`` with the
+    The context of every decision holds ``method`` and, when the request has
+    a token, ``agent`` (the token's client) and ``scopes``;
+    ``context_resolver(context, token)`` can add to it or replace it. A denial
+    is the JSON-RPC error ``DENIED`` with the
     message "Access denied." and nothing else, unless ``denial_data`` returns
     a mapping for the error's ``data`` (see :func:`challenge_data`). A failure
     to decide is ``UNAVAILABLE``, and the request is refused.
@@ -236,6 +270,8 @@ class AccessGateMiddleware(Middleware):
         self._decider = decider
         self._subject_resolver = subject_resolver
         self._objects = dict(objects or {})
+        # Keys not yet seen to name a tool of the server.
+        self._unverified_objects = set(self._objects)
         self._server_id = server_id
         self._context_resolver = context_resolver
         self._denial_data = denial_data
@@ -250,53 +286,78 @@ class AccessGateMiddleware(Middleware):
             # and the handshake.
             return await call_next(context)
         if not isinstance(method, str) or not method:
+            self._record(
+                Subject("", authenticated=False),
+                "mcp/unknown",
+                self._server(context),
+                "The request names no method.",
+            )
             raise MCPError(code=DENIED, message="Access denied.")
         caller = await self._caller(context, method)
         if method == "completion/complete":
-            resource = self._completion_target(context.message)
+            resource = await self._completion_target(context, caller, method)
         else:
-            resource = self._server(context, caller[0])
+            resource = self._server(context)
         self._decide(caller, method, resource)
         return await call_next(context)
 
     async def on_call_tool(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
         caller = await self._caller(context, "tools/call")
         requested = context.message.name
-        tool = await self._lookup(context, "get_tool", requested)
+        tool = await self._lookup(context, "get_tool", requested, self._version(context, caller))
         if tool is None:
             self._refuse(caller, "tools/call", Resource("tool", _text(requested)))
         resource = _component("tool", tool.name, tool)
         self._decide(caller, "tools/call", resource)
+        await self._report_unknown_objects(context, tool.name)
         mapping = self._objects.get(tool.name)
         if mapping is not None:
-            for action, touched in self._touched(tool.name, mapping, context.message.arguments):
-                self._decide(caller, action, touched)
+            touched = self._touched(caller, resource, mapping, context.message.arguments)
+            for action, target in touched:
+                self._decide(caller, action, target)
+        return await call_next(context)
+
+    async def on_read_resource(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
+        caller = await self._caller(context, "resources/read")
+        resource = await self._read_target(context, caller)
+        if resource is None:
+            self._refuse(caller, "resources/read", Resource("resource", _text(context.message.uri)))
+        self._decide(caller, "resources/read", cast(Resource, resource))
         return await call_next(context)
 
     async def check_resource_access(self, context: MiddlewareContext[Any]) -> None:
-        # FastMCP calls this for a read and wherever else it needs to know
-        # whether a read would be allowed.
-        caller = await self._caller(context, "resources/read")
-        uri = _text(context.message.uri)
-        found = await self._lookup(context, "get_resource", uri)
-        extra: dict[str, object] = {}
-        if found is None:
-            found = await self._lookup(context, "get_resource_template", uri)
-            if found is not None:
-                extra["uri_template"] = _text(found.uri_template)
-                parameters = found.matches(uri)
-                if isinstance(parameters, Mapping):
-                    extra["parameters"] = {
-                        str(name): _text(value) for name, value in parameters.items()
-                    }
-        if found is None:
-            self._refuse(caller, "resources/read", Resource("resource", uri))
-        self._decide(caller, "resources/read", _component("resource", uri, found, extra))
+        """Answer FastMCP's own question of whether a read would be allowed.
+
+        FastMCP asks this where it needs to know without reading (its Skills
+        listing does). Nothing is read, so nothing is audited; a read itself
+        goes through :meth:`on_read_resource`. FastMCP expects its
+        ``AuthorizationError`` here, whatever the cause.
+        """
+
+        try:
+            caller = await self._caller(context, "resources/read", audit=False)
+            resource = await self._read_target(context, caller)
+            permitted = (
+                frozenset()
+                if resource is None
+                else self._decider.permitted_actions(
+                    caller[1], ("resources/read",), resource, context=caller[2]
+                )
+            )
+        except MCPError:
+            raise AuthorizationError("Access denied.") from None
+        except Exception as error:
+            _log("AccessGate could not check a resource; it is refused", error)
+            raise AuthorizationError("Access denied.") from None
+        if "resources/read" not in permitted:
+            raise AuthorizationError("Access denied.")
 
     async def on_get_prompt(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
         caller = await self._caller(context, "prompts/get")
         requested = context.message.name
-        prompt = await self._lookup(context, "get_prompt", requested)
+        prompt = await self._lookup(
+            context, "get_prompt", requested, self._version(context, caller)
+        )
         if prompt is None:
             self._refuse(caller, "prompts/get", Resource("prompt", _text(requested)))
         self._decide(caller, "prompts/get", _component("prompt", prompt.name, prompt))
@@ -347,10 +408,11 @@ class AccessGateMiddleware(Middleware):
     # --- deciding ----------------------------------------------------------------------------
 
     async def _caller(
-        self, context: MiddlewareContext[Any], method: str
+        self, context: MiddlewareContext[Any], method: str, *, audit: bool = True
     ) -> tuple[Any, Subject, Mapping[str, object]]:
         """The token, the subject and the decision context, or a refusal."""
 
+        self._refuse_behind_a_cache(context)
         try:
             token = self._get_token()
             subject = self._subject_resolver(token)
@@ -361,6 +423,8 @@ class AccessGateMiddleware(Middleware):
             decision_context: Mapping[str, object] = {"method": method}
             if token is not None:
                 scopes = getattr(token, "scopes", None)
+                if isinstance(scopes, str):
+                    scopes = scopes.split()
                 decision_context = {
                     "method": method,
                     "agent": _text(getattr(token, "client_id", "")),
@@ -370,18 +434,59 @@ class AccessGateMiddleware(Middleware):
                 decision_context = self._context_resolver(decision_context, token)
                 if not isinstance(decision_context, Mapping):
                     raise TypeError("context_resolver must return a mapping.")
-        except Exception:
-            logger.exception("AccessGate could not identify the caller of an MCP request")
+        except Exception as error:
+            _log("AccessGate could not identify the caller of an MCP request", error)
+            if audit:
+                self._record(
+                    Subject("", authenticated=False),
+                    method,
+                    self._server(context),
+                    "The caller could not be identified.",
+                )
             raise MCPError(code=UNAVAILABLE, message="Authorization is unavailable.") from None
         if subject is None:
-            self._record(
-                Subject("", authenticated=False),
-                method,
-                self._server(context, token),
-                "The caller was not accepted.",
-            )
+            if audit:
+                self._record(
+                    Subject("", authenticated=False),
+                    method,
+                    self._server(context),
+                    "The caller was not accepted.",
+                )
             raise MCPError(code=DENIED, message="Access denied.")
         return token, subject, decision_context
+
+    def _refuse_behind_a_cache(self, context: MiddlewareContext[Any]) -> None:
+        """Refuse to run after a middleware that can answer without a decision."""
+
+        chain = getattr(getattr(context.fastmcp_context, "fastmcp", None), "middleware", None)
+        if not isinstance(chain, list):
+            return
+        for middleware in chain:
+            if middleware is self:
+                return
+            names = {parent.__name__ for parent in type(middleware).__mro__}
+            if names & _ANSWERS_WITHOUT_CALLING_ON:
+                logger.error(
+                    "AccessGateMiddleware is listed after %s, which answers repeated "
+                    "requests from its store with no decision and no audit record. "
+                    "Every request is refused until AccessGateMiddleware is listed first.",
+                    type(middleware).__name__,
+                )
+                raise MCPError(code=UNAVAILABLE, message="Authorization is unavailable.")
+
+    def _version(
+        self, context: MiddlewareContext[Any], caller: tuple[Any, Subject, Mapping[str, object]]
+    ) -> Any:
+        """The version of a component the request asks for, as FastMCP reads it."""
+
+        meta = getattr(context.message, "meta", None)
+        if _requested_version is not None:
+            return _requested_version(meta)
+        pinned = _member(_member(meta, "fastmcp"), "version")  # pragma: no cover
+        if pinned is not None:  # pragma: no cover
+            # Without FastMCP's own reader the version that would run is unknown.
+            self._refuse(caller, context.method or "mcp/unknown", self._server(context))
+        return None  # pragma: no cover
 
     def _decide(
         self,
@@ -399,8 +504,9 @@ class AccessGateMiddleware(Middleware):
             )
             if not isinstance(decision, Decision):
                 raise TypeError("decide() must return a Decision.")
-        except Exception:
-            logger.exception("AccessGate could not decide an MCP request; it is refused")
+        except Exception as error:
+            _log("AccessGate could not decide an MCP request; it is refused", error)
+            self._record(caller[1], action, resource, "The decision could not be made.", caller[2])
             raise MCPError(code=UNAVAILABLE, message="Authorization is unavailable.") from None
         if decision.allowed is not True:
             raise self._denial(decision)
@@ -412,8 +518,8 @@ class AccessGateMiddleware(Middleware):
                 data = self._denial_data(decision)
                 if data is not None and not isinstance(data, Mapping):
                     raise TypeError("denial_data must return a mapping or None.")
-            except Exception:
-                logger.exception("AccessGate denial_data failed; the denial carries no data")
+            except Exception as error:
+                _log("AccessGate denial_data failed; the denial carries no data", error)
                 data = None
         return MCPError(
             code=DENIED, message="Access denied.", data=None if data is None else dict(data)
@@ -451,35 +557,68 @@ class AccessGateMiddleware(Middleware):
                 ),
                 Decision.deny(reason, policy=_POLICY),
             )
-        except Exception:
-            logger.exception("AccessGate could not audit a refused MCP request")
+        except Exception as error:
+            _log("AccessGate could not audit a refused MCP request", error)
 
     def _touched(
-        self, tool: str, mapping: ObjectMapping, arguments: object
+        self,
+        caller: tuple[Any, Subject, Mapping[str, object]],
+        tool: Resource,
+        mapping: ObjectMapping,
+        arguments: object,
     ) -> Sequence[ObjectCheck]:
         try:
-            given = arguments if isinstance(arguments, Mapping) else {}
-            # Read-only: the mapping reads the arguments the tool will get.
-            result = mapping(MappingProxyType(dict(given)))
+            # A frozen copy, all the way down: the mapping can read the
+            # arguments and cannot change what the tool will get.
+            given = _freeze_value(
+                arguments if isinstance(arguments, Mapping) else {}, field_name="arguments"
+            )
+            result = mapping(cast(Mapping[str, Any], given))
             checks: list[ObjectCheck] = (
                 [cast(ObjectCheck, result)]
                 if _is_check(result)
-                else list(cast(Iterable[ObjectCheck], result))
+                else list(islice(cast(Iterable[ObjectCheck], result), _MAX_OBJECTS + 1))
             )
             if not checks or len(checks) > _MAX_OBJECTS or not all(map(_is_check, checks)):
                 raise TypeError(
                     "an object mapping must return (action, Resource) or up to "
                     f"{_MAX_OBJECTS} of them."
                 )
-        except Exception:
-            logger.exception(
-                "AccessGate object mapping for an MCP tool failed; the call is refused"
+        except Exception as error:
+            _log("AccessGate object mapping for an MCP tool failed; the call is refused", error)
+            self._record(
+                caller[1],
+                "tools/call",
+                tool,
+                "The object the call touches could not be worked out.",
+                caller[2],
             )
             raise MCPError(
                 code=MAPPING_FAILED,
-                message=f"The authorization mapping for tool {tool!r} could not be evaluated.",
+                message=(
+                    f"The authorization mapping for tool {tool.identifier!r} could not be "
+                    "evaluated."
+                ),
             ) from None
         return checks
+
+    async def _report_unknown_objects(self, context: MiddlewareContext[Any], called: str) -> None:
+        """Say so, once, when an ``objects`` key names no tool of the server.
+
+        A tool that was renamed, or mounted under a namespace, no longer
+        matches its key, and would run without its object check.
+        """
+
+        self._unverified_objects.discard(called)
+        for name in tuple(self._unverified_objects):
+            self._unverified_objects.discard(name)
+            if await self._lookup(context, "get_tool", name, None) is None:
+                logger.error(
+                    "AccessGateMiddleware objects has a mapping for %r, but the server has "
+                    "no tool of that name for this caller. If the tool was renamed or is "
+                    "mounted under a namespace, it runs without its object check.",
+                    name,
+                )
 
     async def _list(
         self,
@@ -490,7 +629,7 @@ class AccessGateMiddleware(Middleware):
         resource_of: Callable[[Any], Resource],
     ) -> Sequence[Any]:
         caller = await self._caller(context, method)
-        self._decide(caller, method, self._server(context, caller[0]))
+        self._decide(caller, method, self._server(context))
         entries = await call_next(context)
         shown = []
         for entry in entries:
@@ -498,9 +637,9 @@ class AccessGateMiddleware(Middleware):
                 permitted = self._decider.permitted_actions(
                     caller[1], (action,), resource_of(entry), context=caller[2]
                 )
-            except Exception:
+            except Exception as error:
                 # What cannot be checked is not shown.
-                logger.exception("AccessGate could not check a listed MCP entry; it is left out")
+                _log("AccessGate could not check a listed MCP entry; it is left out", error)
                 continue
             if action in permitted:
                 shown.append(entry)
@@ -508,43 +647,93 @@ class AccessGateMiddleware(Middleware):
 
     # --- naming things -----------------------------------------------------------------------
 
-    def _server(self, context: MiddlewareContext[Any], token: Any) -> Resource:
-        """The server as a resource: the configured id, the token's audience, or its name."""
+    def _server(self, context: MiddlewareContext[Any]) -> Resource:
+        """The server as a resource: the configured id, or the FastMCP server's name.
+
+        Never a value from the caller's token: a rule about the server must
+        not match on a name the caller chose.
+        """
 
         identifier = self._server_id
-        if identifier is None and token is not None:
-            claims = getattr(token, "claims", None)
-            audience = claims.get("aud") if isinstance(claims, Mapping) else None
-            if isinstance(audience, list | tuple) and len(audience) == 1:
-                audience = audience[0]
-            if isinstance(audience, str) and audience:
-                identifier = audience
         if identifier is None:
-            server = getattr(context.fastmcp_context, "fastmcp", None)
-            name = getattr(server, "name", None)
+            name = getattr(getattr(context.fastmcp_context, "fastmcp", None), "name", None)
             identifier = name if isinstance(name, str) and name else None
         return Resource("mcp_server", identifier)
 
-    @staticmethod
-    def _completion_target(message: object) -> Resource:
-        reference = _member(message, "ref")
-        if _member(reference, "type") == "ref/prompt":
-            return Resource("prompt", _text(_member(reference, "name")))
-        return Resource("resource", _text(_member(reference, "uri")))
+    async def _read_target(
+        self,
+        context: MiddlewareContext[Any],
+        caller: tuple[Any, Subject, Mapping[str, object]],
+        uri: object = None,
+    ) -> Resource | None:
+        """The resource a read of the URI resolves to, or None when there is none."""
+
+        uri = _text(context.message.uri if uri is None else uri)
+        version = self._version(context, caller)
+        found = await self._lookup(context, "get_resource", uri, version)
+        extra: dict[str, object] = {}
+        if found is None:
+            found = await self._lookup(context, "get_resource_template", uri, version)
+            if found is not None:
+                extra["uri_template"] = _text(found.uri_template)
+                parameters = found.matches(uri)
+                if isinstance(parameters, Mapping):
+                    extra["parameters"] = {
+                        str(name): _text(value) for name, value in parameters.items()
+                    }
+        return None if found is None else _component("resource", uri, found, extra)
+
+    async def _completion_target(
+        self,
+        context: MiddlewareContext[Any],
+        caller: tuple[Any, Subject, Mapping[str, object]],
+        method: str,
+    ) -> Resource:
+        """The prompt or resource a completion is for, with its attributes."""
+
+        reference = _member(context.message, "ref")
+        kind = _member(reference, "type")
+        target: Resource | None = None
+        if kind == "ref/prompt":
+            name = _member(reference, "name")
+            prompt = await self._lookup(context, "get_prompt", name, None)
+            if prompt is not None:
+                target = _component("prompt", prompt.name, prompt)
+        elif kind == "ref/resource":
+            target = await self._read_target(context, caller, _member(reference, "uri"))
+        if target is None:
+            # Nothing the server has, or a kind of reference this does not know.
+            self._refuse(caller, method, self._server(context))
+        return cast(Resource, target)
 
     @staticmethod
-    async def _lookup(context: MiddlewareContext[Any], getter: str, key: object) -> Any:
-        """The server's own tool, resource or prompt for a name, or ``None``."""
+    async def _lookup(
+        context: MiddlewareContext[Any], getter: str, key: object, version: Any
+    ) -> Any:
+        """The server's own tool, resource or prompt for a name, or ``None``.
+
+        ``version`` is the one the request asks for, so that what is decided is
+        what FastMCP will run: a caller cannot have one version's tags decided
+        and another version run.
+        """
 
         server = getattr(context.fastmcp_context, "fastmcp", None)
         if server is None or not isinstance(key, str):
             return None
         try:
-            return await getattr(server, getter)(key)
+            return await getattr(server, getter)(key, version)
         except Exception:
             # FastMCP answers an unknown name with None or with an error.
             logger.debug("FastMCP could not resolve %s(%r)", getter, key, exc_info=True)
             return None
+
+
+def _log(message: str, error: BaseException) -> None:
+    """Log a failure by its type. The text of an exception can hold an argument
+    or a token, so it goes to DEBUG only."""
+
+    logger.error("%s (%s)", message, type(error).__name__)
+    logger.debug("%s", message, exc_info=error)
 
 
 def _member(value: object, name: str) -> object:
@@ -576,6 +765,9 @@ def _component(
     attributes: dict[str, object] = {"name": _text(getattr(component, "name", ""))}
     tags = getattr(component, "tags", None)
     attributes["tags"] = tuple(sorted(_text(tag) for tag in tags or ()))
+    version = getattr(component, "version", None)
+    if isinstance(version, str) and version:
+        attributes["version"] = version
     annotations = getattr(component, "annotations", None)
     if kind == "tool" and annotations is not None:
         try:

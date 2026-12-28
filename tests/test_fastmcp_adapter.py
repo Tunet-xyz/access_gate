@@ -13,8 +13,8 @@ import pytest
 pytest.importorskip("fastmcp")
 
 from fastmcp import Client, FastMCP  # noqa: E402
-from fastmcp.exceptions import MCPError  # noqa: E402
-from fastmcp.server.middleware import MiddlewareContext  # noqa: E402
+from fastmcp.exceptions import AuthorizationError, MCPError  # noqa: E402
+from fastmcp.server.middleware import Middleware, MiddlewareContext  # noqa: E402
 
 from access_gate import (  # noqa: E402
     AuthorizationEngine,
@@ -34,7 +34,8 @@ from access_gate.adapters.fastmcp import (  # noqa: E402
 )
 
 LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
-SERVER = "https://mcp.example.com"
+SERVER = "demo"
+AUDIENCE = "https://mcp.example.com"
 
 
 def token(subject: str = "alice", **claims: Any) -> SimpleNamespace:
@@ -42,7 +43,7 @@ def token(subject: str = "alice", **claims: Any) -> SimpleNamespace:
         subject=subject,
         client_id="agent-1",
         scopes=["mcp"],
-        claims={"sub": subject, "iss": "https://idp.example.com", "aud": SERVER, **claims},
+        claims={"sub": subject, "iss": "https://idp.example.com", "aud": AUDIENCE, **claims},
     )
 
 
@@ -522,14 +523,15 @@ def test_the_context_resolver_adds_facts_and_a_broken_one_refuses(
 @pytest.mark.parametrize(
     ("options", "claims", "expected"),
     [
-        ({"server_id": "urn:configured"}, {"aud": SERVER}, "urn:configured"),
-        ({}, {"aud": SERVER}, SERVER),
-        ({}, {"aud": [SERVER]}, SERVER),
-        ({}, {"aud": [SERVER, "https://other.example.com"]}, "demo"),
-        ({}, {"aud": 7}, "demo"),
+        ({"server_id": "urn:configured"}, {"aud": AUDIENCE}, "urn:configured"),
+        # Never by the caller's token: a rule about the server must not match
+        # on a name the caller chose.
+        ({}, {"aud": AUDIENCE}, "demo"),
+        ({}, {"aud": ["anything"]}, "demo"),
+        ({}, {}, "demo"),
     ],
 )
-def test_the_server_is_named_by_configuration_then_audience_then_its_name(
+def test_the_server_is_named_by_configuration_or_by_its_own_name(
     options: dict[str, Any], claims: dict[str, Any], expected: str
 ) -> None:
     world = World(**options)
@@ -599,6 +601,7 @@ def passed(world: World, **context: Any) -> bool:
         return "ok"
 
     context.setdefault("message", {})
+    context.setdefault("fastmcp_context", SimpleNamespace(fastmcp=world.mcp))
     asyncio.run(world.middleware.on_request(MiddlewareContext(**context), call_next))
     return bool(reached)
 
@@ -635,11 +638,20 @@ def test_any_other_request_is_an_action_on_the_server_and_denied_by_default() ->
         ("alice", "tasks/cancel", "mcp_server", SERVER, False),
         ("alice", "resources/subscribe", "mcp_server", SERVER, False),
         ("alice", "something/new", "mcp_server", SERVER, False),
+        # A request that names no method is refused, and that is on record too.
+        ("", "mcp/unknown", "mcp_server", SERVER, False),
     ]
 
 
 def test_a_completion_is_decided_for_the_prompt_or_resource_it_completes() -> None:
-    world = World()
+    seen: list[Resource] = []
+
+    def rules(request: AuthorizationRequest) -> Decision:
+        assert request.resource is not None
+        seen.append(request.resource)
+        return house_rules(request)
+
+    world = World(rules)
 
     assert passed(
         world,
@@ -648,6 +660,8 @@ def test_a_completion_is_decided_for_the_prompt_or_resource_it_completes() -> No
     )
     reference = SimpleNamespace(ref=SimpleNamespace(type="ref/resource", uri="docs://readme"))
     assert passed(world, method="completion/complete", message=reference)
+    template = {"ref": {"type": "ref/resource", "uri": "users://alice/profile"}}
+    assert passed(world, method="completion/complete", message=template)
     with pytest.raises(MCPError):
         passed(
             world,
@@ -657,8 +671,38 @@ def test_a_completion_is_decided_for_the_prompt_or_resource_it_completes() -> No
     assert world.trail() == [
         ("alice", "completion/complete", "prompt", "greet", True),
         ("alice", "completion/complete", "resource", "docs://readme", True),
+        ("alice", "completion/complete", "resource", "users://alice/profile", True),
         ("alice", "completion/complete", "prompt", "internal", False),
     ]
+    # The same attributes a get or a read is decided with, so a rule on tags
+    # or on a template's parameters covers completion too.
+    assert seen[0].attributes["name"] == "greet" and "tags" in seen[0].attributes
+    assert seen[2].attributes["uri_template"] == "users://{user_id}/profile"
+    assert seen[2].attributes["parameters"] == {"user_id": "alice"}
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"type": "ref/prompt", "name": "no_such_prompt"},
+        {"type": "ref/resource", "uri": "nothing://here"},
+        {"type": "REF/PROMPT", "name": "greet"},
+        {"type": "ref/other", "name": "greet"},
+        {"name": "greet"},
+        None,
+        "greet",
+    ],
+)
+def test_a_completion_for_nothing_the_server_has_is_refused_without_asking_the_policy(
+    reference: object,
+) -> None:
+    world = World(lambda request: Decision.allow("everything"))
+
+    with pytest.raises(MCPError) as caught:
+        passed(world, method="completion/complete", message={"ref": reference})
+
+    assert caught.value.error.code == DENIED
+    assert world.trail() == [("alice", "completion/complete", "mcp_server", SERVER, False)]
 
 
 # --- when something underneath fails ---------------------------------------------------------
@@ -791,3 +835,390 @@ class _quiet:
 
     def __exit__(self, *exc: object) -> None:
         logging.getLogger("access_gate.fastmcp").disabled = False
+
+
+# --- found by review: each of these was a way past the decision, or past the record of it ----
+
+PIN = {"fastmcp": {"version": "1.0"}}
+
+
+def by_tags(request: AuthorizationRequest) -> Decision:
+    assert request.resource is not None
+    tags = request.resource.attributes.get("tags", ())
+    if "admin" in tags and "admin" not in request.subject.roles:
+        return Decision.deny("administrators only")
+    return Decision.allow("not restricted")
+
+
+def versioned() -> World:
+    """A server whose first versions are for administrators and whose second are not."""
+
+    world = World(by_tags, objects={})
+    mcp = world.mcp
+
+    @mcp.tool(name="export", version="1.0", tags={"admin"})
+    def export_all() -> str:
+        world.ran.append("export 1.0")
+        return "everything"
+
+    @mcp.tool(name="export", version="2.0")
+    def export_redacted() -> str:
+        world.ran.append("export 2.0")
+        return "redacted"
+
+    @mcp.prompt(name="brief", version="1.0", tags={"admin"})
+    def full_brief() -> str:
+        return "full"
+
+    @mcp.prompt(name="brief", version="2.0")
+    def short_brief() -> str:
+        return "short"
+
+    @mcp.resource("docs://report", version="1.0", tags={"admin"})
+    def full_report() -> str:
+        world.ran.append("report 1.0")
+        return "full report"
+
+    @mcp.resource("docs://report", version="2.0")
+    def short_report() -> str:
+        world.ran.append("report 2.0")
+        return "short report"
+
+    return world
+
+
+def test_a_pinned_version_is_the_version_that_is_decided() -> None:
+    world = versioned()
+
+    # The newest version is not tagged, so an unpinned call is allowed and runs it.
+    assert world.do(lambda c: c.call_tool_mcp("export", {})).content[0].text == "redacted"
+    # Pinning the administrators' version is decided with that version's tags.
+    error = world.refused(lambda c: c.call_tool_mcp("export", {}, meta=PIN))
+    assert error.error.code == DENIED
+    assert world.ran == ["export 2.0"]
+    decided = [
+        request.resource.attributes
+        for request, _ in world.audit
+        if request.resource is not None and request.resource.kind == "tool"
+    ]
+    assert [(a["version"], a["tags"]) for a in decided] == [("2.0", ()), ("1.0", ("admin",))]
+
+    # A resource and a prompt are decided the same way.
+    assert world.do(lambda c: c.read_resource("docs://report"))[0].text == "short report"
+    assert world.refused(lambda c: c.read_resource("docs://report", version="1.0")).error.code == (
+        DENIED
+    )
+    world.do(lambda c: c.get_prompt("brief"))
+    assert world.refused(lambda c: c.get_prompt("brief", version="1.0")).error.code == DENIED
+    assert world.ran == ["export 2.0", "report 2.0"]
+
+    world.token = token(roles=["admin"])
+    assert world.do(lambda c: c.call_tool_mcp("export", {}, meta=PIN)).content[0].text == (
+        "everything"
+    )
+    assert world.do(lambda c: c.read_resource("docs://report", version="1.0"))[0].text == (
+        "full report"
+    )
+
+
+def test_a_version_the_server_does_not_have_is_denied_like_any_unknown_name() -> None:
+    world = versioned()
+    missing = {"fastmcp": {"version": "9.9"}}
+
+    assert world.refused(lambda c: c.call_tool_mcp("export", {}, meta=missing)).error.code == DENIED
+    assert world.refused(lambda c: c.get_prompt("brief", version="9.9")).error.code == DENIED
+    assert world.refused(lambda c: c.read_resource("docs://report", version="9.9")).error.code == (
+        DENIED
+    )
+    assert world.ran == []
+
+
+class Cache(Middleware):
+    """Stands in for any middleware that answers a repeated request itself."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, Any] = {}
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        name = context.message.name
+        if name not in self.stored:
+            self.stored[name] = await call_next(context)
+        return self.stored[name]
+
+
+class ResponseCachingMiddleware(Cache):
+    """Named as FastMCP's own caching middleware is."""
+
+
+def test_listed_first_every_repeated_request_is_still_decided() -> None:
+    world = World()
+    world.mcp.add_middleware(Cache())
+    call = lambda c: c.call_tool_mcp("wipe", {})  # noqa: E731
+
+    world.token = token(roles=["admin"])
+    assert world.do(call).content[0].text == "wiped"
+    # The cache now holds the answer; a caller who may not have it is refused.
+    world.token = token("bob", roles=["user"])
+    assert world.refused(call).error.code == DENIED
+    assert world.trail(lists=False) == [
+        ("alice", "tools/call", "tool", "wipe", True),
+        ("bob", "tools/call", "tool", "wipe", False),
+    ]
+
+
+def test_behind_a_caching_middleware_every_request_is_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world = World()
+    world.mcp.middleware.insert(0, ResponseCachingMiddleware())
+    world.token = token(roles=["admin"])
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        for call in (
+            lambda c: c.call_tool_mcp("wipe", {}),
+            lambda c: c.list_tools(),
+            lambda c: c.read_resource("docs://readme"),
+            lambda c: c.get_prompt("greet", {"name": "x"}),
+        ):
+            assert world.refused(call).error.code == UNAVAILABLE
+    assert world.ran == [] and world.audit == []
+    assert "is listed after ResponseCachingMiddleware" in caplog.text
+    assert "listed first" in caplog.text
+
+
+def test_fastmcps_own_caching_middleware_is_recognised() -> None:
+    caching = pytest.importorskip("fastmcp.server.middleware.caching")
+    world = World()
+    world.mcp.middleware.insert(0, caching.ResponseCachingMiddleware())
+
+    assert world.refused(lambda c: c.list_tools()).error.code == UNAVAILABLE
+    # After it, nothing is wrong: the cache only ever holds what was allowed,
+    # and it is asked after the decision.
+    after = World()
+    after.mcp.add_middleware(caching.ResponseCachingMiddleware())
+    assert after.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"})).content[0].text == (
+        "customer 42"
+    )
+
+
+def test_a_mapping_cannot_change_the_arguments_the_tool_gets() -> None:
+    def meddle(arguments: Mapping[str, Any]) -> tuple[str, Resource]:
+        arguments["ids"].append("7")  # a list would let this through
+        return "customer:read-any", Resource("customer", "42")
+
+    world = World(objects={"sum_ids": meddle})
+
+    @world.mcp.tool
+    def sum_ids(ids: list[str]) -> str:
+        world.ran.append(f"sum_ids {ids}")
+        return ",".join(ids)
+
+    error = world.refused(lambda c: c.call_tool_mcp("sum_ids", {"ids": ["1"]}))
+
+    assert error.error.code == MAPPING_FAILED
+    assert world.ran == []
+
+
+def test_a_mapping_reads_nested_arguments_as_frozen_values() -> None:
+    seen: list[Any] = []
+
+    def read(arguments: Mapping[str, Any]) -> tuple[str, Resource]:
+        seen.append(arguments)
+        return "customer:read-any", Resource("customer", arguments["filter"]["ids"][0])
+
+    world = World(objects={"find": read})
+
+    @world.mcp.tool
+    def find(filter: dict[str, Any]) -> str:
+        return "found"
+
+    result = world.do(lambda c: c.call_tool_mcp("find", {"filter": {"ids": ["42", "43"]}}))
+
+    assert result.content[0].text == "found"
+    assert seen[0]["filter"]["ids"] == ("42", "43")
+    with pytest.raises(TypeError):
+        seen[0]["filter"]["ids"] = ()
+
+
+def test_a_mapping_that_never_stops_is_cut_off() -> None:
+    def endless(arguments: Mapping[str, Any]) -> Any:
+        while True:
+            yield "customer:read", Resource("customer", "42")
+
+    world = World(objects={"get_customer": endless})
+
+    error = world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    assert error.error.code == MAPPING_FAILED
+    assert world.ran == []
+
+
+def test_a_refusal_for_a_failed_mapping_is_on_record() -> None:
+    world = World()
+
+    world.refused(lambda c: c.call_tool_mcp("get_customer", {}))
+
+    request, decision = world.audit[-1]
+    assert (request.action, request.resource.identifier, decision.allowed) == (  # type: ignore[union-attr]
+        "tools/call",
+        "get_customer",
+        False,
+    )
+    assert decision.reason == "The object the call touches could not be worked out."
+    assert decision.policy == "access_gate.fastmcp"
+
+
+def test_a_refusal_for_a_caller_who_could_not_be_identified_is_on_record() -> None:
+    def down(token: Any) -> Subject:
+        raise RuntimeError("introspection failed for tok-SECRET")
+
+    world = World(subject_resolver=down)
+
+    assert world.refused(lambda c: c.list_tools()).error.code == UNAVAILABLE
+
+    ((request, decision),) = world.audit
+    assert (request.subject.authenticated, request.action, decision.allowed) == (
+        False,
+        "tools/list",
+        False,
+    )
+    assert decision.reason == "The caller could not be identified."
+
+
+def test_a_refusal_for_a_decision_that_could_not_be_made_is_on_record() -> None:
+    world = World()
+    recorded: list[Decision] = []
+
+    def broken(request: AuthorizationRequest) -> Decision:
+        raise RuntimeError("policy store is down")
+
+    world.middleware._decider = SimpleNamespace(  # type: ignore[assignment]
+        decide=broken,
+        permitted_actions=world.engine.permitted_actions,
+        record_denial=lambda request, decision: recorded.append(decision),
+    )
+
+    assert world.refused(lambda c: c.list_tools()).error.code == UNAVAILABLE
+    assert [decision.reason for decision in recorded] == ["The decision could not be made."]
+
+
+def test_the_text_of_an_exception_is_not_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def down(token: Any) -> Subject:
+        raise RuntimeError("introspection failed for tok-SECRET")
+
+    def parse(arguments: Mapping[str, Any]) -> tuple[str, Resource]:
+        return "customer:read", Resource("customer", str(int(arguments["id"])))
+
+    with caplog.at_level(logging.INFO, logger="access_gate.fastmcp"):
+        World(subject_resolver=down).refused(lambda c: c.list_tools())
+        World(objects={"get_customer": parse}).refused(
+            lambda c: c.call_tool_mcp("get_customer", {"id": "ARG-SECRET"})
+        )
+
+    assert "(RuntimeError)" in caplog.text and "(ValueError)" in caplog.text
+    assert "tok-SECRET" not in caplog.text and "ARG-SECRET" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    # The traceback is there for whoever turns DEBUG on.
+    with caplog.at_level(logging.DEBUG, logger="access_gate.fastmcp"):
+        World(subject_resolver=down).refused(lambda c: c.list_tools())
+    assert "tok-SECRET" in caplog.text
+
+
+def test_a_mapping_for_a_tool_the_server_does_not_have_is_reported_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world = World(
+        objects={
+            "get_customer": lambda a: ("customer:read", Resource("customer", a["id"])),
+            "renamed_tool": lambda a: ("customer:read", Resource("customer", a["id"])),
+        }
+    )
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+        world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
+
+    reports = [record for record in caplog.records if "renamed_tool" in record.getMessage()]
+    assert len(reports) == 1
+    assert "runs without its object check" in reports[0].getMessage()
+    assert "'get_customer'" not in caplog.text
+
+
+def probe(world: World, uri: str) -> None:
+    context = MiddlewareContext(
+        message=SimpleNamespace(uri=uri, meta=None),
+        method="resources/read",
+        fastmcp_context=SimpleNamespace(fastmcp=world.mcp),  # type: ignore[arg-type]
+    )
+    asyncio.run(world.middleware.check_resource_access(context))
+
+
+def test_fastmcps_own_question_is_answered_its_way_and_is_not_a_read() -> None:
+    world = World()
+
+    probe(world, "docs://readme")
+    probe(world, "users://alice/profile")
+    for uri in ("users://bob/profile", "nothing://here"):
+        with pytest.raises(AuthorizationError):
+            probe(world, uri)
+    # Nothing was read, so nothing is on record.
+    assert world.audit == []
+
+    world.token = None
+    with pytest.raises(AuthorizationError):
+        probe(world, "docs://readme")
+    assert world.audit == []
+
+
+def test_a_probe_that_cannot_be_answered_is_refused(caplog: pytest.LogCaptureFixture) -> None:
+    def broken(*args: Any, **kwargs: Any) -> frozenset[str]:
+        raise RuntimeError("policy store is down")
+
+    world = World()
+    world.middleware._decider = SimpleNamespace(  # type: ignore[assignment]
+        decide=world.engine.decide, permitted_actions=broken
+    )
+
+    with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
+        with pytest.raises(AuthorizationError):
+            probe(world, "docs://readme")
+        failing = World(subject_resolver=lambda token: 1 / 0)
+        with pytest.raises(AuthorizationError):
+            probe(failing, "docs://readme")
+    assert failing.audit == []
+
+
+def test_roles_are_a_list_of_names_and_never_the_keys_of_a_mapping() -> None:
+    def resolve(claim: object) -> Subject | None:
+        return subject_from_token(roles=lambda claims: claims["roles"])(token(roles=claim))  # type: ignore[return-value]
+
+    assert resolve(["a", "b"]).roles == {"a", "b"}  # type: ignore[union-attr]
+    assert resolve(("a",)).roles == {"a"}  # type: ignore[union-attr]
+    assert resolve({"a"}).roles == {"a"}  # type: ignore[union-attr]
+    # Keycloak's resource_access is a mapping of clients; {"admin": False} names no role.
+    assert resolve({"admin": False, "user": True}) is None
+    assert resolve({"account": {"roles": ["x"]}}) is None
+    assert resolve(iter(["admin"])) is None
+
+
+@pytest.mark.parametrize("identifier", [" ", " alice", "alice ", "alice\nadmin", "al\x00ice", "\t"])
+def test_a_subject_that_is_not_a_plain_name_is_not_accepted(identifier: str) -> None:
+    assert subject_from_token()(token(identifier)) is None
+
+
+def test_scopes_given_as_one_string_are_split_into_scopes() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    def rules(request: AuthorizationRequest) -> Decision:
+        seen.append(request.context)
+        return Decision.allow("ok")
+
+    world = World(rules)
+    world.token = token(roles=["user"])
+    world.token.scopes = "mcp read"
+
+    world.do(lambda c: c.list_prompts())
+
+    assert seen[0]["scopes"] == ("mcp", "read")

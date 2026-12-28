@@ -31,7 +31,7 @@ NATO, government, or regulatory certification.
 | Audit log lines cannot be forged or broken by hostile values, and metric labels are bounded | `observability.py` | `tests/test_observability.py` |
 | Runtime cost has explicit regression limits | indexed policies and bounded collections | `authorization_benchmark --enforce` |
 | Release bytes are traceable | locked build tools, reproducibility, SPDX, checksums, PyPI (PEP 740) attestations | publish workflow and release-tool tests |
-| The FastMCP middleware decides every tool call, read, prompt and list before the server acts, denies without a subject, refuses when a mapping, a resolver or the engine fails, and answers an unknown name like a denied one | `adapters/fastmcp.py` | `tests/test_fastmcp_adapter.py` (a real FastMCP server and in-memory client) |
+| The FastMCP middleware decides every tool call, read, prompt and list before the server acts, denies without a subject, refuses when a mapping, a resolver or the engine fails and audits the refusal, decides the version a request pins, refuses to run behind FastMCP's response cache, and answers an unknown name like a denied one | `adapters/fastmcp.py` | `tests/test_fastmcp_adapter.py` (a real FastMCP server and in-memory client) |
 | The AuthZEN decision point answers only an authenticated caller, believes no role in a request by default, refuses an invalid request whole, and answers `false` for anything it cannot evaluate; it gives the answers of the Basic and Batch levels of the AuthZEN certification scenario | `authzen.py` | `tests/test_authzen.py`, `tests/test_authzen_scenario.py` |
 
 ## Evidence commands

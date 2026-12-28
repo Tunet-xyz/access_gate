@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A tool call, a resource read, a prompt and each list are audited decisions
   made before the server acts; `objects` maps a tool to the object a call
   touches, which is decided as well; lists leave out what the caller may not
-  use. `subject_resolver` is required and `subject_from_token()` reads no
+  use. A pinned version is decided as that version, the middleware refuses to
+  run behind FastMCP's response cache, and every refusal is audited. `subject_resolver` is required and `subject_from_token()` reads no
   role unless told where the token keeps them. A request without a subject is
   denied, over stdio too; a name the server does not have is denied like one
   that is not allowed; a failure to decide refuses. The names and error codes
