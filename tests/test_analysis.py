@@ -82,7 +82,7 @@ def test_an_ordinary_set_has_no_findings() -> None:
         grant(ROLE.is_in(["editor", "admin"]), "editors", actions={READ, EDIT}),
         deny(STATUS.equals("archived"), "no-archived-edits", actions={EDIT}),
         grant(
-            AnyOf(ROLE.equals("auditor"), Not(ContextAttribute("external").equals(True))),
+            AnyOf(ROLE.equals("auditor"), ContextAttribute("external").equals(False)),
             "auditor-or-internal",
         ),
     ]
@@ -209,7 +209,10 @@ def test_an_operator_that_cannot_be_applied_to_its_literal(
     ],
 )
 def test_comparisons_that_can_go_either_way_are_not_reported(comparison: Comparison) -> None:
-    assert lint_policies([grant(comparison)]) == ()
+    # A grant that only excludes has a note of its own, which is not about the comparison.
+    found = [f for f in lint_policies([grant(comparison)]) if f.code != "grant-by-exclusion"]
+
+    assert found == []
 
 
 @pytest.mark.parametrize(
@@ -617,6 +620,67 @@ def test_a_finding_is_a_plain_record_and_every_code_is_documented() -> None:
     ]
     with pytest.raises(TypeError):
         LINT_CODES["new"] = "x"  # type: ignore[index]
+
+
+# --- grants that only exclude ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        STATUS.not_equals("archived"),
+        STATUS.is_not_in(["archived", "deleted"]),
+        Not(STATUS.equals("archived")),
+        Not(STATUS.is_in(["archived"])),
+        AllOf(STATUS.not_equals("archived"), ROLE.not_equals("guest")),
+        AnyOf(ROLE.equals("admin"), STATUS.not_equals("archived")),
+        Not(AnyOf(STATUS.equals("archived"), STATUS.equals("deleted"))),
+        Not(AllOf(STATUS.equals("archived"), ROLE.equals("guest"))),
+    ],
+)
+def test_a_grant_that_only_excludes_is_a_note(condition: Any) -> None:
+    found = lint_policies([grant(condition)])
+
+    assert [(f.code, f.severity, f.policy) for f in found] == [
+        ("grant-by-exclusion", "note", "grant")
+    ]
+    assert "a null" in found[0].message
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        ROLE.equals("admin"),
+        AllOf(ROLE.equals("staff"), STATUS.not_equals("archived")),
+        AnyOf(ROLE.equals("admin"), ROLE.equals("owner")),
+        Not(STATUS.not_equals("published")),  # the same as equals
+        Not(AnyOf(STATUS.not_equals("draft"), ROLE.not_equals("author"))),
+        AllOf(ROLE.equals("staff"), Not(STATUS.is_in(["archived"]))),
+    ],
+)
+def test_a_grant_that_also_requires_something_is_not(condition: Any) -> None:
+    assert "grant-by-exclusion" not in {f.code for f in lint_policies([grant(condition)])}
+
+
+def test_a_null_is_what_the_note_is_about() -> None:
+    # The decision the note warns of: a null status is "not archived".
+    policy = grant(STATUS.not_equals("archived"))
+    engine = AuthorizationEngine([policy])
+    (action,) = policy.actions or ()
+
+    def allowed(attributes: dict[str, object]) -> bool:
+        return engine.authorize(
+            Subject("u"), action, Resource("document", "1", attributes=attributes)
+        ).allowed
+
+    assert allowed({"status": None}) and allowed({"status": "anything else"})
+    assert not allowed({}) and not allowed({"status": "archived"})
+
+
+def test_a_deny_rule_that_excludes_is_not_noted() -> None:
+    codes = {f.code for f in lint_policies([deny(STATUS.not_equals("published"))])}
+
+    assert "grant-by-exclusion" not in codes
 
 
 def test_a_literal_value_never_appears_in_a_message() -> None:

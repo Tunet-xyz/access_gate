@@ -63,6 +63,10 @@ LINT_CODES: Final[Mapping[str, str]] = MappingProxyType(
             "request with a missing attribute passes it."
         ),
         "grants-every-action": "A policy that can allow and is not limited to named actions.",
+        "grant-by-exclusion": (
+            "A grant whose condition asks only that values differ or are absent, so every "
+            "other value is allowed, a null included."
+        ),
         "duplicate-name": "Two policies with the same name.",
         "duplicate-rule": "Two policies that differ only in name.",
         "grant-shadowed-by-deny": (
@@ -76,7 +80,15 @@ LINT_CODES: Final[Mapping[str, str]] = MappingProxyType(
 #: The codes that are notes: a choice to review, which may well be intended.
 #: Every other code is a warning: something in the policies cannot do what it
 #: was written to do.
-LINT_NOTES: Final = frozenset({"deny-rule-skips-unknown", "grants-every-action"})
+LINT_NOTES: Final = frozenset(
+    {"deny-rule-skips-unknown", "grants-every-action", "grant-by-exclusion"}
+)
+
+# Comparisons that say what a value must be, and those that say what it must not be.
+_INCLUDING: Final = frozenset(
+    {"eq", "in", "contains", "intersects", "subset_of", "superset_of", "exists"}
+)
+_EXCLUDING: Final = frozenset({"neq", "not_in", "not_contains", "not_exists"})
 
 _MATCH: Final = "match"
 _NO_MATCH: Final = "no_match"
@@ -527,6 +539,18 @@ def _policy_findings(analysis: _Analysis) -> list[PolicyFinding]:
             "request with a missing or malformed attribute passes it. Use "
             "on_indeterminate deny unless that is intended.",
         )
+    if (
+        policy.match_effect is Effect.ALLOW
+        and _MATCH in states
+        and states != {_MATCH}
+        and _by_exclusion(policy.condition)
+    ):
+        report(
+            "grant-by-exclusion",
+            "The policy allows when its condition matches, and the condition asks only "
+            "that values differ or are absent. Every other value is allowed, a null "
+            "included. Require what the request must be, and exclude with a deny rule.",
+        )
     if policy.actions is None and _ALLOW in outcomes:
         report(
             "grants-every-action",
@@ -534,6 +558,30 @@ def _policy_findings(analysis: _Analysis) -> list[PolicyFinding]:
             "including ones added later.",
         )
     return found
+
+
+def _by_exclusion(condition: Condition, negated: bool = False) -> bool:
+    """Whether the condition can match without any value being what it must be.
+
+    ``department neq "contractor"`` matches for every other department and
+    for a null. A condition that also requires something, as in ``all_of``
+    with a role, does not count; neither does an ordered comparison or an
+    operator this analysis does not know.
+    """
+
+    kind = type(condition)
+    if kind is Comparison:
+        operator = cast(Comparison, condition).operator
+        return operator in (_INCLUDING if negated else _EXCLUDING)
+    if kind is Not:
+        return _by_exclusion(cast(Not, condition).condition, not negated)
+    if kind is AllOf or kind is AnyOf:
+        children = [
+            _by_exclusion(child, negated) for child in cast(AllOf, condition).conditions
+        ]
+        # Negated, a group swaps: not(all_of) matches when any member fails.
+        return all(children) if (kind is AllOf) is not negated else any(children)
+    return False
 
 
 def _denies_whenever(grant: _Analysis, other: _Analysis) -> bool:

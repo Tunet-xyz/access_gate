@@ -213,6 +213,7 @@ literal value from a policy.
 | `action-never-allowed` | warning | Only deny rules apply to an action, so nothing can allow it. |
 | `deny-rule-skips-unknown` | note | A deny rule with `on_indeterminate` set to abstain: a request with a missing or malformed attribute passes it. |
 | `grants-every-action` | note | A policy that can allow and names no actions, so it also allows actions added later. |
+| `grant-by-exclusion` | note | *New after 1.2.* A grant whose condition asks only that values differ or are absent (`neq`, `not_in`, `not_contains`, `not_exists`, or a negation of their opposites), such as `status neq "archived"`. Every other value is allowed, and so is a null: `null` is not `"archived"`. Require what the request must be and exclude with a deny rule. A grant that also requires something (`all_of` with a role) is not reported. |
 
 A warning is something that cannot do what it was written to do. A note is a
 choice that is sometimes right: filter the codes you have reviewed, and never

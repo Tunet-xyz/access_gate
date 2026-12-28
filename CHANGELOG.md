@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `access_gate.testing.compare_policy_sets(before, after, cases)` is the
   Python form and returns a `PolicySetComparison`. Cases that are decided
   alike do not show that two policy sets are equivalent.
+- Lint note `grant-by-exclusion`: a grant whose condition asks only that
+  values differ or are absent, such as `status neq "archived"`, which allows
+  every other value and a null. It is a note, so it changes the exit status
+  of `accessgate lint` only with `--strict`.
 - Reports for CI: `accessgate test --junit` prints a JUnit XML report with one
   test for each case (and, with `--require-exercised` or `--min-coverage`,
   one for each unexercised policy and for the percentage), and
