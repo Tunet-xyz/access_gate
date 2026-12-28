@@ -128,24 +128,71 @@ are followed. A WebSocket route is listed with the method `WEBSOCKET`.
 
 **Starlette.** A plain Starlette endpoint awaits the dependency itself, so
 there is nothing for the audit to see: mark it with `@checks_inside`. An
-`HTTPEndpoint`'s own `head` or `options` handler is a row.
+`HTTPEndpoint` has a row for each handler Starlette will call: `get`, `post`
+and the rest, its own `head` or `options`, and `query`. A Starlette release
+that sends any method to the attribute of that name (before it kept a list of
+allowed methods) reaches every lower-case method of the class that takes a
+request, so each of those is a row as well: `PURGE /reports` calls
+`purge()`. Guard it, or mark it `@exempt` with the reason.
 
 ### A guard that is there but may not run
 
-A mark says the guard is on the view, not that it runs first. Two cases are
-reported as `declared`, with a note, instead of `guarded`:
+A mark says the guard is on the view, not that it runs first. A route is
+`guarded` only when everything a request passes before the guard is known to
+call it. Otherwise it is `declared`, with a note that names what is in the
+way:
 
-- **A class that replaces the dispatcher** (`dispatch()` in Django and
-  Starlette, `dispatch_request()` in Flask) with code that is not the
-  framework's. It may never call the handler that carries the guard. This
-  includes a base class from another library: the audit cannot tell that its
-  dispatcher calls the handler.
+- **A class that replaces the dispatcher** (`dispatch()` in Django, Django
+  REST framework and Starlette, `dispatch_request()` in Flask) with code that
+  is not the framework's. It may never call the handler that carries the
+  guard. This includes a base class from another library: the audit cannot
+  tell that its dispatcher calls the handler.
 - **A caching decorator outside the guard**: `cache_page(...)` around a
   guarded view, `functools.lru_cache`, Flask-Caching's `cached`. A cached
-  response is served to the next caller without a decision. Put the guard
-  outside the cache. A cache is recognised by its name (a wrapper that holds
-  an object whose type has `cache` in its name), so one the audit does not
-  recognise is still reported as `guarded`.
+  response is served to the next caller without a decision.
+- **Any other decorator the audit does not know**, such as one of your own or
+  Django's `condition()`, which can answer `304` before the view runs. The
+  audit does not guess that an unknown decorator is harmless.
+
+Where the decorator is does not matter: above the guard on the view or the
+handler, earlier in a `method_decorator([...])` list (the first one listed
+is the outermost), on `dispatch()` while the guard is on `get()`, around
+`as_view()` in the URLconf, or in a Flask `MethodView`'s `decorators` after
+the guard (the last one listed is the outermost). For a DRF view it is the
+same for `AccessGatePermission`: a cache on `dispatch()` or around
+`as_view()` answers before the permission is checked, while one on the
+handler is behind it.
+
+**The fix is to put the guard outermost.** A cache under the guard is behind
+the decision.
+
+Known to call through, so a guard under them stays `guarded`: Django's
+`csrf_exempt`, `csrf_protect`, `never_cache`, `cache_control`,
+`login_required` and the other `django.contrib.auth` decorators,
+`require_http_methods` and its kin, the `vary_on_*`, clickjacking and
+`sensitive_*` decorators, `gzip_page`, `conditional_page`, and
+`method_decorator` of any of these; Flask-Login's `login_required`;
+Starlette's `requires`. Some of them refuse a request; none answers it with
+what the view returned.
+
+For a decorator of your own that belongs above the guard and always calls
+the view, vouch for the function it returns:
+
+```python
+from access_gate.routes import passes_through
+
+def timed(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        with timer(view.__name__):
+            return view(*args, **kwargs)
+    return passes_through(wrapper)
+```
+
+That is your word, as `@checks_inside` is: the audit does not read the
+wrapper. A decorator that copies a view's attributes without `functools.wraps`
+(so that it does not say what it wraps) cannot be vouched for from outside;
+it is reported as `declared`.
 
 ## What it does not do
 

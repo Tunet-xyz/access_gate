@@ -20,6 +20,7 @@ from access_gate import (  # noqa: E402
     AuthorizationEngine,
     AuthorizationRequest,
     Decision,
+    ErrorMode,
     FunctionPolicy,
     Resource,
     Subject,
@@ -702,7 +703,12 @@ def test_a_completion_for_nothing_the_server_has_is_refused_without_asking_the_p
         passed(world, method="completion/complete", message={"ref": reference})
 
     assert caught.value.error.code == DENIED
-    assert world.trail() == [("alice", "completion/complete", "mcp_server", SERVER, False)]
+    # Refused as the kind of thing the reference names, where it names one.
+    kind, name = {
+        "ref/prompt": ("prompt", "no_such_prompt"),
+        "ref/resource": ("resource", "nothing://here"),
+    }.get(reference.get("type") if isinstance(reference, dict) else "", ("mcp_server", SERVER))
+    assert world.trail() == [("alice", "completion/complete", kind, name, False)]
 
 
 # --- when something underneath fails ---------------------------------------------------------
@@ -1245,8 +1251,16 @@ def test_a_denials_data_does_not_tell_a_hidden_tool_from_an_unknown_one() -> Non
             other.error.message,
             other.error.data,
         )
-    # Working out that data audited nothing more: one record for each refusal.
-    assert [allowed for *_rest, allowed in world.trail()] == [False] * 4
+    # A hidden name is audited once, with its decision. An unknown one twice:
+    # as unknown, and with the decision it was answered with.
+    assert [(name, allowed) for _who, _action, _kind, name, allowed in world.trail()] == [
+        ("wipe", False),
+        ("no_such_tool", False),
+        ("no_such_tool", False),
+        ("internal", False),
+        ("no_such_prompt", False),
+        ("no_such_prompt", False),
+    ]
     assert world.ran == []
 
 
@@ -1294,3 +1308,116 @@ def test_a_context_that_cannot_be_built_for_the_entries_lists_nothing(
     with caplog.at_level(logging.ERROR, logger="access_gate.fastmcp"):
         assert world.do(lambda c: c.list_tools()) == []
     assert "could not build the context" in caplog.text
+
+
+# --- found in a second review: hidden and unknown names, however the decision goes ---------------
+
+
+def _challenge(request: AuthorizationRequest) -> Decision:
+    return Decision.allow("lists") if request.action in LISTS else step_up(request)
+
+
+def _same(world: World, hidden: Callable[[Client], Any], unknown: Callable[[Client], Any]) -> Any:
+    one, other = world.refused(hidden), world.refused(unknown)
+    assert (one.error.code, one.error.message, one.error.data) == (
+        other.error.code,
+        other.error.message,
+        other.error.data,
+    )
+    return one.error
+
+
+def test_a_policy_that_reads_tags_answers_an_unknown_name_like_an_untagged_one() -> None:
+    def by_tags(request: AuthorizationRequest) -> Decision:
+        resource = request.resource
+        assert resource is not None
+        if request.action not in LISTS and "public" not in resource.attributes["tags"]:
+            return step_up(request)
+        return Decision.allow("public")
+
+    world = World(by_tags, denial_data=challenge_data)
+
+    error = _same(
+        world,
+        lambda c: c.call_tool_mcp("copy_customer", {"source": "1", "target": "2"}),
+        lambda c: c.call_tool_mcp("no_such_tool", {}),
+    )
+    assert error.data is not None
+
+
+def test_a_decider_that_cannot_explain_answers_both_alike() -> None:
+    class Plain:
+        def __init__(self, engine: AuthorizationEngine) -> None:
+            self.decide = engine.decide
+            self.permitted_actions = engine.permitted_actions
+            self.record_denial = engine.record_denial
+
+    world = World(_challenge, denial_data=challenge_data)
+    world.middleware._decider = Plain(world.engine)
+
+    error = _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+    assert error.data is not None
+
+
+def test_a_failing_audit_sink_answers_both_alike() -> None:
+    world = World(_challenge, denial_data=challenge_data)
+
+    class Broken:
+        def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+            raise RuntimeError("the audit store is down")
+
+    world.middleware._decider = AuthorizationEngine(
+        [FunctionPolicy("house", _challenge)], audit_sink=Broken()
+    )
+
+    _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+
+
+def test_a_policy_that_raises_answers_both_alike() -> None:
+    def raising(request: AuthorizationRequest) -> Decision:
+        if request.action in LISTS:
+            return Decision.allow("lists")
+        raise RuntimeError("the directory is down")
+
+    world = World(raising)
+    world.middleware._decider = AuthorizationEngine(
+        [FunctionPolicy("house", raising)], policy_error_mode=ErrorMode.RAISE
+    )
+
+    error = _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+    assert error.code == UNAVAILABLE
+
+
+def test_a_completion_for_an_unknown_prompt_is_answered_like_one_for_a_hidden_prompt() -> None:
+    from mcp.types import PromptReference
+
+    def prompts_need_step_up(request: AuthorizationRequest) -> Decision:
+        resource = request.resource
+        assert resource is not None
+        return step_up(request) if resource.kind == "prompt" else Decision.allow("other")
+
+    world = World(prompts_need_step_up, denial_data=challenge_data)
+
+    def complete(name: str) -> Callable[[Client], Any]:
+        return lambda c: c.complete_mcp(
+            PromptReference(type="ref/prompt", name=name), {"name": "name", "value": "a"}
+        )
+
+    assert _same(world, complete("internal"), complete("no_such_prompt")).data is not None
+
+
+def test_an_unknown_name_the_policies_would_allow_is_still_refused_and_not_audited_as_allowed() -> (
+    None
+):
+    world = World(lambda request: Decision.allow("anything"))
+
+    error = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {}))
+
+    assert (error.error.code, error.error.data) == (DENIED, None)
+    assert world.trail() == [("alice", "tools/call", "tool", "no_such_tool", False)]

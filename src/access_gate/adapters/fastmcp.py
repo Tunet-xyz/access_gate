@@ -306,7 +306,7 @@ class AccessGateMiddleware(Middleware):
         requested = context.message.name
         tool = await self._lookup(context, "get_tool", requested, self._version(context, caller))
         if tool is None:
-            self._refuse(caller, "tools/call", Resource("tool", _text(requested)))
+            self._refuse(caller, "tools/call", _unknown("tool", requested))
         resource = _component("tool", tool.name, tool)
         self._decide(caller, "tools/call", resource)
         await self._report_unknown_objects(context, tool.name)
@@ -321,7 +321,7 @@ class AccessGateMiddleware(Middleware):
         caller = await self._caller(context, "resources/read")
         resource = await self._read_target(context, caller)
         if resource is None:
-            self._refuse(caller, "resources/read", Resource("resource", _text(context.message.uri)))
+            self._refuse(caller, "resources/read", _unknown("resource", context.message.uri, ""))
         self._decide(caller, "resources/read", cast(Resource, resource))
         return await call_next(context)
 
@@ -359,7 +359,7 @@ class AccessGateMiddleware(Middleware):
             context, "get_prompt", requested, self._version(context, caller)
         )
         if prompt is None:
-            self._refuse(caller, "prompts/get", Resource("prompt", _text(requested)))
+            self._refuse(caller, "prompts/get", _unknown("prompt", requested))
         self._decide(caller, "prompts/get", _component("prompt", prompt.name, prompt))
         return await call_next(context)
 
@@ -537,38 +537,34 @@ class AccessGateMiddleware(Middleware):
         action: str,
         resource: Resource,
     ) -> None:
-        """Deny what the server does not have, as it would deny what is not allowed."""
+        """Deny what the server does not have, as it would deny what is not allowed.
 
-        self._record(caller[1], action, resource, "The server has nothing by that name.", caller[2])
-        raise self._denial_of_unknown(caller, action, resource)
-
-    def _denial_of_unknown(
-        self,
-        caller: tuple[Any, Subject, Mapping[str, object]],
-        action: str,
-        resource: Resource,
-    ) -> MCPError:
-        """The error for a name the server does not have.
-
-        With ``denial_data``, a denial of something that exists can carry
-        data, such as a step-up challenge. The same is worked out for the
-        unknown name, without auditing a second decision, so that the data
-        does not tell a hidden tool from one that does not exist.
+        The refusal is audited, and then the name is decided as one the
+        server has would be: by the same policies, through the same audit
+        sink, with the same handling of a failure. So the answer does not
+        tell an unknown name from a hidden one: not by its data (a step-up
+        challenge, with ``denial_data``) and not by how a failure shows.
+        A name the policies would allow is refused all the same, and is not
+        decided, so that nothing is audited as allowed that did not run.
         """
 
+        self._record(caller[1], action, resource, "The server has nothing by that name.", caller[2])
+        allowed = False
         explain = getattr(self._decider, "explain", None)
-        if self._denial_data is not None and callable(explain):
+        if callable(explain):
             try:
                 decision = explain(
                     AuthorizationRequest(
                         subject=caller[1], action=action, resource=resource, context=caller[2]
                     )
                 ).decision
-                if isinstance(decision, Decision) and decision.allowed is not True:
-                    return self._denial(decision)
-            except Exception as error:
-                _log("AccessGate could not work out the denial of an unknown name", error)
-        return MCPError(code=DENIED, message="Access denied.")
+                allowed = isinstance(decision, Decision) and decision.allowed is True
+            except Exception:
+                # Deciding fails below as it would for a name the server has.
+                allowed = False
+        if not allowed:
+            self._decide(caller, action, resource)
+        raise MCPError(code=DENIED, message="Access denied.")
 
     def _record(
         self,
@@ -735,16 +731,22 @@ class AccessGateMiddleware(Middleware):
         reference = _member(context.message, "ref")
         kind = _member(reference, "type")
         target: Resource | None = None
+        # What is refused when the server has nothing by that name: of the
+        # kind the reference names, so that it is decided as that kind is.
+        unknown = self._server(context)
         if kind == "ref/prompt":
             name = _member(reference, "name")
+            unknown = _unknown("prompt", name)
             prompt = await self._lookup(context, "get_prompt", name, None)
             if prompt is not None:
                 target = _component("prompt", prompt.name, prompt)
         elif kind == "ref/resource":
-            target = await self._read_target(context, caller, _member(reference, "uri"))
+            uri = _member(reference, "uri")
+            unknown = _unknown("resource", uri, "")
+            target = await self._read_target(context, caller, uri)
         if target is None:
             # Nothing the server has, or a kind of reference this does not know.
-            self._refuse(caller, method, self._server(context))
+            self._refuse(caller, method, unknown)
         return cast(Resource, target)
 
     @staticmethod
@@ -793,6 +795,17 @@ def _is_check(value: object) -> bool:
         and bool(value[0])
         and isinstance(value[1], Resource)
     )
+
+
+def _unknown(kind: str, identifier: object, name: str | None = None) -> Resource:
+    """A name the server does not have, with the attributes every component has.
+
+    A policy that reads ``attributes["tags"]`` then decides it as it decides
+    an untagged component, and does not fail for unknown names alone.
+    """
+
+    text = _text(identifier)
+    return Resource(kind, text, {"name": text if name is None else name, "tags": ()})
 
 
 def _component(

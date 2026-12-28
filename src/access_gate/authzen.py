@@ -31,6 +31,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
@@ -212,6 +213,34 @@ def bearer_authenticator(tokens: Mapping[str, str]) -> Callable[[Mapping[str, st
     return authenticate
 
 
+def _session_keys(decider: object, depth: int = 0) -> frozenset[str]:
+    """The context keys the session policies of a decider read, where they can be seen.
+
+    Looked for in the decider's own ``policies`` and in the engine it wraps
+    (``engine``, ``primary``, ``candidate``), as they are now: policies a
+    ``ManagedPolicySet`` loads later are not seen. Looking never fails; a
+    decider that shows nothing gives nothing.
+    """
+
+    found: set[str] = set()
+    # An inspection for a warning must not refuse a decider.
+    with suppress(Exception):
+        policies = getattr(decider, "policies", None)
+        if isinstance(policies, tuple | list):
+            found.update(
+                policy.context_key
+                for policy in policies
+                if isinstance(policy, SessionAssurancePolicy)
+                and isinstance(policy.context_key, str)
+            )
+        if depth < 4:
+            for name in ("engine", "primary", "candidate"):
+                inner = getattr(decider, name, None)
+                if inner is not None and inner is not decider and not callable(inner):
+                    found |= _session_keys(inner, depth + 1)
+    return frozenset(found)
+
+
 class AuthZENDecisionPoint:
     """Answer AuthZEN access evaluation requests with an engine's decisions.
 
@@ -290,15 +319,13 @@ class AuthZENDecisionPoint:
         if len(reserved) > 64 or not all(isinstance(key, str) and key for key in reserved):
             raise TypeError("reserved_context_keys must be at most 64 non-empty strings.")
         self._reserved_context_keys = reserved
-        for policy in getattr(decider, "policies", None) or ():
-            key = getattr(policy, "context_key", None)
-            if isinstance(policy, SessionAssurancePolicy) and key not in reserved:
-                logger.warning(
-                    "AccessGate AuthZEN: a SessionAssurancePolicy reads its evidence from "
-                    "the context key %r, which is not in reserved_context_keys, so a "
-                    "caller can supply it",
-                    key,
-                )
+        for key in sorted(_session_keys(decider) - reserved):
+            logger.warning(
+                "AccessGate AuthZEN: a SessionAssurancePolicy reads its evidence from "
+                "the context key %r, which is not in reserved_context_keys, so a "
+                "caller can supply it",
+                key,
+            )
         self._decider = decider
         self._subject_resolver = subject_resolver
         self._context_resolver = context_resolver

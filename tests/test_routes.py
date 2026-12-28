@@ -293,3 +293,16 @@ def test_run_as_a_module_it_sees_the_marks_the_adapters_made(tmp_path: object) -
         "2 route(s): 1 guarded, 1 exempt",
     ], done.stderr
     assert done.returncode == 0
+
+
+def test_the_command_says_why_strictness_refuses_an_application_with_no_routes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = types.ModuleType("empty_app")
+    module.app = types.SimpleNamespace(routes=[])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "empty_app", module)
+
+    assert run("starlette", "empty_app:app")[0] == 0
+    assert "No route was found" not in capsys.readouterr().err
+    assert run("starlette", "empty_app:app", "--strict")[0] == 1
+    assert "No route was found: is this the right application" in capsys.readouterr().err

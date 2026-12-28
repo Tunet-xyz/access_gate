@@ -1233,3 +1233,46 @@ def test_a_session_policy_whose_key_is_not_reserved_is_warned_of(
         1,
     ]
     assert "'armor'" in caplog.records[0].getMessage()
+
+
+def test_the_warning_looks_through_a_decider_that_wraps_an_engine(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = AuthorizationEngine([SessionAssurancePolicy(context_key="armor")])
+
+    class Wrap:
+        def __init__(self) -> None:
+            self.engine = engine
+            self.decide = engine.decide
+
+    with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
+        AuthZENDecisionPoint(Wrap(), subject_resolver=directory)
+    assert ["'armor'" in record.getMessage() for record in caplog.records] == [True]
+
+
+@pytest.mark.parametrize("shape", ["method", "raises", "strings", "itself"])
+def test_looking_for_session_policies_never_refuses_a_decider(shape: str) -> None:
+    engine = AuthorizationEngine([])
+
+    class Odd:
+        decide = staticmethod(engine.decide)
+
+        if shape == "method":
+
+            def policies(self) -> list[object]:
+                return []
+
+        elif shape == "raises":
+
+            @property
+            def policies(self) -> list[object]:
+                raise RuntimeError("not now")
+
+        elif shape == "strings":
+            policies = ["not a policy", 5]
+
+    odd = Odd()
+    if shape == "itself":
+        odd.engine = odd  # type: ignore[attr-defined]
+
+    AuthZENDecisionPoint(odd, subject_resolver=directory)

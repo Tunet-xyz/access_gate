@@ -143,8 +143,12 @@ verified.
 `("session_assurance",)`. Add every other context key a policy of yours
 treats as verified: the `context_key` you gave `SessionAssurancePolicy`, or
 a key such as `device_trusted` that only your resolver should set. A
-`SessionAssurancePolicy` among the engine's policies whose key is not
-reserved is logged as a warning when the decision point is created.
+`SessionAssurancePolicy` whose key is not reserved is logged as a warning
+when the decision point is created. The check reads the decider's policies
+as they are then, through a wrapper that keeps its engine as `engine`
+(`ManagedPolicySet`), `primary` or `candidate`. It does not see policies a
+`ManagedPolicySet` loads later, or a decider that shows no policies: reserve
+the key yourself.
 
 ```python
 AuthZENDecisionPoint(

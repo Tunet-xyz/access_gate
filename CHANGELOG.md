@@ -51,13 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision, and `python -m access_gate.routes` fails a build. `@exempt(reason)`
   and `exempt={pattern: reason}` record the routes that are public on purpose,
   `@checks_inside(action)` the handlers that ask for the decision themselves.
-  A route the audit cannot read is reported as unguarded. A guard that is
-  there but may not run is `declared`, with a note, and not `guarded`: a
-  handler's guard in a class that replaces the framework's dispatcher, and a
-  guard under a caching decorator such as `cache_page`. A class's own `head`
-  or `options` handler is a row of its own, and `strict` refuses an audit
-  that found no route at all. The adapters' `require()` now marks what it
-  returns so that the audit can see it; nothing else about them changes.
+  A route the audit cannot read is reported as unguarded. A route is
+  `guarded` only when everything a request passes before the guard is known
+  to call it; otherwise it is `declared`, with a note that names what is in
+  the way: a class that replaces the framework's dispatcher, a caching
+  decorator such as `cache_page`, or any decorator the audit does not know.
+  That holds on the view, in a `method_decorator` list, on `dispatch()`,
+  around `as_view()` and in a Flask `MethodView`'s `decorators`, and for a
+  DRF view's permission. `passes_through()` vouches for a decorator of your
+  own. A class's own `head` or `options` handler is a row of its own, as is
+  a Starlette endpoint's `query` handler, and `strict` refuses an audit that
+  found no route at all. The adapters' `require()` now marks what it returns
+  so that the audit can see it; nothing else about them changes.
 - Policy coverage: `access_gate.testing.policy_coverage(engine, cases)`
   reports every comparison and every `all_of` or `any_of` group of a
   declarative policy that no case made match, or no case made not match, and
@@ -76,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run behind FastMCP's response cache, and every refusal is audited. `subject_resolver` is required and `subject_from_token()` reads no
   role unless told where the token keeps them. A request without a subject is
   denied, over stdio too; a name the server does not have is denied like one
-  that is not allowed; a failure to decide refuses. The names and error codes
+  that is not allowed, by the same policies and with the same error when
+  deciding fails; a failure to decide refuses. The names and error codes
   follow the default mapping of the AuthZEN working group's binding for MCP;
   it is not an implementation of that binding. Tested with FastMCP 4.2.11
   and its in-memory client only. See `docs/fastmcp.md`.

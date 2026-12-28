@@ -216,3 +216,58 @@ def test_a_handlers_guard_under_a_replaced_dispatch_is_only_declared() -> None:
         (("GET",), "declared", ("mixed:read",), note),
     ]
     assert app.test_client().get("/own-dispatch").data == b"no decision was made"
+
+
+# --- found in a second review: what runs before the guard ---------------------------------------
+
+
+def _memo(view):  # type: ignore[no-untyped-def]
+    import functools
+
+    answers: dict[str, object] = {}
+
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if flask.request.path not in answers:
+            answers[flask.request.path] = view(*args, **kwargs)
+        return answers[flask.request.path]
+
+    return wrapper
+
+
+def test_a_decorator_outside_a_method_views_guard_is_not_taken_for_harmless() -> None:
+    class Outside(MethodView):
+        decorators = [_memo]
+
+        @authz.require("report:read")
+        def get(self) -> str:
+            return "for admins"
+
+    class OutsideInTheList(MethodView):
+        # Flask applies the list in order: the last one is the outermost.
+        decorators = [authz.require("report:read"), _memo]
+
+        def get(self) -> str:
+            return "for admins"
+
+    class GuardOutermost(MethodView):
+        decorators = [_memo, authz.require("report:read")]
+
+        def get(self) -> str:
+            return "for admins"
+
+    app = flask.Flask(__name__)
+    app.add_url_rule("/outside", view_func=Outside.as_view("outside"))
+    app.add_url_rule("/in-the-list", view_func=OutsideInTheList.as_view("in_the_list"))
+    app.add_url_rule("/guard-outermost", view_func=GuardOutermost.as_view("guard_outermost"))
+    app.add_url_rule("/function", view_func=_memo(authz.require("report:read")(lambda: "x")))
+
+    routes_ = found(app)
+    note = f"{__name__}._memo.<locals>.wrapper runs before the guard and is not known to call it"
+
+    assert routes_["/outside"] == [(("GET",), "declared", ("report:read",), note)]
+    assert routes_["/in-the-list"] == [(("GET",), "declared", ("report:read",), note)]
+    assert routes_["/function"] == [(("GET",), "declared", ("report:read",), note)]
+    assert routes_["/guard-outermost"] == [(("GET",), "guarded", ("report:read",), "")]
+    with pytest.raises(AssertionError, match="/outside"):
+        assert_routes_guarded(flask_routes(app), strict=True)

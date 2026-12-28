@@ -279,3 +279,64 @@ def test_an_endpoints_own_head_and_options_handlers_are_rows() -> None:
         (("HEAD", "OPTIONS"), "unguarded", ()),
     ]
     assert TestClient(app).options("/own").text == "no decision was made"
+
+
+# --- found in a second review: the handlers Starlette will call ---------------------------------
+
+
+def test_an_endpoints_query_handler_is_a_row() -> None:
+    class Search(HTTPEndpoint):
+        @checks_inside("search:read")
+        async def get(self, request: Request) -> PlainTextResponse:
+            return PlainTextResponse("x")
+
+        async def query(self, request: Request) -> PlainTextResponse:
+            return PlainTextResponse("no decision was made")
+
+    app = Starlette(routes=[Route("/search", Search)])
+    by_method = {route.methods: route.status.value for route in starlette_routes(app).routes}
+
+    assert by_method == {("GET",): "declared", ("QUERY",): "unguarded"}
+    with pytest.raises(AssertionError, match="QUERY"):
+        assert_routes_guarded(starlette_routes(app))
+    answer = TestClient(app).request("QUERY", "/search")
+    assert answer.status_code in (200, 405)
+    if answer.status_code == 200:
+        assert answer.text == "no decision was made"
+
+
+def test_an_endpoint_that_sends_any_method_to_the_attribute_of_that_name() -> None:
+    from access_gate import routes
+
+    class AnyMethod:
+        """Shaped like the HTTPEndpoint of older Starlette releases."""
+
+        __module__ = "starlette.endpoints"
+
+        async def dispatch(self) -> None:
+            handler = getattr(self, self.method.lower(), self.method_not_allowed)  # type: ignore[attr-defined]
+            await handler(None)
+
+        async def method_not_allowed(self, request: Request) -> None: ...
+
+    AnyMethod.dispatch.__module__ = "starlette.endpoints"
+
+    class Reports(AnyMethod):
+        __module__ = __name__
+
+        @checks_inside("report:read")
+        async def get(self, request: Request) -> None: ...
+
+        async def purge(self, request: Request) -> None: ...
+
+        async def _load(self, request: Request) -> None: ...
+
+        async def helper(self, first: int, second: int) -> None: ...
+
+        async def camelCase(self, request: Request) -> None: ...  # noqa: N802
+
+        label = "not a handler"
+
+    assert routes._endpoint_methods(Reports) == ["get", "purge", "_load"]
+    # The release installed here keeps a list of the methods it allows.
+    assert routes._endpoint_methods(OwnHeadAndOptions) == ["get", "head", "options"]

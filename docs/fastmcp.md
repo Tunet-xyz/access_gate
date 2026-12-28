@@ -109,11 +109,24 @@ When a request pins a version of a tool, resource or prompt, that version is
 the one that is decided, with its own tags and annotations. A tool, resource,
 prompt or version that the server does not have is denied like one the caller
 may not use, with the same answer, so a caller cannot tell which names exist.
-With `denial_data`, the data is the same too: what a denial of that name
-would carry (a step-up challenge, for one) is worked out for the unknown name
-as well, without a second audit record. One limit: the unknown name has no
-tags or annotations, so a policy that decides by a tool's tags can answer a
-hidden tool and an unknown one with different data.
+That holds however the decision goes. An unknown name is decided as a name
+the server has would be: by the same policies, through the same audit sink,
+with the same handling of a failure. So the data of the denial (a step-up
+challenge, with `denial_data`) is the same, and so is the error when a policy
+raises or the audit sink is down. The unknown name is given the attributes
+every component has, its `name` and empty `tags`, so a policy that reads
+`attributes["tags"]` decides it as it decides an untagged tool. A completion
+for an unknown prompt or resource is decided as a prompt or a resource, not
+as the server.
+
+The audit trail has two records for an unknown name: one that says the
+server has nothing by that name, and the denial it was answered with. A name
+the policies would allow is refused all the same, with the first record
+alone: nothing is audited as allowed that did not run.
+
+One limit remains: a policy that decides by something only a real component
+has (an annotation, a version, a tag) can deny a hidden tool for one reason
+and an unknown name for another, and the data follows the reason.
 
 The server's id is `server_id` if you pass one, else the FastMCP server's
 name. It is never taken from the caller's token.
