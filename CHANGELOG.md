@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Policy coverage: `access_gate.testing.policy_coverage(engine, cases)`
+  reports every comparison and every `all_of` or `any_of` group of a
+  declarative policy that no case made match, or no case made not match, and
+  the policies for which no case left out a compared attribute.
+  `assert_policy_cases(..., min_coverage=90)` and
+  `accessgate test --coverage` / `--min-coverage PERCENT` fail a build below a
+  percentage. The recorder wraps the library's own conditions, so it counts
+  what the engine evaluates; a literal's value is never printed. A policy
+  written in Python counts as one point.
 - `access_gate.adapters.fastmcp` (`AccessGate[fastmcp]`, Python 3.11 or
   later): `AccessGateMiddleware` decides every request of a FastMCP server.
   A tool call, a resource read, a prompt and each list are audited decisions

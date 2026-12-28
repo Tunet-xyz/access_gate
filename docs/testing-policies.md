@@ -94,6 +94,63 @@ No case made these policies allow or deny: editors_write.
 `failures`, `unexercised`, and `outcomes` (the set of outcomes each policy
 produced), for use in your own tooling.
 
+### Conditions no test reached
+
+New after 1.2. A policy can be exercised and still be mostly untested: one case
+that makes `all_of` match says nothing about what happens when its third
+condition is false. `policy_coverage()` reports, for every declarative policy
+(`AttributePolicy`, which is what a policy file holds), each comparison and
+each `all_of` or `any_of` group that no case made match, or no case made not
+match:
+
+```python
+from access_gate.testing import policy_coverage
+
+coverage = policy_coverage(engine, cases)
+print(coverage.describe())
+```
+
+```text
+Coverage: 5 of 12 point(s) (41.6%) from 2 case(s).
+owner_or_finance: 5 of 10
+  /condition (all of 2): always matched
+  /condition/conditions/0 (subject.attributes.active eq literal): always matched
+  /condition/conditions/1 (any of 2): always matched
+  /condition/conditions/1/conditions/0 (subject.attributes.department eq literal): never matched
+  /condition/conditions/1/conditions/1 (resource.attributes.owner eq subject.attributes.id): always matched
+device: no case uses an action it applies to.
+No case left out an attribute these policies compare, so what they do when one is missing is untested: owner_or_finance.
+```
+
+- A **point** is one outcome of one condition: each comparison and each group
+  should be seen to match and seen not to match. `not` is listed but not
+  counted, because it is its child reversed.
+- Each condition is named by its JSON Pointer in the policy's document and by
+  the attributes and operator it compares. A literal's value is never printed.
+- What is recorded is what the engine evaluates. `any_of` stops at the first
+  alternative that matches and `all_of` at the first condition that does not,
+  so a later condition can be "never evaluated" although its policy ran in
+  every case. The recorder wraps the library's own conditions; it is not a
+  second implementation of them.
+- A policy written in Python (`RolePolicy`, `FunctionPolicy`, your own class)
+  is one point, covered when a case made it allow or deny. Its branches are
+  code: measure them with a Python coverage tool.
+- The last line is not part of the percentage. A comparison of an attribute
+  the request does not carry is *indeterminate*, and `on_indeterminate`
+  decides what the policy does then. The report names the policies for which
+  no case tried it, because that is the path a missing claim or a renamed
+  field takes in production.
+
+`assert_policy_cases(engine, cases, min_coverage=90)` fails below that
+percentage, with the gaps in the message. `coverage.meets(90)` is the same
+comparison, made exactly, and `coverage.to_dict()` is the report as JSON-ready
+data.
+
+Coverage tells you which conditions the cases reached, not that the expected
+decisions were the right ones, and 100% does not mean every combination was
+tried. It is evaluated a second time after `explain()`, so it relies on
+conditions being pure, as the engine does.
+
 ## Checking policies without a request
 
 Some mistakes do not need a test case to find, because they hold for every

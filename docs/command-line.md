@@ -7,7 +7,7 @@ package.
 ```text
 accessgate validate FILE...
 accessgate lint [--ignore CODE]... [--strict] [--json] FILE...
-accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--json]
+accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json]
 accessgate explain --policies FILE... --request REQUEST.json [--json]
 accessgate fingerprint [--json] FILE...
 accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N ...] FILE...
@@ -113,6 +113,24 @@ A failure shows what every policy did with the request. `--require-exercised`
 also fails when no case made some policy allow or deny, so a new policy cannot
 ship untested. `--json` prints the report as JSON.
 
+`--coverage` (new after 1.2) adds which conditions inside the policies no case
+made match, or no case made not match, and `--min-coverage PERCENT` also fails
+below that percentage. With only the first case of the table above:
+
+```console
+$ accessgate test --policies policies.json --cases cases.json --min-coverage 80
+1 case(s), 0 failure(s).
+Coverage: 1 of 2 point(s) (50.0%) from 1 case(s).
+finance_reads_reports: 1 of 2
+  /condition (subject.attributes.department eq literal): always matched
+No case left out an attribute these policies compare, so what they do when one is missing is untested: finance_reads_reports.
+Coverage is below the required 80%.
+```
+
+With `--json` the report gains a `coverage` object. What a point is, and what
+the percentage does not tell you, is in
+[testing and explaining policies](testing-policies.md).
+
 The command runs `access_gate.testing.run_policy_cases`; see
 [testing and explaining policies](testing-policies.md) for the Python form.
 
@@ -212,7 +230,7 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 - run: pip install AccessGate
 - run: accessgate validate policies/*.json
 - run: accessgate lint policies/*.json
-- run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised
+- run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised --min-coverage 90
 ```
 
 ## Editor support

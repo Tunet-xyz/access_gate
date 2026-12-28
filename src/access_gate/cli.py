@@ -45,7 +45,7 @@ from .integrity import (
     policy_fingerprint,
     policy_set_fingerprint,
 )
-from .testing import PolicyCase, run_policy_cases
+from .testing import PolicyCase, policy_coverage, run_policy_cases
 from .types import AuthorizationRequest, Resource, Subject
 
 if TYPE_CHECKING:
@@ -503,9 +503,7 @@ def _lint(args: argparse.Namespace, streams: _Streams) -> int:
         raise _combined(problems)
     defined_in = {policy.name: shown for shown, policies in loaded for policy in policies}
     policies = [policy for _, group in loaded for policy in group]
-    findings = [
-        finding for finding in lint_policies(policies) if finding.code not in ignored
-    ]
+    findings = [finding for finding in lint_policies(policies) if finding.code not in ignored]
     warnings = sum(finding.severity == "warning" for finding in findings)
     failed = bool(warnings) or (args.strict and bool(findings))
     if args.json:
@@ -550,8 +548,7 @@ def _fingerprint(args: argparse.Namespace, streams: _Streams) -> int:
             {
                 "policy_set_fingerprint": set_fingerprint,
                 "policies": [
-                    {"name": name, "fingerprint": fingerprint}
-                    for name, fingerprint in fingerprints
+                    {"name": name, "fingerprint": fingerprint} for name, fingerprint in fingerprints
                 ],
             }
         )
@@ -565,8 +562,14 @@ def _fingerprint(args: argparse.Namespace, streams: _Streams) -> int:
 def _test(args: argparse.Namespace, streams: _Streams) -> int:
     policies = _policies(args.policies, streams)
     cases = _load_cases(args.cases, streams)
-    report = run_policy_cases(AuthorizationEngine(policies), cases)
+    engine = AuthorizationEngine(policies)
+    report = run_policy_cases(engine, cases)
     failed = bool(report.failures) or (args.require_exercised and bool(report.unexercised))
+    coverage = None
+    if args.coverage or args.min_coverage is not None:
+        coverage = policy_coverage(engine, cases)
+        if args.min_coverage is not None and not coverage.meets(args.min_coverage):
+            failed = True
     if args.json:
         streams.out_json(
             {
@@ -582,13 +585,16 @@ def _test(args: argparse.Namespace, streams: _Streams) -> int:
                     for failure in report.failures
                 ],
                 "unexercised": list(report.unexercised),
-                "outcomes": {
-                    name: sorted(outcomes) for name, outcomes in report.outcomes.items()
-                },
+                "outcomes": {name: sorted(outcomes) for name, outcomes in report.outcomes.items()},
+                **({} if coverage is None else {"coverage": coverage.to_dict()}),
             }
         )
     else:
         streams.out_lines(report.describe())
+        if coverage is not None:
+            streams.out_lines(coverage.describe())
+            if args.min_coverage is not None and not coverage.meets(args.min_coverage):
+                streams.out(f"Coverage is below the required {args.min_coverage:g}%.")
     return EXIT_FAILED if failed else EXIT_OK
 
 
@@ -758,9 +764,7 @@ def _verify(args: argparse.Namespace, streams: _Streams) -> int:
                 ),
             )
         else:
-            policy = loads_signed_policy(
-                text, verifier, algorithms=algorithms, key_ids=key_ids
-            )
+            policy = loads_signed_policy(text, verifier, algorithms=algorithms, key_ids=key_ids)
             kind = "signed policy"
             lines = _describe_signed(
                 key_id=args.key_id,
@@ -801,6 +805,16 @@ def _key_id(value: str) -> str:
             "and . _ : / + @ -"
         )
     return value
+
+
+def _percent(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        number = -1.0
+    if not 0 <= number <= 100:  # also refuses nan
+        raise argparse.ArgumentTypeError("must be a number from 0 to 100")
+    return number
 
 
 def _non_negative_integer(value: str) -> int:
@@ -926,6 +940,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-exercised",
         action="store_true",
         help="also fail when no case made a policy allow or deny",
+    )
+    test.add_argument(
+        "--coverage",
+        action="store_true",
+        help="also report the conditions no case made true, or no case made false",
+    )
+    test.add_argument(
+        "--min-coverage",
+        type=_percent,
+        metavar="PERCENT",
+        help="report coverage, and fail when it is below PERCENT (0 to 100)",
     )
     test.add_argument("--json", action="store_true", help="print a JSON object")
 

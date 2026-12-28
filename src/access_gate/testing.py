@@ -1,4 +1,4 @@
-"""Table-driven tests for a policy set, with a report of policies no case exercised.
+"""Table-driven tests for a policy set, with a report of what no case exercised.
 
 Nothing here is needed at runtime. Use it from your test suite::
 
@@ -13,13 +13,28 @@ Nothing here is needed at runtime. Use it from your test suite::
             ],
             require_exercised=True,
         )
+
+``policy_coverage()`` goes further than "was this policy reached": it reports
+every comparison and group of a declarative policy that no case made true, or
+no case made false.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from .abac import (
+    AllOf,
+    AnyOf,
+    AttributePolicy,
+    Comparison,
+    Condition,
+    ConditionResult,
+    ConditionState,
+    Not,
+    OperatorRegistry,
+)
 from .engine import AuthorizationEngine
 from .trace import DecisionTrace, StepOutcome
 from .types import AuthorizationRequest, Resource, Subject
@@ -186,14 +201,361 @@ def assert_policy_cases(
     cases: Iterable[PolicyCase],
     *,
     require_exercised: bool = False,
+    min_coverage: float | None = None,
 ) -> PolicyTestReport:
     """Raise ``AssertionError`` with each failing case's trace; return the report.
 
     With ``require_exercised`` it also fails when a policy never allowed or
     denied in any case, so a rule cannot ship without a test that reaches it.
+    With ``min_coverage`` (a percentage, 0 to 100) it also fails when
+    ``policy_coverage()`` of the same cases is lower.
     """
 
+    if min_coverage is not None:
+        _percentage(min_coverage)
+        cases = tuple(cases)
     report = run_policy_cases(engine, cases)
     if report.failures or (require_exercised and report.unexercised):
         raise AssertionError(report.describe())
+    if min_coverage is not None:
+        coverage = policy_coverage(engine, cases)
+        if not coverage.meets(min_coverage):
+            raise AssertionError(
+                f"Policy coverage is below {min_coverage:g}%.\n" + coverage.describe()
+            )
     return report
+
+
+# --- coverage --------------------------------------------------------------------------------
+
+_TRUE = ConditionState.MATCH.value
+_FALSE = ConditionState.NO_MATCH.value
+_UNKNOWN = ConditionState.INDETERMINATE.value
+_DECIDED = frozenset({StepOutcome.ALLOW.value, StepOutcome.DENY.value})
+
+
+def _percentage(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("A coverage percentage must be a number.")
+    if not 0 <= value <= 100:  # also refuses NaN
+        raise ValueError("A coverage percentage must be between 0 and 100.")
+    return float(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionCoverage:
+    """What the cases did with one comparison or group of a declarative policy.
+
+    ``pointer`` is the JSON Pointer of the condition in the policy's document
+    (``/condition/conditions/1``). ``description`` names the attributes and the
+    operator and never a literal's value. ``states`` holds the outcomes seen:
+    ``match``, ``no_match`` and ``indeterminate``.
+    """
+
+    pointer: str
+    kind: str
+    description: str
+    evaluated: int
+    states: frozenset[str]
+
+    @property
+    def counted(self) -> bool:
+        """A negation is not counted: it is its child, reversed."""
+
+        return self.kind != "not"
+
+    @property
+    def missing(self) -> tuple[str, ...]:
+        """Of ``match`` and ``no_match``, the outcomes no case produced."""
+
+        if not self.counted:
+            return ()
+        return tuple(state for state in (_TRUE, _FALSE) if state not in self.states)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "pointer": self.pointer,
+            "kind": self.kind,
+            "description": self.description,
+            "evaluated": self.evaluated,
+            "states": sorted(self.states),
+            "missing": list(self.missing),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyCoverage:
+    """One policy's coverage.
+
+    ``conditions`` is empty for a policy written in Python (a ``FunctionPolicy``,
+    a ``RolePolicy`` or your own class): its branches are code, which a Python
+    coverage tool measures. Such a policy is one point, covered when a case
+    made it allow or deny.
+    """
+
+    policy: str
+    #: The cases in which the engine evaluated the policy.
+    evaluated: int
+    outcomes: frozenset[str]
+    conditions: tuple[ConditionCoverage, ...]
+    #: True when the policy compares an attribute that can be missing, the cases
+    #: reached the policy, and none of them left it unable to evaluate.
+    indeterminate_untested: bool = False
+
+    @property
+    def declarative(self) -> bool:
+        return bool(self.conditions)
+
+    @property
+    def total(self) -> int:
+        if not self.conditions:
+            return 1
+        return 2 * sum(1 for condition in self.conditions if condition.counted)
+
+    @property
+    def covered(self) -> int:
+        if not self.conditions:
+            return 1 if self.outcomes & _DECIDED else 0
+        return sum(2 - len(condition.missing) for condition in self.conditions if condition.counted)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "policy": self.policy,
+            "declarative": self.declarative,
+            "evaluated": self.evaluated,
+            "outcomes": sorted(self.outcomes),
+            "covered": self.covered,
+            "total": self.total,
+            "indeterminate_untested": self.indeterminate_untested,
+            "conditions": [condition.to_dict() for condition in self.conditions],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyCoverageReport:
+    """Which parts of a policy set a table of cases reached.
+
+    A point is one outcome of one condition: every comparison and every
+    ``all_of`` or ``any_of`` group of a declarative policy should be seen to
+    match and seen not to match. A policy written in Python is one point.
+    """
+
+    cases: int
+    policies: tuple[PolicyCoverage, ...]
+
+    @property
+    def total(self) -> int:
+        return sum(policy.total for policy in self.policies)
+
+    @property
+    def covered(self) -> int:
+        return sum(policy.covered for policy in self.policies)
+
+    @property
+    def percent(self) -> float:
+        """Covered points as a percentage; 100 for an engine with no policy."""
+
+        total = self.total
+        return 100.0 if not total else self.covered * 100 / total
+
+    def meets(self, minimum: float) -> bool:
+        """Whether the coverage is at least ``minimum`` percent, compared exactly."""
+
+        return self.covered * 100 >= _percentage(minimum) * self.total
+
+    def describe(self) -> str:
+        """A multi-line account. It holds names, pointers and operators, never values."""
+
+        # Rounded down, so 99.96% is never printed as 100.0%.
+        shown = int(self.percent * 10) / 10
+        lines = [
+            f"Coverage: {self.covered} of {self.total} point(s) ({shown:.1f}%) "
+            f"from {self.cases} case(s)."
+        ]
+        for policy in self.policies:
+            if policy.covered == policy.total:
+                continue
+            if not policy.evaluated:
+                lines.append(f"{policy.policy}: no case uses an action it applies to.")
+                continue
+            if not policy.declarative:
+                lines.append(f"{policy.policy}: no case made it allow or deny.")
+                continue
+            lines.append(f"{policy.policy}: {policy.covered} of {policy.total}")
+            for condition in policy.conditions:
+                if not condition.missing:
+                    continue
+                if not condition.evaluated:
+                    gap = "never evaluated"
+                else:
+                    gap = " and ".join(
+                        "never matched" if state == _TRUE else "always matched"
+                        for state in condition.missing
+                    )
+                lines.append(f"  {condition.pointer} ({condition.description}): {gap}")
+        untested = [policy.policy for policy in self.policies if policy.indeterminate_untested]
+        if untested:
+            lines.append(
+                "No case left out an attribute these policies compare, so what they do "
+                "when one is missing is untested: " + ", ".join(untested) + "."
+            )
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cases": self.cases,
+            "covered": self.covered,
+            "total": self.total,
+            "percent": self.percent,
+            "policies": [policy.to_dict() for policy in self.policies],
+        }
+
+
+class _Node:
+    __slots__ = ("description", "evaluated", "fallible", "kind", "pointer", "states")
+
+    def __init__(self, pointer: str, kind: str, description: str, fallible: bool) -> None:
+        self.pointer = pointer
+        self.kind = kind
+        self.description = description
+        #: A comparison that is indeterminate when an attribute it reads is missing.
+        self.fallible = fallible
+        self.evaluated = 0
+        self.states: set[str] = set()
+
+
+class _Probe:
+    """A condition that records the state the real condition returned."""
+
+    __slots__ = ("_condition", "_node")
+
+    def __init__(self, condition: Condition, node: _Node) -> None:
+        self._condition = condition
+        self._node = node
+
+    def evaluate(
+        self, request: AuthorizationRequest, operators: OperatorRegistry
+    ) -> ConditionResult:
+        result = self._condition.evaluate(request, operators)
+        if isinstance(result, ConditionResult):
+            self._node.evaluated += 1
+            self._node.states.add(result.state.value)
+        return result
+
+    def to_dict(self) -> dict[str, object]:  # pragma: no cover - a probe is never serialized
+        return self._condition.to_dict()
+
+
+def _describe(condition: Condition) -> tuple[str, str]:
+    if type(condition) is Comparison:
+        text = f"{condition.left.label} {condition.operator}"
+        if condition.right is not None:
+            text += f" {condition.right.label}"
+        return "comparison", text
+    if type(condition) is AllOf:
+        return "all_of", f"all of {len(condition.conditions)}"
+    if type(condition) is AnyOf:
+        return "any_of", f"any of {len(condition.conditions)}"
+    if type(condition) is Not:
+        return "not", "not"
+    return "custom", type(condition).__name__
+
+
+def _instrument(condition: Condition, pointer: str, nodes: list[_Node]) -> Condition:
+    """Rebuild the tree with a probe around every node.
+
+    The library's own ``AllOf``, ``AnyOf`` and ``Not`` evaluate the probed
+    children, so what is recorded is what an evaluation really reaches: a
+    condition after one that already settled its group is not evaluated.
+    """
+
+    kind, description = _describe(condition)
+    node = _Node(
+        pointer,
+        kind,
+        description,
+        type(condition) is Comparison and condition.operator not in ("exists", "not_exists"),
+    )
+    nodes.append(node)
+    rebuilt: Condition = condition
+    if type(condition) is AllOf or type(condition) is AnyOf:
+        rebuilt = type(condition)(
+            *(
+                _instrument(child, f"{pointer}/conditions/{index}", nodes)
+                for index, child in enumerate(condition.conditions)
+            )
+        )
+    elif type(condition) is Not:
+        rebuilt = Not(_instrument(condition.condition, f"{pointer}/condition", nodes))
+    return _Probe(rebuilt, node)
+
+
+def _indeterminate_untested(nodes: Sequence[_Node]) -> bool:
+    if not nodes or not nodes[0].evaluated:
+        return False
+    return _UNKNOWN not in nodes[0].states and any(node.fallible for node in nodes)
+
+
+def policy_coverage(
+    engine: AuthorizationEngine, cases: Iterable[PolicyCase]
+) -> PolicyCoverageReport:
+    """Report which conditions of the engine's policies the cases reached.
+
+    Every case is decided with ``engine.explain()``; nothing is audited or
+    enforced. For each ``AttributePolicy`` the engine evaluated for a case, its
+    condition is evaluated once more with a recorder around every comparison
+    and group, by the same code and in the same order as the engine does it.
+    A policy that raised for a case is not measured for that case. Expected
+    decisions are not checked here: use ``run_policy_cases()`` for that.
+    """
+
+    if not isinstance(engine, AuthorizationEngine):
+        raise TypeError("policy_coverage requires an AuthorizationEngine.")
+    policies = engine.policies
+    names = [str(policy.name) for policy in policies]
+    evaluated = dict.fromkeys(names, 0)
+    outcomes: dict[str, set[str]] = {name: set() for name in names}
+    nodes: dict[str, list[_Node]] = {}
+    probes: dict[str, tuple[Condition, OperatorRegistry]] = {}
+    for name, policy in zip(names, policies, strict=True):
+        if isinstance(policy, AttributePolicy):
+            nodes[name] = []
+            probes[name] = (
+                _instrument(policy.condition, "/condition", nodes[name]),
+                policy.operators,
+            )
+    count = 0
+    for case in cases:
+        if not isinstance(case, PolicyCase):
+            raise TypeError("Every case must be a PolicyCase.")
+        count += 1
+        for step in engine.explain(case.request).steps:
+            if step.outcome is StepOutcome.NOT_APPLICABLE:
+                continue
+            evaluated[step.policy] += 1
+            outcomes[step.policy].add(step.outcome.value)
+            probe = probes.get(step.policy)
+            if probe is not None and step.outcome is not StepOutcome.ERROR:
+                probe[0].evaluate(case.request, probe[1])
+    return PolicyCoverageReport(
+        cases=count,
+        policies=tuple(
+            PolicyCoverage(
+                policy=name,
+                evaluated=evaluated[name],
+                outcomes=frozenset(outcomes[name]),
+                conditions=tuple(
+                    ConditionCoverage(
+                        node.pointer,
+                        node.kind,
+                        node.description,
+                        node.evaluated,
+                        frozenset(node.states),
+                    )
+                    for node in nodes.get(name, ())
+                ),
+                indeterminate_untested=_indeterminate_untested(nodes.get(name, ())),
+            )
+            for name in names
+        ),
+    )
