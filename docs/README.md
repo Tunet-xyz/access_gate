@@ -16,6 +16,7 @@ Django adapter. These documents go further.
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |
 | [Reloading a signed policy set](policy-source.md) | `ManagedPolicySet`: load a signed policy set from a file or a callable, refresh it safely while running, the sequence store, and expiry |
 | [Django REST Framework, FastAPI, Starlette and Flask](frameworks.md) | The framework adapters: a permission class, a dependency and a decorator, and what each one does not cover |
+| [AuthZEN decision point](authzen.md) | Answer OpenID AuthZEN Authorization API 1.0 requests from gateways and other services with an engine's decisions: what is served, what is trusted, and what fails closed |
 | [The `accessgate` command and editor support](command-line.md) | Validate, lint, test, explain, fingerprint, sign and verify policy files; JSON Schemas for editors |
 | [Logs and metrics for decisions](observability.md) | The logging, Prometheus, OpenTelemetry and callback audit sinks, and why metric labels are limited |
 | [MCP server](../mcp/README.md) | The local stdio server: policy validation and evaluation, fingerprints, envelope inspection, reference tables, recipes, limits, and boundaries |

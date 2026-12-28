@@ -428,6 +428,12 @@ without policy evaluation through the same audit path.
   grant a deny rule always overrides.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
+- [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md) (new after 1.2):
+  `access_gate.authzen` answers OpenID AuthZEN Authorization API 1.0 requests,
+  so an API gateway or another service can ask the engine over HTTP. Callers
+  are authenticated first, a role in a request is not believed unless you say
+  so, and what cannot be evaluated is denied. The Search APIs are not
+  implemented.
 
 ```console
 $ accessgate test --policies policies.json --cases cases.json --require-exercised

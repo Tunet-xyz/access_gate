@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `access_gate.authzen`: an OpenID AuthZEN Authorization API 1.0 decision
+  point over an engine or a `ManagedPolicySet`. `AuthZENDecisionPoint` answers
+  Access Evaluation and Access Evaluations requests (with
+  `evaluations_semantic`) and serves the metadata document; `asgi_app()` wraps
+  it for any ASGI server without a dependency, and `handle()` serves it from
+  any other framework. The caller must be authenticated
+  (`bearer_authenticator()` or your own), `subject_resolver` is required so
+  that no role in a request is believed by default, every evaluation is
+  audited (through `decide()`, or `record_denial()` for one refused before
+  it), and a request that cannot be evaluated is answered `false`. Bodies
+  nested more than 96 deep are refused before they are parsed. The Search
+  APIs are not implemented, and the working group's conformance harness has
+  not been run; the tests reproduce the Basic and Batch levels of its
+  certification scenario. See `docs/authzen.md`.
 - `SessionAssurancePolicy(required_authentication_methods=...,
   max_authentication_age=...)` requires authentication methods that
   SessionArmor's evidence lists (the release after SessionArmor 1.2), and how
