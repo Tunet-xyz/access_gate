@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fnmatch import fnmatchcase
-from functools import partial
+from functools import partial, partialmethod, update_wrapper
 from typing import Any, TextIO, TypeVar
 
 __all__ = [
@@ -74,10 +74,9 @@ class _Mark:
     status: RouteStatus
     actions: tuple[str, ...] = ()
     note: str = ""
-    # The code of the function a guard's mark was put on. functools.wraps
-    # copies the mark onto whatever is wrapped around the guard, and this
-    # tells the guard from those.
-    code: object = field(default=None, compare=False, repr=False)
+    # What a guard's mark was put on. functools.wraps copies the mark onto
+    # whatever is wrapped around the guard, and this tells the guard from those.
+    owner: object = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -225,8 +224,7 @@ def _mark(target: Target, mark: _Mark) -> Target:
 def _guard(target: Target, action: str) -> Target:
     """Mark what an adapter's ``require()`` returns. For the adapters."""
 
-    code = getattr(target, "__code__", None)
-    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), code=code))
+    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), owner=target))
 
 
 def exempt(reason: str) -> Callable[[Target], Target]:
@@ -272,22 +270,33 @@ _PASSES = "__access_gate_passes_through__"
 # by the module its code was written in, which functools.wraps leaves alone.
 _CALLS_THROUGH = frozenset(
     {
+        "contextlib",  # a context manager as a decorator: django.db.transaction.atomic
         "django.contrib.auth.decorators",
+        "django.contrib.auth.mixins",
         "django.views.decorators.cache",  # cache_control, never_cache; not cache_page
         "django.views.decorators.clickjacking",
         "django.views.decorators.common",
+        "django.views.decorators.csp",
         "django.views.decorators.csrf",
         "django.views.decorators.debug",
         "django.views.decorators.vary",
         "django.views.generic.base",
         "flask.views",
         "flask_login.utils",
+        "rest_framework.decorators",
         "rest_framework.views",
         "rest_framework.viewsets",
         "starlette.authentication",
         "starlette.endpoints",
     }
 )
+# Classes whose dispatch() goes on with super().dispatch(), so that the next
+# one in the class's order runs as well.
+_COOPERATES = frozenset({"django.contrib.auth.mixins"})
+# Where the function that as_view() returns is written.
+_MAKES_VIEWS = frozenset({"django.views.generic.base", "flask.views", "rest_framework.viewsets"})
+# Middleware that refuses a request and never answers it with content.
+_REFUSING_MIDDLEWARE = frozenset({"django.middleware.csrf", "django.views.decorators.csrf"})
 
 
 def passes_through(wrapper: Target) -> Target:
@@ -307,37 +316,146 @@ def passes_through(wrapper: Target) -> Target:
 
     The wrapper may refuse the request. It must not answer it with anything
     that came from the view, as a cache does. This is your word, as
-    :func:`checks_inside` is; it changes nothing about the wrapper.
+    :func:`checks_inside` is; it changes nothing about the wrapper. It covers
+    this one function, not another that the same decorator returns.
     """
 
-    code = getattr(wrapper, "__code__", None)
-    if code is None:
+    if type(wrapper) is not types.FunctionType:
         raise TypeError("passes_through() takes the function a decorator returns.")
-    setattr(wrapper, _PASSES, code)
+    setattr(wrapper, _PASSES, wrapper)
     return wrapper
 
 
-def _inner(target: object) -> object:
-    """What a wrapper wraps, or None."""
+@dataclass(frozen=True)
+class _Stop:
+    """A place where a request may be answered, with the note that says why.
 
-    return (
-        getattr(target, "__wrapped__", None)
-        or getattr(target, "__func__", None)
-        or (target.func if isinstance(target, partial) else None)
-    )
+    ``link`` is the callable that stands there, for the marks it carries.
+    """
+
+    note: str
+    link: object = None
 
 
-def _walk(target: object) -> list[object]:
-    """A callable and what it wraps, outermost first."""
+def _written_in(link: object) -> str:
+    """The module a plain function was written in, or ''.
+
+    The function's own globals say it, and they have to be that module's:
+    ``__module__`` is copied by ``functools.wraps``, and a transparent proxy
+    (``wrapt``) answers with the attributes of what it wraps.
+    """
+
+    if type(link) is not types.FunctionType:
+        return ""
+    name = link.__globals__.get("__name__")
+    module = sys.modules.get(name) if isinstance(name, str) else None
+    return str(name) if module is not None and vars(module) is link.__globals__ else ""
+
+
+def _cells(function: object) -> dict[str, object]:
+    """The variables a plain function closes over, by name."""
+
+    held: dict[str, object] = {}
+    if type(function) is not types.FunctionType:
+        return held
+    for name, cell in zip(function.__code__.co_freevars, function.__closure__ or (), strict=False):
+        try:
+            held[name] = cell.cell_contents
+        except ValueError:  # an empty cell
+            continue
+    return held
+
+
+def _inner(target: object) -> tuple[object, ...]:
+    """What a callable calls, as far as it says, in the order to read it."""
+
+    if isinstance(target, types.MethodType | staticmethod | classmethod):
+        # These answer with the attributes of their function, __wrapped__
+        # among them: the function itself runs first.
+        return (target.__func__,)
+    if isinstance(target, partial):
+        # What runs is the function. That it says what it wraps is its own
+        # claim, reached only through that function.
+        return (target.func, getattr(target, "__wrapped__", None))
+    if _written_in(target) == "rest_framework.decorators":
+        # @api_view puts the function behind a handler that does not say so.
+        return (_cells(target).get("func"),)
+    return (getattr(target, "__wrapped__", None),)
+
+
+def _walk(target: object, until: object = None, depth: int = 0) -> list[object]:
+    """A callable and all it says it runs, in the order a request meets them.
+
+    A Django ``method_decorator`` wrapper is followed by the wrappers its
+    decorators make. The reading ends at ``until``.
+    """
 
     links: list[object] = []
     seen: set[int] = set()
-    for _ in range(_MAX_DEPTH):
-        if target is None or id(target) in seen:
+    pending = [target]
+    while pending:
+        link = pending.pop()
+        if link is None or id(link) in seen:
+            continue
+        if len(links) >= _MAX_DEPTH:
+            links.append(_Stop("there are too many wrappers to read"))
             break
-        seen.add(id(target))
-        links.append(target)
-        target = _inner(target)
+        seen.add(id(link))
+        links.append(link)
+        if link is until:
+            break
+        links.extend(_decorated(link, depth))
+        pending.extend(reversed(_inner(link)))
+    return links
+
+
+def _method_decorators(link: object) -> list[object] | None:
+    """The decorators of a Django ``method_decorator`` wrapper, innermost first."""
+
+    if _written_in(link) != "django.utils.decorators":
+        return None
+    held = _cells(link)
+    decorators = held.get("decorators")
+    if "method" not in held or not isinstance(decorators, list | tuple):
+        return None
+    return list(decorators)
+
+
+def _decorated(link: object, depth: int) -> list[object]:
+    """What a ``method_decorator`` puts around its method, outermost first.
+
+    Django applies the decorators anew for every request, to a ``partial``
+    that carries the method's name and attributes. They are applied here in
+    the same way, to one that does nothing: what a decorator does to a view
+    cannot be read before it has one.
+    """
+
+    decorators = _method_decorators(link)
+    if decorators is None:
+        return []
+    if depth > 4:
+        return [_Stop(_unknown(link))]
+    method: Any = _cells(link)["method"]
+
+    async def does_nothing_async(*args: object, **kwargs: object) -> None:
+        return None
+
+    def does_nothing(*args: object, **kwargs: object) -> None:
+        return None
+
+    asynchronous = inspect.iscoroutinefunction(method)
+    placeholder = partial(does_nothing_async if asynchronous else does_nothing)
+    update_wrapper(placeholder, method)
+    made: object = placeholder
+    for decorator in decorators:
+        try:
+            made = decorator(made)  # type: ignore[operator]
+        except Exception:
+            return [_Stop(_unknown(decorator))]
+    links = _walk(made, placeholder, depth + 1)
+    if not links or links[-1] is not placeholder:
+        # It does not say what it wraps, so what it does cannot be read.
+        links.append(_Stop(_unknown(links[-1] if links else made)))
     return links
 
 
@@ -353,196 +471,94 @@ def _caches(target: object, helper: bool = False) -> bool:
     if "cache" in type(target).__name__.lower():
         return True
     wrapped = _inner(target)
-    for cell in getattr(target, "__closure__", None) or ():
-        try:
-            held = cell.cell_contents
-        except ValueError:
-            continue
-        if held is wrapped:
+    for held in _cells(target).values():
+        if any(held is each for each in wrapped):
             continue
         if "cache" in type(held).__name__.lower():
             return True
-        if not helper and getattr(held, "__closure__", None) and _caches(held, True):
+        if not helper and _caches(held, True):
             return True
     return False
 
 
-@dataclass(frozen=True)
-class _Stop:
-    """A link that is known not to be verified, with the note that says why."""
-
-    note: str
-    link: object = None
-
-
-def _cells(function: object) -> dict[str, object]:
-    """The variables a function closes over, by name."""
-
-    code = getattr(function, "__code__", None)
-    held: dict[str, object] = {}
-    for name, cell in zip(
-        getattr(code, "co_freevars", ()), getattr(function, "__closure__", None) or (), strict=False
-    ):
-        try:
-            held[name] = cell.cell_contents
-        except ValueError:  # an empty cell
-            continue
-    return held
-
-
 def _unknown(link: object) -> str:
-    code = getattr(link, "__code__", None)
-    module = (
-        (getattr(link, "__globals__", None) or {}).get("__name__")
-        if code is not None
-        else type(link).__module__
-    )
-    name = (
-        getattr(code, "co_qualname", None)
-        or getattr(code, "co_name", None)
-        or type(link).__qualname__
-    )
+    if type(link) is types.FunctionType:
+        code = link.__code__
+        module = link.__globals__.get("__name__")
+        name = getattr(code, "co_qualname", None) or code.co_name
+    else:
+        module, name = type(link).__module__, type(link).__qualname__
     return f"{module}.{name} runs before the guard and is not known to call it"
 
 
-def _applied(decorator: object, depth: int) -> str:
-    """What a decorator not yet applied would put before the guard: a note, or ''.
-
-    It is applied to a function that does nothing, as Django's
-    ``method_decorator`` itself applies it when the class is made.
-    """
-
-    def placeholder(*args: object, **kwargs: object) -> None:
-        return None
-
-    try:
-        made = decorator(placeholder)  # type: ignore[operator]
-    except Exception:
-        return _unknown(decorator)
-    links = _walk(made)
-    if not links or links[-1] is not placeholder:
-        # It does not say what it wraps, so what it does cannot be read.
-        return _unknown(made)
-    return next((note for link in links[:-1] if (note := _stops(link, depth + 1))), "")
-
-
-def _method_decorators(link: object) -> list[object] | None:
-    """The decorators of a Django ``method_decorator`` wrapper, innermost first."""
-
-    if (getattr(link, "__globals__", None) or {}).get("__name__") != "django.utils.decorators":
-        return None
-    held = _cells(link)
-    decorators = held.get("decorators")
-    if "method" not in held or not isinstance(decorators, list | tuple):
-        return None
-    return list(decorators)
-
-
 def _middleware_stops(link: object) -> str:
-    """A wrapper Django made from a middleware: does the middleware answer first?
+    """A wrapper Django made from a middleware class: may the middleware answer?
 
-    It can only when it has ``process_request`` or ``process_view``. The CSRF
-    middleware has one and refuses with it; it never answers with content.
+    It may with ``process_request`` or ``process_view``, before the view, and
+    with ``process_exception``, which is given the guard's refusal and can
+    return a response in its place. The CSRF middleware refuses with them and
+    never answers with content. A middleware that is not Django's own is not
+    known.
     """
 
-    held = _cells(link)
-    for value in tuple(held.values()):
-        if isinstance(value, types.FunctionType):
-            held = {**_cells(value), **held}
+    helpers = [value for value in _cells(link).values() if _written_in(value) == _written_in(link)]
     found = [
-        value
-        for value in held.values()
-        if not isinstance(value, types.FunctionType | type)
-        and any(
-            hasattr(value, name)
-            for name in ("process_request", "process_view", "process_response")
-        )
+        held["middleware"]
+        for held in (_cells(link), *(_cells(helper) for helper in helpers))
+        if "middleware" in held
     ]
     if not found:
         return _unknown(link)
     for middleware in found:
-        if type(middleware).__module__ == "django.middleware.csrf":
+        kind = type(middleware)
+        module = kind.__module__
+        own = vars(sys.modules[module]).get(kind.__name__) if module in sys.modules else None
+        if own is kind and module in _REFUSING_MIDDLEWARE:
             continue
-        if hasattr(middleware, "process_request") or hasattr(middleware, "process_view"):
-            return _CACHED_NOTE if _caches(link) else _unknown(link)
+        if (
+            own is not kind
+            or not module.startswith("django.")
+            or any(
+                hasattr(middleware, name)
+                for name in ("process_request", "process_view", "process_exception")
+            )
+        ):
+            return _CACHED_NOTE if _caches(link) else _unknown(middleware)
     return ""
 
 
-def _stops(link: object, depth: int = 0) -> str:
+def _stops(link: object) -> str:
     """Why a link may answer without calling what it wraps: a note, or ''.
 
     Empty only for what is known to call through or refuse: a wrapper the
     application vouched for, AccessGate's own, a binding (a bound method, a
-    ``partial``), and the frameworks' decorators that are known. Anything
-    else is not verified, so that a decorator this module has never seen is
-    never taken for harmless.
+    ``partial``) whose function is read next, and the frameworks' decorators
+    that are known. Anything else is not verified, so that a decorator this
+    module has never seen is never taken for harmless.
     """
 
     if isinstance(link, _Stop):
         return link.note
-    if depth > 4:
-        return _unknown(link)
-    if isinstance(link, types.MethodType | partial | staticmethod | classmethod):
+    if type(link) in (types.MethodType, partial, staticmethod, classmethod):
         return ""
-    code = getattr(link, "__code__", None)
-    if code is None:
+    if type(link) is not types.FunctionType:
         return _CACHED_NOTE if _caches(link) else _unknown(link)
-    try:
-        if vars(link).get(_PASSES) is code:
-            return ""
-    except TypeError:
-        pass
-    module = (getattr(link, "__globals__", None) or {}).get("__name__")
-    if not isinstance(module, str):
-        return _unknown(link)
+    if vars(link).get(_PASSES) is link:
+        return ""
+    module = _written_in(link)
     if module in _CALLS_THROUGH or module == "access_gate" or module.startswith("access_gate."):
         return ""
     if module == "django.views.decorators.http":
         # require_http_methods and its kin refuse; condition() can answer 304.
-        return "" if "request_method_list" in code.co_freevars else _unknown(link)
+        return "" if "request_method_list" in link.__code__.co_freevars else _unknown(link)
     if module == "django.utils.decorators":
-        decorators = _method_decorators(link)
-        if decorators is None:
-            return _middleware_stops(link)
-        return next((note for each in decorators if (note := _applied(each, depth))), "")
+        # What the decorators of a method_decorator() make is read after it.
+        return "" if _method_decorators(link) is not None else _middleware_stops(link)
     return _CACHED_NOTE if _caches(link) else _unknown(link)
 
 
-def _within(link: object, mark: _Mark) -> str:
-    """Whether the innermost link that carries a guard's mark is the guard: a note, or ''.
-
-    It is when its code is the code the mark was put on. A Django
-    ``method_decorator`` wrapper carries the mark of a guard among its
-    decorators: then what is listed before the guard runs before it
-    (``method_decorator([cache_page(60), require(...)])``). Anything else
-    that carries the mark copied it, and does not say what it wraps.
-    """
-
-    if isinstance(link, _Stop):
-        link = link.link
-    decorators = _method_decorators(link)
-    if decorators is None:
-        known = mark.code is None or getattr(link, "__code__", None) is mark.code
-        return "" if known else _unknown(link)
-
-    def placeholder(*args: object, **kwargs: object) -> None:
-        return None
-
-    def holds_the_guard(decorator: object) -> bool:
-        try:
-            made = decorator(placeholder)  # type: ignore[operator]
-        except Exception:
-            # One that cannot be applied is not read as the guard.
-            return False
-        return any(
-            found.status is RouteStatus.GUARDED and found.actions == mark.actions
-            for found in _read(_walk(made))
-        )
-
-    guard = next((index for index, each in enumerate(decorators) if holds_the_guard(each)), None)
-    if guard is None:
-        return _unknown(link)
-    return next((note for each in decorators[guard + 1 :] if (note := _applied(each, 0))), "")
+def _first_stop(links: Iterable[object]) -> str:
+    return next((note for link in links if (note := _stops(link))), "")
 
 
 def _read(links: Sequence[object]) -> tuple[_Mark, ...]:
@@ -550,33 +566,46 @@ def _read(links: Sequence[object]) -> tuple[_Mark, ...]:
 
     A mark says that the guard is there, not that it runs. ``functools.wraps``
     copies a guard's mark onto every wrapper put around it, so the guard is
-    the innermost link that carries the mark, and everything outside it runs
-    first. Unless all of that is known to call through, the guard is not
-    verified: it counts as a declared check, with a note that names what is
-    in the way.
+    the one object the mark was put on, and everything outside it runs first.
+    Unless all of that is known to call through, the guard is not verified:
+    it counts as a declared check, with a note that names what is in the way.
     """
 
-    carried = [_own_marks(link.link if isinstance(link, _Stop) else link) for link in links]
-    owner: dict[int, int] = {}
-    for index, marks in enumerate(carried):
-        for mark in marks:
-            owner[id(mark)] = index
-    before: list[str] = []  # what stops a request before it reaches each link
+    links = list(links)
+    objects = [link.link if isinstance(link, _Stop) else link for link in links]
+    carried = [_own_marks(each) for each in objects]
+    before: list[str] = []  # what may stop a request before it reaches each link
     stopped = ""
     for link in links:
         before.append(stopped)
         stopped = stopped or _stops(link)
+
+    def place(mark: _Mark) -> int | None:
+        """Where the guard itself is, or None when only copies of its mark are."""
+
+        return next((index for index, each in enumerate(objects) if each is mark.owner), None)
+
+    guards = {
+        mark.actions
+        for marks in carried
+        for mark in marks
+        if mark.status is RouteStatus.GUARDED and place(mark) is not None
+    }
     found: list[_Mark] = []
-    for marks in carried:
+    for each, marks in zip(objects, carried, strict=True):
         # Only what the object itself carries: a function found on a class
         # through inheritance has its marks in its own __dict__, and a
         # subclass of an exempt view is not exempt.
         for mark in marks:
             if mark.status is RouteStatus.GUARDED:
-                held_by = owner[id(mark)]
-                note = before[held_by] or _within(links[held_by], mark)
-                if note:
-                    mark = _Mark(RouteStatus.DECLARED, mark.actions, note)
+                index = place(mark)
+                if index is None:
+                    if mark.actions in guards:
+                        continue  # That guard is in the chain itself.
+                    # Something that carries the mark and does not say what it wraps.
+                    mark = _Mark(RouteStatus.DECLARED, mark.actions, _unknown(each))
+                elif before[index]:
+                    mark = _Mark(RouteStatus.DECLARED, mark.actions, before[index])
             if mark not in found:
                 found.append(mark)
     return tuple(found)
@@ -588,20 +617,11 @@ def _marks(target: object) -> tuple[_Mark, ...]:
     return _read(_walk(target))
 
 
-def _unverified(marks: Iterable[_Mark], note: str) -> tuple[_Mark, ...]:
-    """Guards that something outside them may never reach count as declared."""
-
-    if not note:
-        return tuple(marks)
-    return tuple(
-        _Mark(RouteStatus.DECLARED, mark.actions, note)
-        if mark.status is RouteStatus.GUARDED
-        else mark
-        for mark in marks
-    )
-
-
 _FRAMEWORKS = frozenset({"django", "rest_framework", "flask", "starlette", "fastapi"})
+
+
+def _is_frameworks(link: object) -> bool:
+    return _written_in(link).split(".", 1)[0] in _FRAMEWORKS
 
 
 def _replaced(view_class: type, name: str) -> bool:
@@ -611,18 +631,19 @@ def _replaced(view_class: type, name: str) -> bool:
     (``method_decorator(..., name="dispatch")`` wraps the framework's).
     """
 
-    target: object = getattr(view_class, name, None)
-    seen: set[int] = set()
-    for _ in range(_MAX_DEPTH):
-        inner = _inner(target)
-        if inner is None or id(inner) in seen:
-            break
-        seen.add(id(inner))
-        target = inner
-    if target is None:
-        return False
-    module = getattr(target, "__module__", None)
-    return not (isinstance(module, str) and module.split(".", 1)[0] in _FRAMEWORKS)
+    links = _walk(getattr(view_class, name, None))
+    return bool(links) and not _is_frameworks(links[-1])
+
+
+def _answers_for(view_class: type, name: str) -> bool:
+    """Whether the application can answer in place of the framework's ``name``.
+
+    With a method of its own, or with a decorator around the framework's that
+    is not known to call it.
+    """
+
+    links = _walk(getattr(view_class, name, None))
+    return _replaced(view_class, name) or bool(_first_stop(links))
 
 
 def _answer(marks: Iterable[_Mark]) -> tuple[RouteStatus, tuple[str, ...], str]:
@@ -639,6 +660,8 @@ def _answer(marks: Iterable[_Mark]) -> tuple[RouteStatus, tuple[str, ...], str]:
 
 
 def _name(view: object) -> str:
+    while type(view) is partial:
+        view = view.func
     view = getattr(view, "view_class", None) or getattr(view, "cls", None) or view
     module = getattr(view, "__module__", None)
     qualified = getattr(view, "__qualname__", None) or type(view).__qualname__
@@ -707,32 +730,96 @@ def _exemptions(exemptions: Mapping[str, str] | None) -> dict[str, str]:
     return {pattern: reason.strip() for pattern, reason in exemptions.items()}
 
 
-def _view_links(callback: object, view_class: type, dispatcher: str) -> list[object]:
+# What a class-based view is read for. as_view() can be given another one,
+# which it puts on the instance in place of the class's.
+_READ_FROM_THE_CLASS = (
+    "dispatch",
+    "handle_no_permission",
+    "http_method_not_allowed",
+    "initial",
+    "check_permissions",
+    "get_permissions",
+    "permission_denied",
+)
+
+
+def _view_function(callback: object) -> object:
+    """The function that ``as_view()`` made, under whatever is around it, or None."""
+
+    for link in _walk(callback):
+        if (
+            isinstance(link, types.FunctionType)
+            and _written_in(link) in _MAKES_VIEWS
+            and link.__code__.co_name == "view"
+        ):
+            return link
+    return None
+
+
+def _given(callback: object) -> Mapping[str, object]:
+    """The keyword arguments a view's ``as_view()`` was given.
+
+    Django and Django REST framework set each on the instance, so that one
+    comes before the class's attribute of that name.
+    """
+
+    given = _cells(_view_function(callback)).get("initkwargs")
+    return given if isinstance(given, Mapping) else {}
+
+
+def _view_links(callback: object, view_class: type, dispatchers: Sequence[str]) -> list[object]:
     """What a request passes before a class's handler, outermost first.
 
-    The wrappers around the view function the framework made, that function,
-    then the class's dispatcher and its wrappers. A class that replaces the
-    framework's dispatcher may never call its handlers, so nothing under it
-    is verified.
+    The wrappers around the view function that ``as_view()`` made, that
+    function, then the class's dispatcher and its wrappers.
     """
 
     links: list[object] = []
-    for link in _walk(callback):
-        links.append(link)
+    if callback is not None:
+        function = _view_function(callback)
         # Django's as_view() copies the attributes of dispatch(), __wrapped__
         # among them, onto the view function: what that leads to is read
         # below, from the class.
-        try:
-            inner = vars(_inner(link))
-        except TypeError:
+        links = _walk(callback, function)
+        if function is None:
+            links.append(
+                _Stop("the view function that as_view() makes was not found under its wrappers")
+            )
+        links.extend(
+            _Stop(f"{name}() is given to as_view(), so the guard is not verified")
+            for name in _READ_FROM_THE_CLASS
+            if name in _given(callback)
+        )
+    for dispatcher in dispatchers:
+        links.extend(_dispatch_links(view_class, dispatcher))
+    return links
+
+
+def _dispatch_links(view_class: type, dispatcher: str) -> list[object]:
+    """A class's dispatcher, as a request goes through it.
+
+    A class that replaces the framework's dispatcher may never call its
+    handlers, so nothing after it is verified. A dispatcher that is known to
+    go on to the next one in the class's order (Django's
+    ``LoginRequiredMixin``) is followed by that one.
+    """
+
+    links: list[object] = []
+    for owner in view_class.__mro__:
+        if dispatcher not in vars(owner):
+            continue
+        found = _walk(vars(owner)[dispatcher])
+        if not found or not _is_frameworks(found[-1]):
             break
-        if "view_class" not in inner and "cls" not in inner:
-            break
-    dispatch = _walk(getattr(view_class, dispatcher, None))
-    if dispatch and _replaced(view_class, dispatcher):
-        note = f"{dispatcher}() is replaced, so the handler's guard is not verified"
-        dispatch[-1] = _Stop(note, dispatch[-1])
-    return [*links, *dispatch]
+        links.extend(found)
+        if _written_in(found[-1]) not in _COOPERATES:
+            return links
+        # What it answers a refused request with, which a class can replace.
+        links.extend(_walk(getattr(view_class, "handle_no_permission", None)))
+    else:
+        found = []
+    note = f"{dispatcher}() is replaced, so the handler's guard is not verified"
+    return [*links, *found[:-1], _Stop(note, found[-1] if found else None)]
 
 
 def _class_rows(
@@ -741,15 +828,68 @@ def _class_rows(
     callback: object,
     view_class: type,
     methods: Iterable[str],
-    dispatcher: str = "dispatch",
+    dispatchers: Sequence[str] = ("dispatch",),
+    fallback: str = "",
+    allowed: frozenset[str] | None = None,
 ) -> Iterator[_Row]:
-    """A class-based view: what covers every method, then each method's own."""
+    """A class-based view: what covers every method, then each method's own.
 
-    before = _view_links(callback, view_class, dispatcher)
+    ``fallback`` is the class's method that answers a method it has no
+    handler for. ``allowed`` holds the methods the route lets through, when
+    the route limits them.
+    """
+
+    before = _view_links(callback, view_class, dispatchers)
+    own = _own_marks(view_class)
+    seen: dict[str, tuple[_Mark, ...]] = {}
     for method in methods:
-        handler = getattr(view_class, method.lower(), None)
-        marks = (*_read([*before, *_walk(handler)]), *_own_marks(view_class))
-        yield _Row(path, method.upper(), _name(view_class), marks, name)
+        marks = _read([*before, *_walk(getattr(view_class, method.lower(), None))])
+        seen[method.upper()] = marks
+        yield _Row(path, method.upper(), _name(view_class), (*marks, *own), name)
+    yield from _other_methods(path, name, view_class, before, seen, fallback, allowed)
+
+
+def _other_methods(
+    path: str,
+    name: str,
+    view_class: type,
+    before: Sequence[object],
+    seen: Mapping[str, tuple[_Mark, ...]],
+    fallback: str,
+    allowed: frozenset[str] | None,
+) -> Iterator[_Row]:
+    """The methods a class has no handler for, when more than the framework answers them.
+
+    The framework answers them with 405. Something before the handlers that
+    is not known to call them can answer any method, and so can a class that
+    has a ``fallback`` of its own.
+    """
+
+    others = [_ANY_METHOD] if allowed is None else sorted(allowed - set(seen) - {"HEAD"})
+    if _ANY_METHOD in seen or not others:
+        return
+    if any(mark.status is RouteStatus.GUARDED for mark in _read(before)):
+        return  # The guard is in front of every method.
+    note = _first_stop(before)
+    if note:
+        # No better than a word, however well the handlers are guarded.
+        marks: tuple[_Mark, ...] = tuple(
+            _Mark(RouteStatus.DECLARED, mark.actions, note)
+            for found in seen.values()
+            for mark in found
+            if mark.status in (RouteStatus.GUARDED, RouteStatus.DECLARED)
+        )
+    elif fallback and _answers_for(view_class, fallback):
+        marks = _read([*before, *_walk(getattr(view_class, fallback))])
+        note = f"{fallback}() is replaced, and answers every method without a handler"
+    else:
+        return
+    marks = (*marks, *_own_marks(view_class))
+    if not any(seen.values()) or any(mark.note for mark in marks):
+        # Nothing here is guarded, which one row says; or a mark says why itself.
+        note = ""
+    for method in others:
+        yield _Row(path, method, _name(view_class), marks, name, note)
 
 
 # --- Django and Django REST framework ----------------------------------------------------------
@@ -771,10 +911,14 @@ def django_routes(
     ``AccessGatePermission`` in its ``permission_classes``, alone or combined
     with ``&``; combined with ``|`` it is not, because the other permission
     can allow the request. A DRF view that overrides ``dispatch()``,
-    ``initial()``, ``check_permissions()`` or ``get_permissions()`` is
-    reported as declared, because the permission may not be what runs. A
-    method of a DRF view with no entry in ``access_gate_actions`` is
-    guarded: the permission denies it.
+    ``initial()``, ``check_permissions()``, ``get_permissions()`` or
+    ``permission_denied()`` is reported as declared, because the permission
+    may not be what decides; so is one whose subclass of the permission
+    decides in its own code. A method of a DRF view with no entry in
+    ``access_gate_actions`` is guarded: the permission denies it.
+
+    The decorators of a ``method_decorator`` are applied once more, to a
+    function that does nothing, as Django applies them for every request.
     """
 
     from django.urls import get_resolver
@@ -797,10 +941,18 @@ def _django_rows(patterns: Iterable[Any], prefix: str, namespace: str) -> Iterat
         callback = getattr(pattern, "callback", None)
         name = getattr(pattern, "name", None)
         name = f"{namespace}{name}" if isinstance(name, str) and name else ""
-        if _drf_view(callback) is not None:
+        made = _made_from_a_class(callback)
+        if _drf_view(made) is not None:
             yield from _drf_rows(route, name, callback)
-        elif isinstance(view_class := getattr(callback, "view_class", None), type):
-            yield from _class_rows(route, name, callback, view_class, _handled(view_class))
+        elif isinstance(view_class := getattr(made, "view_class", None), type):
+            yield from _class_rows(
+                route,
+                name,
+                callback,
+                view_class,
+                _handled(view_class, _given(callback)),
+                fallback="http_method_not_allowed",
+            )
         else:
             yield _Row(route, _ANY_METHOD, _name(callback), _marks(callback), name)
 
@@ -816,6 +968,19 @@ def _django_part(pattern: object, *, leaf: bool) -> str:
     return text
 
 
+def _made_from_a_class(callback: object) -> Any:
+    """The outermost part of a view that says which class it comes from.
+
+    A wrapper made with ``functools.wraps`` says so itself; a plain
+    ``partial`` does not. The view, when nothing says so.
+    """
+
+    for link in _walk(callback):
+        if isinstance(getattr(link, "view_class", None), type) or _drf_view(link) is not None:
+            return link
+    return callback
+
+
 def _drf_view(callback: object) -> type | None:
     """The class behind a Django REST framework view, or None for any other."""
 
@@ -827,7 +992,7 @@ def _drf_view(callback: object) -> type | None:
     return cls if issubclass(cls, APIView) else None
 
 
-def _handled(view_class: type) -> tuple[str, ...]:
+def _handled(view_class: type, given: Mapping[str, object]) -> tuple[str, ...]:
     """The HTTP methods a class-based view has a handler for.
 
     ``OPTIONS`` is left out where the framework answers it, and ``HEAD``
@@ -835,32 +1000,42 @@ def _handled(view_class: type) -> tuple[str, ...]:
     ``head`` handler is a handler like any other.
     """
 
-    names = getattr(view_class, "http_method_names", ())
+    names: Any = given.get("http_method_names", getattr(view_class, "http_method_names", ()))
     methods = [
         name
         for name in names
         if hasattr(view_class, name)
-        and (name not in ("options", "head") or _replaced(view_class, name))
+        and (name not in ("options", "head") or _answers_for(view_class, name))
     ]
     return tuple(methods) or (_ANY_METHOD,)
 
 
 def _drf_rows(route: str, name: str, callback: Any) -> Iterator[_Row]:
-    cls = callback.cls
-    initkwargs = getattr(callback, "initkwargs", None) or {}
-    permissions = initkwargs.get("permission_classes", getattr(cls, "permission_classes", ()))
-    actions = getattr(callback, "actions", None)
-    # A ViewSet maps each method to an action; a plain view is keyed by method.
-    # DRF sends HEAD to the action of GET unless the routes map it elsewhere.
-    keyed = (
-        [
-            (method, action)
+    made = _made_from_a_class(callback)
+    cls = made.cls
+    given = _given(callback)
+    permissions = given.get("permission_classes", getattr(cls, "permission_classes", ()))
+    actions = getattr(made, "actions", None)
+    handled = [method for method in _handled(cls, given) if method != _ANY_METHOD]
+    # Each method, the attribute that handles it and its key in access_gate_actions.
+    keyed: list[tuple[str, str, str]]
+    if isinstance(actions, Mapping):
+        # A ViewSet maps each method to an action. DRF sends HEAD to the
+        # action of GET unless the routes map it elsewhere.
+        keyed = [
+            (method, action, action)
             for method, action in actions.items()
             if not (method == "head" and action == actions.get("get"))
         ]
-        if isinstance(actions, Mapping)
-        else [(method, method) for method in _handled(cls)]
-    )
+        # A handler with a method's own name answers that method, mapped or
+        # not. DRF has no action for it, so no entry can allow it.
+        keyed += [
+            (method, method, "")
+            for method in handled
+            if method not in actions and not (method == "head" and "get" in actions)
+        ]
+    else:
+        keyed = [(method, method, method) for method in handled or [_ANY_METHOD]]
     gated = _gated(permissions)
     note = ""
     # A dispatch() that is the framework's under decorators is not replaced:
@@ -870,24 +1045,23 @@ def _drf_rows(route: str, name: str, callback: Any) -> Iterator[_Row]:
         for name in _PERMISSION_METHODS
         if _overrides(cls, name) and (name != "dispatch" or _replaced(cls, name))
     ]
-    before = _view_links(callback, cls, "dispatch")
+    before = _view_links(callback, cls, ("dispatch",))
     # What answers before dispatch() runs answers before the permission does.
-    outside = next((found for link in before if (found := _stops(link))), "")
+    outside = _first_stop(before)
     if gated and replaced:
         gated, note = False, f"{replaced[0]}() is overridden, so the permission is not verified"
     elif gated and outside:
         gated, note = False, outside
+    elif not gated and (own := _own_gates(permissions)):
+        note = f"{own[0]} decides in its own code, so its decision is not verified"
     elif not gated and _mentions_gate(permissions):
         note = "AccessGatePermission is combined with | or ~, so another permission can allow"
-    mapping = initkwargs.get("access_gate_actions", getattr(cls, "access_gate_actions", None))
-    for method, key in keyed:
-        row_note = note
-        handler = getattr(cls, key, None)
-        marks: tuple[_Mark, ...] = (
-            *_read([*before, *_walk(handler)]),
-            *_own_marks(cls),
-            *_unverified(_closure_marks(handler), outside),
-        )
+    # A permission that may not be what decides counts as a word, not a guard.
+    declared = _mentions_gate(permissions) and bool(replaced or outside or _own_gates(permissions))
+    mapping = given.get("access_gate_actions", getattr(cls, "access_gate_actions", None))
+    seen: dict[str, tuple[_Mark, ...]] = {}
+    for method, handler, key in keyed:
+        marks = _read([*before, *_walk(getattr(cls, handler, None))])
         if gated:
             entry = mapping.get(key) if isinstance(mapping, Mapping) else None
             action = entry if isinstance(entry, str) else getattr(entry, "action", None)
@@ -899,9 +1073,15 @@ def _drf_rows(route: str, name: str, callback: Any) -> Iterator[_Row]:
                     *marks,
                     _Mark(RouteStatus.GUARDED, note="no action is mapped, so it is always denied"),
                 )
-        elif (replaced or outside) and _mentions_gate(permissions):
+        elif declared:
             marks = (*marks, _Mark(RouteStatus.DECLARED, _listed_actions(mapping, key)))
-        yield _Row(route, method.upper(), _name(cls), marks, name, row_note)
+        seen[method.upper()] = marks
+        yield _Row(route, method.upper(), _name(cls), (*marks, *_own_marks(cls)), name, note)
+    if not gated:
+        # The permission is asked before a handler is looked for, whatever the method.
+        yield from _other_methods(
+            route, name, cls, before, seen, "http_method_not_allowed", allowed=None
+        )
 
 
 def _listed_actions(mapping: object, key: str) -> tuple[str, ...]:
@@ -910,9 +1090,15 @@ def _listed_actions(mapping: object, key: str) -> tuple[str, ...]:
     return (action,) if isinstance(action, str) and action else ()
 
 
-# What DRF calls, in this order, to reach has_permission(). A view that
-# replaces one may not reach it.
-_PERMISSION_METHODS = ("dispatch", "initial", "check_permissions", "get_permissions")
+# What DRF calls, in this order, to reach has_permission() and to refuse when
+# it says no. A view that replaces one may do neither.
+_PERMISSION_METHODS = (
+    "dispatch",
+    "initial",
+    "check_permissions",
+    "get_permissions",
+    "permission_denied",
+)
 
 
 def _overrides(cls: type, method: str) -> bool:
@@ -925,6 +1111,17 @@ def _is_gate(permission: object) -> bool:
     from .adapters.drf import AccessGatePermission
 
     return isinstance(permission, type) and issubclass(permission, AccessGatePermission)
+
+
+def _decides_itself(permission: object) -> bool:
+    """Whether a subclass of AccessGatePermission replaces what makes the decision."""
+
+    from .adapters.drf import AccessGatePermission
+
+    return any(
+        getattr(permission, name, None) is not getattr(AccessGatePermission, name)
+        for name in ("has_permission", "has_object_permission")
+    )
 
 
 def _operands(permission: object) -> tuple[str, tuple[object, ...]]:
@@ -943,7 +1140,7 @@ def _gated(permissions: object, depth: int = 0) -> bool:
     if not isinstance(permissions, list | tuple) or depth > _MAX_DEPTH:
         return False
     for permission in permissions:
-        if _is_gate(permission):
+        if _is_gate(permission) and not _decides_itself(permission):
             return True
         operator, operands = _operands(permission)
         if operator == "AND" and any(_gated((operand,), depth + 1) for operand in operands):
@@ -951,32 +1148,26 @@ def _gated(permissions: object, depth: int = 0) -> bool:
     return False
 
 
-def _mentions_gate(permissions: object, depth: int = 0) -> bool:
+def _gates(permissions: object, depth: int = 0) -> Iterator[type]:
+    """Every AccessGatePermission among the permissions, however combined."""
+
     if not isinstance(permissions, list | tuple) or depth > _MAX_DEPTH:
-        return False
-    return any(
-        _is_gate(permission) or _mentions_gate(_operands(permission)[1], depth + 1)
-        for permission in permissions
-    )
+        return
+    for permission in permissions:
+        if _is_gate(permission):
+            yield permission
+        else:
+            yield from _gates(_operands(permission)[1], depth + 1)
 
 
-def _closure_marks(handler: object) -> tuple[_Mark, ...]:
-    """The marks of a function that a framework's own wrapper closes over.
+def _mentions_gate(permissions: object) -> bool:
+    return any(True for _ in _gates(permissions))
 
-    DRF's ``@api_view`` puts the decorated function behind a handler of its
-    own, so a ``require()`` under ``@api_view`` is found here.
-    """
 
-    cells = getattr(getattr(handler, "__func__", handler), "__closure__", None) or ()
-    found: list[_Mark] = []
-    for cell in cells:
-        try:
-            held = cell.cell_contents
-        except ValueError:  # an empty cell
-            continue
-        if callable(held):
-            found.extend(_marks(held))
-    return tuple(found)
+def _own_gates(permissions: object) -> list[str]:
+    """The names of the gates that replace what makes the decision."""
+
+    return [_name(gate) for gate in _gates(permissions) if _decides_itself(gate)]
 
 
 # --- Flask -------------------------------------------------------------------------------------
@@ -1014,17 +1205,23 @@ def _flask_rows(app: Any) -> Iterator[_Row]:
             for method in methods:
                 yield _Row(rule.rule, method, endpoint, (static,), endpoint)
             continue
-        view_class = getattr(view, "view_class", None)
+        view_class = getattr(_made_from_a_class(view), "view_class", None)
         if isinstance(view_class, type):
             handled = [method for method in methods if hasattr(view_class, method.lower())]
             # The class's own HEAD or OPTIONS handler is a handler like any other.
             handled += [
                 method
                 for method in ("HEAD", "OPTIONS")
-                if method in (rule.methods or ()) and _replaced(view_class, method.lower())
+                if method in (rule.methods or ()) and _answers_for(view_class, method.lower())
             ]
             yield from _class_rows(
-                rule.rule, endpoint, view, view_class, handled or methods, "dispatch_request"
+                rule.rule,
+                endpoint,
+                view,
+                view_class,
+                handled or methods,
+                ("dispatch_request",),
+                allowed=frozenset(methods),
             )
             continue
         for method in methods:
@@ -1039,7 +1236,8 @@ def fastapi_routes(app: Any, *, exempt: Mapping[str, str] | None = None) -> Rout
 
     A FastAPI route is guarded when it depends on ``FastAPIAuthorizer.require()``:
     in its own parameters or ``dependencies=[...]``, in those of a router that
-    includes it, in the application's, or inside another dependency. A plain
+    includes it, in the application's, or inside another dependency. One that
+    ``dependency_overrides`` replaces at the time guards nothing. A plain
     Starlette endpoint awaits the dependency itself, so mark it with
     :func:`checks_inside`. Mounted applications are followed; a mounted
     application with no routes to read (static files, another framework) is
@@ -1091,22 +1289,37 @@ def _asgi_route(route: Any, prefix: str) -> Iterator[_Row]:
     endpoint = route.endpoint
     path = prefix + str(getattr(route, "path", "") or "")
     name = str(getattr(route, "name", "") or "")
-    marks = (*_marks(endpoint), *_dependency_marks(getattr(route, "dependant", None)))
+    provider = getattr(route, "dependency_overrides_provider", None)
+    asked, note = _dependency_marks(
+        getattr(route, "dependant", None), getattr(provider, "dependency_overrides", None)
+    )
+    marks = (*_marks(endpoint), *asked)
     methods = getattr(route, "methods", None)
-    if methods:
-        listed = sorted(set(methods) - {"HEAD"}) or sorted(methods)
-    elif "websocket" in type(getattr(route, "original_route", route)).__name__.lower():
+    if "websocket" in type(getattr(route, "original_route", route)).__name__.lower():
         listed = ["WEBSOCKET"]
     elif isinstance(endpoint, type):
         # A Starlette HTTPEndpoint: a class with a handler for each method.
+        allowed = frozenset(str(method).upper() for method in methods) if methods else None
+        handled = [method.upper() for method in _endpoint_methods(endpoint)]
+        if allowed is not None:
+            handled = [method for method in handled if method in allowed]
         yield from _class_rows(
-            path, name, None, endpoint, _endpoint_methods(endpoint) or [_ANY_METHOD]
+            path,
+            name,
+            None,
+            endpoint,
+            handled or sorted((allowed or frozenset()) - {"HEAD"}) or [_ANY_METHOD],
+            ("__await__", "dispatch"),
+            "method_not_allowed",
+            allowed,
         )
         return
+    elif methods:
+        listed = sorted(set(methods) - {"HEAD"}) or sorted(methods)
     else:
         listed = [_ANY_METHOD]
     for method in listed:
-        yield _Row(path, method, _name(endpoint), marks, name)
+        yield _Row(path, method, _name(endpoint), marks, name, note)
 
 
 _ENDPOINT_METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "query")
@@ -1116,10 +1329,11 @@ def _endpoint_methods(endpoint: type) -> list[str]:
     """The handlers a Starlette ``HTTPEndpoint`` will send a request to.
 
     Starlette looks the handler up by the request's method in lower case.
-    Where its ``dispatch()`` keeps a list of the methods it allows, those are
-    the handlers. An older one sends any method to the attribute of that
-    name, so every method the application wrote with a lower-case name that
-    takes a request is a handler, whatever it was meant to be.
+    Where its ``dispatch()`` keeps a list of the methods it allows, as it does
+    since Starlette 1.1, those are the handlers. An older one sends any method
+    to the attribute of that name, so everything the application put on the
+    class under a lower-case name and that a request can be passed to is a
+    handler, whatever it was meant to be.
     """
 
     handled = [method for method in _ENDPOINT_METHODS if hasattr(endpoint, method)]
@@ -1127,41 +1341,111 @@ def _endpoint_methods(endpoint: type) -> list[str]:
     names = getattr(getattr(dispatch, "__code__", None), "co_names", ())
     if "_allowed_methods" in names or _replaced(endpoint, "dispatch"):
         return handled
+    seen = set(handled)
     for owner in endpoint.__mro__:
-        if owner.__module__.split(".", 1)[0] in _FRAMEWORKS or owner is object:
-            continue
+        ours = owner is object or str(owner.__module__).split(".", 1)[0] in _FRAMEWORKS
         for name, value in vars(owner).items():
-            if name in handled or name != name.lower() or name.startswith("__"):
+            if name in seen or name != name.lower():
                 continue
-            if isinstance(value, types.FunctionType) and _takes_a_request(value):
+            seen.add(name)  # what a base class has by that name is hidden
+            if ours or (name.startswith("__") and name != "__call__"):
+                continue
+            if _takes_a_request(value):
                 handled.append(name)
     return handled
 
 
-def _takes_a_request(function: Callable[..., object]) -> bool:
-    try:
-        inspect.signature(function).bind(None, None)
-    except (TypeError, ValueError):
+def _takes_a_request(value: object) -> bool:
+    """Whether what a class body holds can be called with a request.
+
+    What cannot be told is taken to be a handler. A property is not: what it
+    gives is known only on an instance.
+    """
+
+    given: tuple[int, ...] = (1,)
+    if isinstance(value, staticmethod):
+        value = value.__func__
+    elif isinstance(value, classmethod):
+        given, value = (2,), value.__func__
+    elif isinstance(value, partialmethod):
+        given, value = (2,), partial(value.func, *value.args, **value.keywords)
+    elif isinstance(value, types.FunctionType):
+        given = (2,)
+    elif isinstance(value, type):
+        # What it makes is called as the response. Starlette awaits the class
+        # itself where that call is a coroutine function, and that fails.
+        calls = [vars(owner)["__call__"] for owner in value.__mro__ if "__call__" in vars(owner)]
+        if not calls or inspect.iscoroutinefunction(calls[0]):
+            return False
+    elif hasattr(type(value), "__get__"):
+        given = (1, 2)  # a wrapper, which may be bound as a function is
+    if not callable(value):
         return False
-    return True
+    try:
+        signature = inspect.signature(value)
+    except (TypeError, ValueError):
+        return True
+    for count in given:
+        try:
+            signature.bind(*(None,) * count)
+        except TypeError:
+            continue
+        return True
+    return False
 
 
-def _dependency_marks(dependant: object) -> tuple[_Mark, ...]:
-    """The marks of every dependency under a FastAPI route, however deep."""
+def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark, ...], str]:
+    """The marks of every dependency of a FastAPI route, however deep, and a note.
+
+    ``overrides`` is the application's ``dependency_overrides``: FastAPI calls
+    the replacement, with the replacement's own dependencies, and never what
+    it replaces or what that one depends on.
+    """
 
     found: list[_Mark] = []
-    pending = [dependant]
+    replaced: list[_Mark] = []
+    pending = list(getattr(dependant, "dependencies", None) or ())
     seen: set[int] = set()
+    kept: list[object] = []  # so that no id() in seen is used again
     while pending and len(seen) < 4096:
         current = pending.pop()
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        found.extend(_marks(getattr(current, "call", None)))
-        children = getattr(current, "dependencies", None)
-        if isinstance(children, list | tuple):
-            pending.extend(children)
-    return tuple(found)
+        kept.append(current)
+        call = getattr(current, "call", None)
+        if isinstance(overrides, Mapping) and call is not None and call in overrides:
+            replaced.extend(_all_marks(current))
+            current = _replacement(overrides[call])
+            found.extend(_marks(overrides[call]))
+        else:
+            found.extend(_marks(call))
+        pending.extend(getattr(current, "dependencies", None) or ())
+    guards = {mark.actions for mark in found if mark.status is RouteStatus.GUARDED}
+    lost = [
+        mark
+        for mark in replaced
+        if mark.status is RouteStatus.GUARDED and mark.actions not in guards
+    ]
+    return tuple(found), "dependency_overrides replaces the guard" if lost else ""
+
+
+def _all_marks(dependant: object) -> tuple[_Mark, ...]:
+    """The marks of one dependency and of all it depends on, as if nothing replaced them."""
+
+    below, _ = _dependency_marks(dependant, None)
+    return (*_marks(getattr(dependant, "call", None)), *below)
+
+
+def _replacement(call: object) -> object:
+    """What FastAPI makes of a replacement: its dependencies, or None if it cannot."""
+
+    try:
+        from fastapi.dependencies.utils import get_dependant
+
+        return get_dependant(path="/", call=call)  # type: ignore[arg-type]
+    except Exception:
+        return None
 
 
 # --- python -m access_gate.routes --------------------------------------------------------------
@@ -1253,9 +1537,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
     else:
         out.write(audit.describe() + "\n")
     if args.strict and not audit.routes:
-        print(
-            "No route was found: is this the right application or URLconf?", file=sys.stderr
-        )
+        print("No route was found: is this the right application or URLconf?", file=sys.stderr)
     return 0 if audit.ok(strict=args.strict) else 1
 
 

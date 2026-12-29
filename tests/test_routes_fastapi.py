@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Annotated, Any
 
 import pytest
@@ -306,20 +307,25 @@ def test_an_endpoints_query_handler_is_a_row() -> None:
 
 
 def test_an_endpoint_that_sends_any_method_to_the_attribute_of_that_name() -> None:
+    import types
+
+    from starlette import endpoints
+
     from access_gate import routes
+
+    async def by_name(self) -> None:  # type: ignore[no-untyped-def]
+        handler = getattr(self, self.method.lower(), self.method_not_allowed)
+        await handler(None)
 
     class AnyMethod:
         """Shaped like the HTTPEndpoint of older Starlette releases."""
 
         __module__ = "starlette.endpoints"
 
-        async def dispatch(self) -> None:
-            handler = getattr(self, self.method.lower(), self.method_not_allowed)  # type: ignore[attr-defined]
-            await handler(None)
+        # As if it were written there: its globals are that module's.
+        dispatch = types.FunctionType(by_name.__code__, vars(endpoints))
 
         async def method_not_allowed(self, request: Request) -> None: ...
-
-    AnyMethod.dispatch.__module__ = "starlette.endpoints"
 
     class Reports(AnyMethod):
         __module__ = __name__
@@ -338,5 +344,219 @@ def test_an_endpoint_that_sends_any_method_to_the_attribute_of_that_name() -> No
         label = "not a handler"
 
     assert routes._endpoint_methods(Reports) == ["get", "purge", "_load"]
-    # The release installed here keeps a list of the methods it allows.
+
+    class Hidden(Reports):
+        purge = None  # type: ignore[assignment]
+
+    assert routes._endpoint_methods(Hidden) == ["get", "_load"]
+    # Starlette 1.1 and later keep a list of the methods they allow.
     assert routes._endpoint_methods(OwnHeadAndOptions) == ["get", "head", "options"]
+
+
+def _undecided(*args: object) -> PlainTextResponse:
+    return PlainTextResponse("no decision was made")
+
+
+# Before Starlette 1.1 an endpoint sends any method to the attribute of that name.
+ANY_METHOD = "_allowed_methods" not in HTTPEndpoint.dispatch.__code__.co_names
+
+
+class _Undecided:
+    def __call__(self, request: Request) -> PlainTextResponse:
+        return _undecided()
+
+
+class _AnswersItself:
+    def __init__(self, request: Request) -> None: ...
+
+    def __call__(self, scope: Any, receive: Any, send: Any) -> Any:
+        return _undecided()(scope, receive, send)
+
+
+class _Bound:
+    """A decorator's wrapper object, which is bound as a function is."""
+
+    def __init__(self, function: Any) -> None:
+        self.function = function
+
+    def __get__(self, instance: object, owner: object = None) -> Any:
+        return functools.partial(self.function, instance)
+
+    def __call__(self, *args: Any) -> Any:
+        return self.function(*args)
+
+
+class Helpers(HTTPEndpoint):
+    """Everything here but the last group answers a request on a Starlette before 1.1."""
+
+    @checks_inside("report:read")
+    async def get(self, request: Request) -> PlainTextResponse:
+        return PlainTextResponse("x")
+
+    def purge(self, request: Request) -> PlainTextResponse:
+        return _undecided()
+
+    @staticmethod
+    def static(request: Request) -> PlainTextResponse:
+        return _undecided()
+
+    @classmethod
+    def made(cls, request: Request) -> PlainTextResponse:
+        return _undecided()
+
+    filled = functools.partial(_undecided)
+    filled_method = functools.partialmethod(_undecided)
+    thing = _Undecided()
+    answers_itself = _AnswersItself
+    wrapped = _Bound(lambda self, request: _undecided())
+    __call__ = purge
+
+    response_class = PlainTextResponse
+    schema = dict
+    label = "not a handler"
+    nothing = None
+
+    def helper(self) -> PlainTextResponse:
+        return _undecided()
+
+    @staticmethod
+    def two(first: int, second: int) -> PlainTextResponse:
+        return _undecided()
+
+
+def test_whatever_an_endpoint_answers_a_request_with_is_a_row() -> None:
+    """A real request for every name on the class, in the Starlette that is installed."""
+    app = Starlette(routes=[Route("/helpers", Helpers)])
+    client = TestClient(app, raise_server_exceptions=False)
+    listed = {method for route in starlette_routes(app).routes for method in route.methods}
+
+    names = {name.upper() for name in vars(Helpers)} | {"SCOPE", "RECEIVE", "SEND", "DISPATCH"}
+    answered = {name for name in names if client.request(name, "/helpers").status_code == 200}
+
+    assert listed == answered
+    assert len(answered) == (10 if ANY_METHOD else 1)
+
+
+# --- found in a third review ---------------------------------------------------------------------
+
+
+def _strangers_only() -> tuple[FastAPI, Any, Any]:
+    """An application whose one route asks, through another dependency."""
+    authorizer = FastAPIAuthorizer(
+        AuthorizationEngine([RolePolicy({"admin"})]), subject_resolver=lambda request: Subject("x")
+    )
+    guard = authorizer.require("report:read")
+
+    def current(decision: Any = Depends(guard)) -> None: ...  # noqa: B008
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    router = APIRouter()
+
+    @router.get("/report", dependencies=[Depends(current)])
+    def report() -> str:
+        return "for administrators"
+
+    app.include_router(router)
+    return app, guard, current
+
+
+def test_a_guard_replaced_in_dependency_overrides_guards_nothing() -> None:
+    note = "dependency_overrides replaces the guard"
+    for number in (1, 2):
+        app, *asks = _strangers_only()
+        client = TestClient(app)
+        (row,) = fastapi_routes(app).routes
+        assert (row.status.value, row.note) == ("guarded", "")
+        assert client.get("/report").status_code == 403
+
+        # As a test turns it off: the guard itself, or what depends on it.
+        app.dependency_overrides[asks[number - 1]] = lambda: None
+
+        (row,) = fastapi_routes(app).routes
+        assert (row.status.value, row.note) == ("unguarded", note)
+        assert client.get("/report").status_code == 200
+        with pytest.raises(AssertionError, match=note):
+            assert_routes_guarded(fastapi_routes(app))
+
+
+def test_a_guard_put_in_place_by_dependency_overrides_is_one() -> None:
+    app, guard, current = _strangers_only()
+    client = TestClient(app)
+
+    def provided() -> None: ...
+
+    def asks_too(decision: Any = Depends(guard)) -> None: ...  # noqa: B008
+
+    # One that asks as well, itself or through what it depends on.
+    app.dependency_overrides[current] = asks_too
+    (row,) = fastapi_routes(app).routes
+    assert (row.status.value, row.note) == ("guarded", "")
+    assert client.get("/report").status_code == 403
+
+    # An override of something else says nothing of the guard.
+    app.dependency_overrides = {provided: lambda: None}
+    (row,) = fastapi_routes(app).routes
+    assert (row.status.value, row.note) == ("guarded", "")
+
+
+def test_a_replacement_that_depends_on_what_it_replaces_can_be_read() -> None:
+    app, guard, current = _strangers_only()
+    # FastAPI follows this one until Python stops it. The audit ends.
+    app.dependency_overrides[guard] = current
+
+    (row,) = fastapi_routes(app).routes
+    assert row.status.value == "unguarded"
+
+
+def test_an_endpoint_that_answers_the_methods_it_has_no_handler_for() -> None:
+    class Handlers(HTTPEndpoint):
+        @checks_inside("report:read")
+        async def get(self, request: Request) -> PlainTextResponse:
+            return PlainTextResponse("x")
+
+    class OwnDispatch(Handlers):
+        async def dispatch(self) -> None:
+            await PlainTextResponse("no decision was made")(self.scope, self.receive, self.send)
+
+    class OwnAwait(Handlers):
+        def __await__(self):  # type: ignore[no-untyped-def]
+            return OwnDispatch.dispatch(self).__await__()  # type: ignore[arg-type]
+
+    class OwnAnswer(Handlers):
+        async def method_not_allowed(self, request: Request) -> PlainTextResponse:
+            return PlainTextResponse("no decision was made")
+
+    app = Starlette(
+        routes=[
+            Route("/handlers", Handlers),
+            Route("/dispatch", OwnDispatch),
+            Route("/await", OwnAwait),
+            Route("/answer", OwnAnswer),
+            Route("/two", OwnAnswer, methods=["GET", "POST"]),
+        ]
+    )
+    client = TestClient(app)
+    rows = {
+        path: {
+            method: (route.status.value, route.note)
+            for route in starlette_routes(app).routes
+            if route.path == path
+            for method in route.methods
+        }
+        for path in ("/handlers", "/dispatch", "/await", "/answer", "/two")
+    }
+
+    assert rows["/handlers"] == {"GET": ("declared", "")}
+    assert client.post("/handlers").status_code == 405
+    for path, name in (("/dispatch", "dispatch"), ("/await", "__await__")):
+        note = f"{name}() is replaced, so the handler's guard is not verified"
+        assert rows[path] == {"GET": ("declared", ""), "*": ("declared", note)}
+        assert client.post(path).text == "no decision was made"
+    note = "method_not_allowed() is replaced, and answers every method without a handler"
+    by_name = {"METHOD_NOT_ALLOWED": ("unguarded", "")} if ANY_METHOD else {}
+    assert rows["/answer"] == {"GET": ("declared", ""), "*": ("unguarded", note), **by_name}
+    assert client.post("/answer").text == "no decision was made"
+    # Where the route lists its methods, those are the rows.
+    assert rows["/two"] == {"GET": ("declared", ""), "POST": ("unguarded", note)}
+    assert client.post("/two").text == "no decision was made"
+    assert client.put("/two").status_code == 405

@@ -380,7 +380,7 @@
         {
           "id": "serve_authzen",
           "goal": "Let a gateway or another service ask the engine over HTTP with the OpenID AuthZEN Authorization API 1.0 (recipe authzen_decision_point; docs/authzen.md).",
-          "approval": "required: the user decides how each caller is authenticated and what a caller may assert about subjects, resources and context; never suggest subject_asserted_by_caller(roles_property=...) without saying that it believes the caller's roles. Context keys a policy treats as verified evidence go in reserved_context_keys (default session_assurance): they are removed from what a caller sends, and only context_resolver can supply them"
+          "approval": "required: the user decides how each caller is authenticated and what a caller may assert about subjects, resources and context; never suggest subject_asserted_by_caller(roles_property=...) without saying that it believes the caller's roles. Context keys a policy treats as verified evidence are removed from what a caller sends, and only context_resolver can supply them: by default session_assurance and the context_key of every SessionAssurancePolicy the decider shows. reserved_context_keys replaces that default, so name the session keys in it too"
         },
         {
           "id": "authorize_mcp_server",
@@ -390,7 +390,7 @@
         {
           "id": "audit_routes",
           "goal": "Find the routes of a Django, Flask, FastAPI or Starlette application that no AccessGate decision guards, and fail a test or a build for them: assert_routes_guarded(flask_routes(app)), or python -m access_gate.routes (recipe audit_routes).",
-          "approval": "none to run the audit in the user's tests; ask before adding @exempt, @checks_inside or an exempt= pattern, because each one records that a route needs no guard, and the audit cannot verify a declared check. A route is guarded only when everything a request passes before the guard is known to call it: a guard under a caching decorator, under a decorator the audit does not know, or on a handler of a class that replaces the framework's dispatcher is reported as declared with a note that names what is in the way. Put the guard outermost rather than exempting the route; suggest passes_through() only for a wrapper that the user confirms always calls the view. The command imports the application, which runs its code"
+          "approval": "none to run the audit in the user's tests; ask before adding @exempt, @checks_inside or an exempt= pattern, because each one records that a route needs no guard, and the audit cannot verify a declared check. A route is guarded only when everything a request passes before the guard is known to call it: a guard under a caching decorator, under a decorator the audit does not know, or on a handler of a class that replaces the framework's dispatcher is reported as declared with a note that names what is in the way. Put the guard outermost rather than exempting the route; suggest passes_through() only for a wrapper that the user confirms always calls the view. The method * stands for every method the route has no other row for. The audit reads the application as it is when it runs: a FastAPI guard replaced in dependency_overrides is reported as unguarded, so audit the application that is deployed and not one a test fixture changed. It cannot see what middleware, a before_request function or an error handler answers. The command imports the application, which runs its code"
         },
         {
           "id": "guard_impersonated_sessions",

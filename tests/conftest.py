@@ -18,7 +18,11 @@ else:
             DATABASES={
                 "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
             },
-            INSTALLED_APPS=["django.contrib.contenttypes"],
+            # The host a test request names. pytest-django would allow it, but
+            # the suite does not need that to be installed.
+            ALLOWED_HOSTS=["testserver"],
+            # django.contrib.auth for its view mixins, which the route audit reads.
+            INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
             DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
             USE_TZ=True,
         )

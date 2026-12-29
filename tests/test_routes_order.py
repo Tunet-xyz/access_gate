@@ -7,6 +7,7 @@ something outside the guard could answer the request without it.
 from __future__ import annotations
 
 import functools
+import sys
 from typing import Any
 
 import pytest
@@ -56,6 +57,9 @@ CACHED = "a caching decorator outside the guard can answer without it"
 
 
 def _unknown(name: str) -> str:
+    if sys.version_info < (3, 11):
+        # A function's code does not say yet what the function was written in.
+        name = f"{__name__}.{name.rpartition('.')[2]}"
     return f"{name} runs before the guard and is not known to call it"
 
 

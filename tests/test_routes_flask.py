@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 flask = pytest.importorskip("flask")
@@ -221,6 +223,10 @@ def test_a_handlers_guard_under_a_replaced_dispatch_is_only_declared() -> None:
 # --- found in a second review: what runs before the guard ---------------------------------------
 
 
+# Before Python 3.11 a function's code does not say what it was written in.
+WRAPPER = f"{__name__}.{'_memo.<locals>.' if sys.version_info >= (3, 11) else ''}wrapper"
+
+
 def _memo(view):  # type: ignore[no-untyped-def]
     import functools
 
@@ -263,7 +269,7 @@ def test_a_decorator_outside_a_method_views_guard_is_not_taken_for_harmless() ->
     app.add_url_rule("/function", view_func=_memo(authz.require("report:read")(lambda: "x")))
 
     routes_ = found(app)
-    note = f"{__name__}._memo.<locals>.wrapper runs before the guard and is not known to call it"
+    note = f"{WRAPPER} runs before the guard and is not known to call it"
 
     assert routes_["/outside"] == [(("GET",), "declared", ("report:read",), note)]
     assert routes_["/in-the-list"] == [(("GET",), "declared", ("report:read",), note)]
@@ -271,3 +277,87 @@ def test_a_decorator_outside_a_method_views_guard_is_not_taken_for_harmless() ->
     assert routes_["/guard-outermost"] == [(("GET",), "guarded", ("report:read",), "")]
     with pytest.raises(AssertionError, match="/outside"):
         assert_routes_guarded(flask_routes(app), strict=True)
+
+
+# --- found in a third review --------------------------------------------------------------------
+
+
+def test_every_decorator_of_a_method_views_list_is_read() -> None:
+    from access_gate.routes import passes_through
+
+    def vouched(view):  # type: ignore[no-untyped-def]
+        import functools
+
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+            return view(*args, **kwargs)
+
+        return passes_through(wrapper)
+
+    class UnderTheVouched(MethodView):
+        # The last one is the outermost: the vouched one, then the one that keeps answers.
+        decorators = [_memo, vouched]
+
+        @authz.require("report:read")
+        def get(self) -> str:
+            return "for admins"
+
+    class GuardUnderTheVouched(MethodView):
+        decorators = [authz.require("report:read"), vouched]
+
+        def get(self) -> str:
+            return "for admins"
+
+    app = flask.Flask(__name__)
+    app.add_url_rule("/kept", view_func=UnderTheVouched.as_view("kept"))
+    app.add_url_rule("/vouched", view_func=GuardUnderTheVouched.as_view("vouched"))
+    routes_ = found(app)
+
+    note = f"{WRAPPER} runs before the guard and is not known to call it"
+    assert routes_["/kept"] == [(("GET",), "declared", ("report:read",), note)]
+    assert routes_["/vouched"] == [(("GET",), "guarded", ("report:read",), "")]
+
+
+def test_a_partial_of_a_class_based_view_is_read_as_the_class() -> None:
+    import functools
+
+    class Page(MethodView):
+        @authz.require("report:read")
+        def get(self) -> str:
+            return "for admins"
+
+        def post(self) -> str:
+            return "no decision was made"
+
+    app = flask.Flask(__name__)
+    view = functools.partial(Page.as_view("page"))
+    app.add_url_rule("/page", "page", view, methods=["GET", "POST"])
+
+    assert sorted(found(app)["/page"]) == [
+        (("GET",), "guarded", ("report:read",), ""),
+        (("POST",), "unguarded", (), ""),
+    ]
+
+
+def test_a_method_the_rule_allows_and_the_class_has_no_handler_for() -> None:
+    class Page(MethodView):
+        methods = {"GET", "PURGE"}
+
+        @authz.require("report:read")
+        def get(self) -> str:
+            return "for admins"
+
+    class Answers(Page):
+        def dispatch_request(self, **kwargs) -> str:  # type: ignore[no-untyped-def,override]
+            return "no decision was made"
+
+    app = flask.Flask(__name__)
+    app.add_url_rule("/page", view_func=Page.as_view("page"))
+    app.add_url_rule("/answers", view_func=Answers.as_view("answers"))
+    routes_ = found(app)
+
+    # Flask has nothing to answer PURGE with; the replaced dispatcher does.
+    assert routes_["/page"] == [(("GET",), "guarded", ("report:read",), "")]
+    note = "dispatch_request() is replaced, so the handler's guard is not verified"
+    assert routes_["/answers"] == [(("GET", "PURGE"), "declared", ("report:read",), note)]
+    assert app.test_client().open("/answers", method="PURGE").data == b"no decision was made"

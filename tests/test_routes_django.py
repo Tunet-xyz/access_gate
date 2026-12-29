@@ -300,7 +300,7 @@ def test_class_based_views_are_read_method_by_method() -> None:
     assert routes_["/guarded/"] == [(("GET", "POST"), "guarded", ("page:any",), "")]
     assert routes_["/inherits/"] == [(("GET", "POST", "DELETE"), "guarded", ("page:any",), "")]
     # A subclass that replaces what carried the guard has none.
-    assert routes_["/replaces-dispatch/"] == [(("GET", "POST"), "unguarded", (), "")]
+    assert routes_["/replaces-dispatch/"] == [(("GET", "POST", "*"), "unguarded", (), "")]
     assert routes_["/per-method/"] == [
         (("GET",), "guarded", ("page:read",), ""),
         (("POST",), "unguarded", (), ""),
@@ -451,7 +451,7 @@ def test_a_handlers_guard_under_a_replaced_dispatch_is_only_declared() -> None:
     note = "dispatch() is replaced, so the handler's guard is not verified"
 
     assert routes_["/handler-under-own-dispatch/"] == [
-        (("GET",), "declared", ("page:read",), note),
+        (("GET", "*"), "declared", ("page:read",), note),
         (("POST",), "unguarded", (), ""),
     ]
     anonymous = _get("/handler-under-own-dispatch/")
@@ -466,7 +466,7 @@ def test_a_guard_under_a_cache_is_only_declared() -> None:
     note = "a caching decorator outside the guard can answer without it"
 
     assert routes_["/cached-outside/"] == [(("*",), "declared", ("report:read",), note)]
-    assert routes_["/cached-class/"] == [(("GET", "POST"), "declared", ("page:any",), note)]
+    assert routes_["/cached-class/"] == [(("GET", "POST", "*"), "declared", ("page:any",), note)]
     # A cache under the guard is behind the decision, and never_cache is no cache.
     assert routes_["/cached-inside/"] == [(("*",), "guarded", ("report:read",), "")]
     assert routes_["/never-cached/"] == [(("*",), "guarded", ("report:read",), "")]

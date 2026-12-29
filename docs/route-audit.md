@@ -47,6 +47,8 @@ $ echo $?
 When a route has several, a guard counts before a declaration and a
 declaration before an exemption.
 
+The method `*` stands for every method the route has no other row for.
+
 ## Saying what the audit cannot see
 
 ```python
@@ -100,19 +102,29 @@ that replaces the handler or `dispatch` that carried the guard has no guard,
 and is reported so. Function views are listed with the method `*`: the audit
 does not know which methods they accept. `HEAD` goes to `get()` and Django
 answers `OPTIONS` itself, so neither is a row, unless the class has a `head`
-or `options` handler of its own: that one is a row like any other.
+or `options` handler of its own: that one is a row like any other. The
+methods are those of `http_method_names`, the class's or the ones given to
+`as_view(http_method_names=[...])`. Django answers any other method with 405.
+A class whose own code may answer those (its own `http_method_not_allowed()`,
+or something in front of the handlers that the audit cannot verify) has a row
+for them, with the method `*`.
 
 **Django REST framework.** A view whose `permission_classes` hold
 `AccessGatePermission`, alone or combined with `&`. The classes given to
 `as_view(...)` in the URLconf are the ones read. Each method or ViewSet action
 shows the action from `access_gate_actions`; one with no entry is guarded
-too, because the permission denies it, and says so. Three cases are not
-guarded:
+too, because the permission denies it, and says so. A ViewSet's own `post()`
+is a row even when the routes map no action to `POST`, because DRF calls it.
+These are not guarded:
 
 - combined with `|` or `~`, another permission can allow the request:
   `unguarded`, with a note;
-- a view that overrides `dispatch()`, `initial()`, `check_permissions()` or
-  `get_permissions()` may never reach the permission: `declared`, with a note;
+- a view that overrides `dispatch()`, `initial()`, `check_permissions()`,
+  `get_permissions()` or `permission_denied()` may never ask the permission,
+  or may go on after it said no: `declared`, with a note;
+- a subclass of `AccessGatePermission` with a `has_permission()` or
+  `has_object_permission()` of its own decides for itself: `declared`, with a
+  note. List `AccessGatePermission` beside it, and that one decides;
 - `require()` under `@api_view` is found; a view with neither is `unguarded`.
 
 **Flask.** A view with `FlaskAuthorizer.require()`, in the application or a
@@ -123,24 +135,35 @@ reported as `exempt`.
 
 **FastAPI.** A route that depends on `FastAPIAuthorizer.require()`: in its
 parameters, in `dependencies=[...]` of the route, of a router that includes
-it, or of the application, or inside another dependency. Mounted applications
-are followed. A WebSocket route is listed with the method `WEBSOCKET`.
+it, or of the application, or inside another dependency. The application's
+`dependency_overrides` are read as FastAPI reads them: a guard that is
+replaced there when the audit runs, or whose parent is, guards nothing, and
+the route is `unguarded` with a note. A replacement that asks counts. Mounted
+applications are followed. A WebSocket route is listed with the method
+`WEBSOCKET`.
 
 **Starlette.** A plain Starlette endpoint awaits the dependency itself, so
 there is nothing for the audit to see: mark it with `@checks_inside`. An
 `HTTPEndpoint` has a row for each handler Starlette will call: `get`, `post`
-and the rest, its own `head` or `options`, and `query`. A Starlette release
-that sends any method to the attribute of that name (before it kept a list of
-allowed methods) reaches every lower-case method of the class that takes a
-request, so each of those is a row as well: `PURGE /reports` calls
-`purge()`. Guard it, or mark it `@exempt` with the reason.
+and the rest, its own `head` or `options`, and `query`. Before Starlette 1.1
+an endpoint sends a request of any method to the attribute of that name:
+`PURGE /reports` calls `purge()`, and a static method, a `functools.partial`
+or a callable object is reached in the same way. Everything of that kind that
+your class holds under a lower-case name is then a row as well. Upgrade
+Starlette, guard it, or mark it `@exempt` with the reason. (What a property
+gives is not known until a request comes, so a property is not a row.) A
+class with a
+`dispatch()`, `__await__()` or `method_not_allowed()` of its own can answer
+the methods it has no handler for: those are a row with the method `*`, or
+one row each where the `Route` lists its `methods`.
 
 ### A guard that is there but may not run
 
-A mark says the guard is on the view, not that it runs first. A route is
-`guarded` only when everything a request passes before the guard is known to
-call it. Otherwise it is `declared`, with a note that names what is in the
-way:
+A mark says the guard is on the view, not that it runs first. `functools.wraps`
+copies the mark to every wrapper around the guard, so the audit looks for the
+guard itself. A route is `guarded` only when everything a request passes
+before the guard is known to call it. Otherwise it is `declared`, with a note
+that names what is in the way:
 
 - **A class that replaces the dispatcher** (`dispatch()` in Django, Django
   REST framework and Starlette, `dispatch_request()` in Flask) with code that
@@ -150,6 +173,11 @@ way:
 - **A caching decorator outside the guard**: `cache_page(...)` around a
   guarded view, `functools.lru_cache`, Flask-Caching's `cached`. A cached
   response is served to the next caller without a decision.
+- **A method given to `as_view()`**, such as `as_view(dispatch=...)`: it
+  replaces the class's.
+- **Middleware used as a decorator** (`decorator_from_middleware`). Yours may
+  answer before the view, or answer the guard's refusal in
+  `process_exception()`.
 - **Any other decorator the audit does not know**, such as one of your own or
   Django's `condition()`, which can answer `304` before the view runs. The
   audit does not guess that an unknown decorator is harmless.
@@ -167,13 +195,16 @@ handler is behind it.
 the decision.
 
 Known to call through, so a guard under them stays `guarded`: Django's
-`csrf_exempt`, `csrf_protect`, `never_cache`, `cache_control`,
-`login_required` and the other `django.contrib.auth` decorators,
-`require_http_methods` and its kin, the `vary_on_*`, clickjacking and
-`sensitive_*` decorators, `gzip_page`, `conditional_page`, and
-`method_decorator` of any of these; Flask-Login's `login_required`;
-Starlette's `requires`. Some of them refuse a request; none answers it with
-what the view returned.
+`csrf_exempt`, `csrf_protect`, `ensure_csrf_cookie`, `requires_csrf_token`,
+`never_cache`, `cache_control`, `login_required` and the other
+`django.contrib.auth` decorators, `require_http_methods` and its kin, the
+`vary_on_*`, `csp_*`, clickjacking and `sensitive_*` decorators, `gzip_page`,
+`conditional_page`, `transaction.atomic` and any other context manager used as
+a decorator, and `method_decorator` of any of these; Django's
+`LoginRequiredMixin`, `PermissionRequiredMixin` and `UserPassesTestMixin`;
+Flask-Login's `login_required`; Starlette's `requires`; and `functools.partial`
+of a guarded view. Some of them refuse a request; none answers it with what
+the view returned.
 
 For a decorator of your own that belongs above the guard and always calls
 the view, vouch for the function it returns:
@@ -190,9 +221,27 @@ def timed(view):
 ```
 
 That is your word, as `@checks_inside` is: the audit does not read the
-wrapper. A decorator that copies a view's attributes without `functools.wraps`
-(so that it does not say what it wraps) cannot be vouched for from outside;
-it is reported as `declared`.
+wrapper. It covers that one function, not every function the decorator
+returns and not a wrapper put around it.
+
+For a decorator from another package, write it on the line above:
+
+```python
+@app.get("/report")
+@passes_through
+@limiter.limit("5/minute")
+@authz.require("report:read")
+def report(): ...
+```
+
+The same goes for a method of a class: a `handle_no_permission()` of your own,
+on a view with one of Django's auth mixins, answers a caller the mixin refuses
+before the guard is asked. `@passes_through` on it says that it never answers
+with the page.
+
+A decorator that copies a view's attributes without `functools.wraps` (so that
+it does not say what it wraps) cannot be vouched for from outside; it is
+reported as `declared`.
 
 ## What it does not do
 
@@ -203,6 +252,15 @@ it is reported as `declared`.
   middleware, a reverse proxy or a custom decorator of your own that calls
   `check()` leaves the route `unguarded` here. Exempt it with the reason, or
   put `@checks_inside` on the view.
+- **It does not see an answer made elsewhere either.** Middleware, a
+  `before_request` function or a proxy that keeps pages can answer a request
+  before the view is reached, and an error handler decides what a refused
+  caller is sent. Keep a page cache behind the decision, or key it by caller.
+- **It reads the class, not one instance of it.** A view whose `__init__()` or
+  `setup()` puts another handler on `self` is read as if it did not.
+- **It applies the decorators in a `method_decorator` once more.** Django
+  applies them for every request, so the audit cannot read what they do
+  without doing the same, to a function that does nothing.
 - **`declared` is your word.** Nothing verifies that the handler calls
   `check()`, or that it acts on the answer. Use `strict` where you want none.
 - **A guard on the route is not a decision about the object.** A route
@@ -216,8 +274,10 @@ it is reported as `declared`.
   versions that keep them as one entry (tested with 0.168). If a later
   version changes it, those routes are reported as unreadable and
   `unguarded`: the check fails closed, not open.
-- **A FastAPI `dependency_overrides` entry replaces a dependency at run
-  time.** The audit reads what the routes declare.
+- **It reads the application as it is when it runs.** A route, a decorator or
+  a FastAPI `dependency_overrides` entry added later is not in the audit. Run
+  it on the application you deploy: a test that turns the guard off with an
+  override will see it reported as replaced.
 
 ## The command
 

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Python 3.14 is supported, the free-threaded build included: the test suite
+  passes there with the GIL off.
 - Policy proofs. `accessgate prove --invariants INVARIANTS.json FILE...` and
   `access_gate.proofs.prove(engine, invariants)` check rules that must hold
   for every request, not for a list of cases: "nobody without the role admin
@@ -83,11 +85,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decorator such as `cache_page`, or any decorator the audit does not know.
   That holds on the view, in a `method_decorator` list, on `dispatch()`,
   around `as_view()` and in a Flask `MethodView`'s `decorators`, and for a
-  DRF view's permission. `passes_through()` vouches for a decorator of your
-  own. A class's own `head` or `options` handler is a row of its own, as is
-  a Starlette endpoint's `query` handler, and `strict` refuses an audit that
-  found no route at all. The adapters' `require()` now marks what it returns
-  so that the audit can see it; nothing else about them changes.
+  DRF view's permission. A guard counts only on the function `require()`
+  returned, not on a wrapper that copied its mark. `passes_through()` vouches
+  for one function that a decorator of yours returned. A class's own `head`
+  or `options` handler is a row of its own, as is a Starlette endpoint's
+  `query` handler and a ViewSet's own `post()`; the methods that no handler
+  takes and that the application's own code can answer are a row with the
+  method `*`. Before Starlette 1.1 an endpoint answers a request of any method
+  with the attribute of that name, so each such attribute is a row there. A
+  guard replaced in FastAPI's `dependency_overrides` guards nothing. `strict` refuses an audit that found no route at all. The
+  adapters' `require()` now marks what it returns so that the audit can see
+  it; nothing else about them changes.
 - Policy coverage: `access_gate.testing.policy_coverage(engine, cases)`
   reports every comparison and every `all_of` or `any_of` group of a
   declarative policy that no case made match, or no case made not match, and
@@ -106,11 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run behind FastMCP's response cache, and every refusal is audited. `subject_resolver` is required and `subject_from_token()` reads no
   role unless told where the token keeps them. A request without a subject is
   denied, over stdio too; a name the server does not have is denied like one
-  that is not allowed, by the same policies and with the same error when
-  deciding fails; a failure to decide refuses. The names and error codes
+  that is not allowed, by the same policies, with one evaluation, one audit
+  record and the same error when deciding fails, and is never audited as
+  allowed; a failure to decide refuses. The names and error codes
   follow the default mapping of the AuthZEN working group's binding for MCP;
   it is not an implementation of that binding. Tested with FastMCP 4.2.11
-  and its in-memory client only. See `docs/fastmcp.md`.
+  and 4.2.12 and their in-memory client only. See `docs/fastmcp.md`.
 - `access_gate.authzen`: an OpenID AuthZEN Authorization API 1.0 decision
   point over an engine or a `ManagedPolicySet`. `AuthZENDecisionPoint` answers
   Access Evaluation and Access Evaluations requests (with
@@ -125,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   APIs are not implemented, and the working group's conformance harness has
   not been run; the tests reproduce the Basic and Batch levels of its
   certification scenario. A caller cannot supply what a policy reads as
-  verified evidence: `reserved_context_keys` (by default `session_assurance`)
+  verified evidence: `reserved_context_keys` (by default `session_assurance`
+  and the `context_key` of every `SessionAssurancePolicy` the decider shows)
   are removed from a request's context before `context_resolver` runs.
   Failures are logged by the kind of error and where it was raised, never by
   its text. See `docs/authzen.md`.
