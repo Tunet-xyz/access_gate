@@ -5,12 +5,13 @@ import math
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from reference_authorization_model import deny_overrides, exact_contains, exact_equal
+from reference_authorization_model import deny_overrides, exact_equal, list_operator
 
 from access_gate import (
     AttributePolicy,
     AuthorizationEngine,
     AuthorizationRequest,
+    Comparison,
     ContextAttribute,
     Decision,
     Effect,
@@ -107,25 +108,6 @@ def test_nested_equality_matches_independent_reference(value: object, mode: str)
         assert (result.state.value == "match") is exact_equal(value, other)
 
 
-@settings(max_examples=200, deadline=None)
-@given(st.lists(JSON_SCALAR, max_size=30), JSON_SCALAR)
-def test_collection_membership_matches_independent_reference(
-    values: list[object],
-    member: object,
-) -> None:
-    condition = ContextAttribute("member").is_in(ContextAttribute("values"))
-    request = AuthorizationRequest(
-        Subject("subject-1"),
-        "compare",
-        context={"member": member, "values": values},
-    )
-
-    result = condition.evaluate(request, AttributePolicy(condition).operators)
-
-    assert (result.state.value == "match") is exact_contains(values, member)
-
-
-NAN = math.nan
 COLLECTION_OPERATORS = (
     "in",
     "not_in",
@@ -135,6 +117,31 @@ COLLECTION_OPERATORS = (
     "subset_of",
     "superset_of",
 )
+# A few values that meet often, null among them, and any others.
+MEMBER = st.none() | st.sampled_from(["a", "b", "", 1, 1.0, True, 0, False]) | JSON_SCALAR
+MEMBERS = st.lists(MEMBER, max_size=8) | st.lists(st.none() | st.sampled_from("ab"), max_size=4)
+
+
+@settings(max_examples=1500, deadline=None)
+@given(st.sampled_from(COLLECTION_OPERATORS), MEMBERS, MEMBERS, MEMBER)
+def test_list_operators_between_attributes_match_independent_reference(
+    operator: str, first: list[object], second: list[object], member: object
+) -> None:
+    left: object = member if operator in {"in", "not_in"} else first
+    right: object = member if operator in {"contains", "not_contains"} else second
+    condition = Comparison(ContextAttribute("left"), operator, ContextAttribute("right"))
+    request = AuthorizationRequest(
+        Subject("subject-1"), "compare", context={"left": left, "right": right}
+    )
+
+    result = condition.evaluate(request, AttributePolicy(condition).operators)
+
+    expected = list_operator(operator, left, right)
+    assert result.state.value == {True: "match", False: "no_match", None: "indeterminate"}[expected]
+    assert result.metadata.get("issue") == ("null_operands" if expected is None else None)
+
+
+NAN = math.nan
 
 
 @settings(max_examples=300, deadline=None)

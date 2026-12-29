@@ -293,6 +293,31 @@ def test_a_list_from_the_subject_and_contains() -> None:
     assert agrees(engine, ALICE).is_never
 
 
+@pytest.mark.parametrize("negated", [False, True])
+@pytest.mark.parametrize("from_the_list", [False, True])
+def test_a_null_in_the_subjects_list_is_no_row_without_a_tenant(
+    from_the_list: bool, negated: bool
+) -> None:
+    tenants, tenant = SubjectAttribute("tenants"), ResourceAttribute("tenant_id")
+    condition = (
+        Comparison(tenants, "not_contains" if negated else "contains", tenant)
+        if from_the_list
+        else Comparison(tenant, "not_in" if negated else "in", tenants)
+    )
+    engine = AuthorizationEngine([rule(condition)])
+
+    for listed in (["acme", None], [None], [None, None]):
+        rows = agrees(engine, Subject("7", attributes={"tenants": listed}))
+        assert "5" not in matched(rows)
+        assert ("1" in matched(rows)) is (("acme" in listed) is not negated)
+    # Without a null in the list, "not among them" is true of a row without a tenant.
+    rows = agrees(engine, Subject("7", attributes={"tenants": ["acme"]}))
+    assert ("5" in matched(rows)) is negated
+    # A list in the policy says itself whether null is meant.
+    named = only(Comparison(tenant, "not_in" if negated else "in", Literal(["acme", None])))
+    assert ("5" in matched(named)) is not negated
+
+
 def test_ordering_on_an_integer_column() -> None:
     at_least = only(Comparison(ResourceAttribute("level"), "gte", SubjectAttribute("level")))
     assert matched(at_least) == ["1", "2", "3", "4", "6", "8"]

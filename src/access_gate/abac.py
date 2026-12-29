@@ -26,6 +26,8 @@ MAX_POLICY_CONDITION_NODES = 4_096
 MAX_POLICY_LITERAL_NODES = 100_000
 MAX_COLLECTION_ITEMS = 10_000
 MAX_FALLBACK_COMPARISONS = 100_000
+# A set of up to this many members is built without counting what it costs.
+_UNCOUNTED_SET_ITEMS = 64
 # A serialized condition nests two containers per all_of/any_of level, then an
 # operand object and a literal of up to MAX_POLICY_CONDITION_DEPTH levels.
 _MAX_CONDITION_DOCUMENT_DEPTH = (
@@ -274,20 +276,50 @@ def _container_key(
         if key is _UNHASHABLE:
             return _UNHASHABLE
         keys.append(key)
-    return (type(value), tuple(keys) if isinstance(value, tuple) else frozenset(keys))
+    if isinstance(value, tuple):
+        return (type(value), tuple(keys))
+    _count_collisions(keys, budget)
+    return (type(value), frozenset(keys))
+
+
+def _count_collisions(keys: list[object], budget: _ComparisonBudget) -> None:
+    """Count the comparisons a set of these keys costs, before it is built.
+
+    A new member is compared with every member that has its hash. The hash of a
+    number is the same in every process, and all multiples of ``2**61 - 1`` have
+    one hash, so a caller who chooses the numbers of a list could make each
+    comparison cost the square of its length. The hash of a string is secret.
+    """
+
+    if len(keys) <= _UNCOUNTED_SET_ITEMS:
+        return
+    hashes = [hash(key) for key in keys]
+    if len(set(hashes)) == len(hashes):
+        return
+    met: dict[int, list[object]] = {}
+    for number, key in zip(hashes, keys, strict=True):
+        same_hash = met.setdefault(number, [])
+        for position, other in enumerate(same_hash):
+            if key == other:
+                budget.charge(position)
+                break
+        else:
+            budget.charge(len(same_hash))
+            same_hash.append(key)
 
 
 def _exact_key_set(
     values: Collection[object] | Mapping[object, object],
-    budget: _ComparisonBudget | None = None,
+    budget: _ComparisonBudget,
 ) -> set[object] | None:
-    keys: set[object] = set()
+    keys: list[object] = []
     for value in values:
         key = _exact_key(value, budget)
         if key is _UNHASHABLE:
             return None
-        keys.add(key)
-    return keys
+        keys.append(key)
+    _count_collisions(keys, budget)
+    return set(keys)
 
 
 def _same_members(
@@ -454,6 +486,38 @@ class OperatorRegistry:
 
 
 _BUILTIN_OPERATORS: Mapping[str, OperatorFunction] = MappingProxyType(_builtins())
+_LIST_OPERATORS: Final = frozenset(
+    {"in", "not_in", "contains", "not_contains", "intersects", "subset_of", "superset_of"}
+)
+
+
+def _holds_null(values: object) -> bool:
+    if type(values) is frozenset or type(values) is set:
+        return None in values
+    return any(item is None for item in cast(Collection[object], values))
+
+
+def _rests_on_null(operator: str, matched: bool, left: object, right: object) -> bool:
+    """Whether a list operator's answer takes a null on each side for the same thing.
+
+    For a built-in operator and the values of two attributes; ``matched`` is
+    what the operator made of them. A null is a fact that is not known, and a
+    list that was read across an empty relation holds one: a person without a
+    team and a document without a team do not have a team in common.
+    """
+
+    if operator in {"contains", "not_contains"}:
+        return right is None and _holds_null(left)
+    if operator in {"in", "not_in"}:
+        return left is None and _holds_null(right)
+    if not matched:
+        return False
+    if operator == "intersects":
+        if not (_holds_null(left) and _holds_null(right)):
+            return False
+        known = [item for item in cast(Collection[object], left) if item is not None]
+        return not _intersects(known, right)
+    return _holds_null(left if operator == "subset_of" else right)
 
 
 def _frozen_builtin_registry() -> OperatorRegistry:
@@ -731,12 +795,27 @@ class Comparison:
             )
         try:
             matched = operators.evaluate(self.operator, left_value, right_value)
+            only_null = (
+                self.operator in _LIST_OPERATORS
+                and not isinstance(self.right, Literal)
+                and not isinstance(self.left, Literal)
+                and operators._operators.get(self.operator) is _BUILTIN_OPERATORS[self.operator]
+                and _rests_on_null(self.operator, matched, left_value, right_value)
+            )
         except Exception as error:
             return _result(
                 ConditionState.INDETERMINATE,
                 "The condition operator failed.",
                 issue="operator_error",
                 error_type=type(error).__name__,
+                **metadata,
+            )
+        if only_null:
+            # The same rule for a list: what two attributes share has to be known.
+            return _result(
+                ConditionState.INDETERMINATE,
+                "The compared attributes have only a null in common.",
+                issue="null_operands",
                 **metadata,
             )
         state = ConditionState.MATCH if matched else ConditionState.NO_MATCH

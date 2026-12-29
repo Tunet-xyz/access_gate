@@ -29,6 +29,7 @@ from typing import Final, cast
 
 from .abac import (
     _BUILTIN_OPERATORS,
+    _LIST_OPERATORS,
     MISSING,
     AllOf,
     AnyOf,
@@ -42,6 +43,7 @@ from .abac import (
     Not,
     Operand,
     OperatorRegistry,
+    _rests_on_null,
 )
 from .engine import AuthorizationEngine, ErrorMode
 from .policies import (
@@ -611,6 +613,12 @@ class _Evaluator:
         )
         try:
             matched = self.operators.evaluate(operator, left, right)
+            if (
+                operator in _LIST_OPERATORS
+                and not known.literal
+                and _rests_on_null(operator, matched, left, right)
+            ):
+                return ConditionState.INDETERMINATE
         except Exception:
             return ConditionState.INDETERMINATE
         return ConditionState.MATCH if matched else ConditionState.NO_MATCH

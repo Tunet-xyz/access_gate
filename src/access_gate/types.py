@@ -225,11 +225,14 @@ class Subject:
             raise ValueError("an authenticated subject must have a non-empty identifier.")
         if isinstance(self.roles, str):
             raise TypeError("subject.roles must be a collection of role names, not a string.")
-        roles = frozenset(self.roles)
+        names = self.roles if type(self.roles) is frozenset else tuple(self.roles)
+        # Before they become a set: numbers can be chosen so that a set of them
+        # takes seconds.
+        if not all(isinstance(role, str) and role for role in names):
+            raise TypeError("subject.roles must contain only non-empty strings.")
+        roles = frozenset(names)
         if len(roles) > _MAX_SUBJECT_ROLES:
             raise ValueError("subject.roles exceeds the maximum item count.")
-        if not all(isinstance(role, str) and role for role in roles):
-            raise TypeError("subject.roles must contain only non-empty strings.")
         object.__setattr__(self, "roles", roles)
         object.__setattr__(
             self,

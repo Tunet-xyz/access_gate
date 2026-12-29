@@ -61,7 +61,37 @@ frozensets of them) are compared through exact, type-aware keys, including as
 set members and mapping keys. Comparisons involving unhashable values
 (mappings, lists, sets) retain exact semantics but are capped at
 100,000 candidate pairs per operator, nested comparisons included; exceeding the
-limit is indeterminate and therefore denies by default.
+limit is indeterminate and therefore denies by default. Hashable values that
+share one hash have to be compared in pairs too, and count against the same
+limit (*New after 1.2*). A caller who chooses the numbers of a list can choose
+such ones; honest lists of up to 10,000 items stay far below it.
+
+### Nulls
+
+A null is a fact that is not known, so a null in one attribute is never the
+same as a null in another. Two attributes that are both null make every
+comparison between them indeterminate: an absent claim and an empty resource
+field never establish a relationship.
+
+The same holds for the items of lists (*New after 1.2*). `contains`, `in` and
+their negations are indeterminate for a null and a list that holds one, and
+`intersects`, `subset_of` and `superset_of` when their answer rests on a null
+that both lists hold. Such lists are easily made. This Django query gives
+`[None]`, not `[]`, for a user without a team:
+
+```python
+list(User.objects.filter(pk=user.pk).values_list("teams__id", flat=True))
+```
+
+A document without a team, read the same way, has `[None]` too, and the two do
+not have a team in common. Ask the relation itself, as in
+`user.teams.values_list("id", flat=True)`, and the list is empty.
+
+A null on one side only is a value like any other: it is not equal to `"a"`,
+so `neq` and `not_in` match. Lists and objects that are compared as a whole
+with `eq` are equal when they hold the same, nulls included. Where a null is
+what you mean, name it in the policy: `equals(None)`, `is_in([None, "a"])`,
+`contains(None)`.
 
 ## Grant and boundary policies
 
@@ -210,9 +240,7 @@ Structural evaluation metadata remains available without supplied values.
 
 `equals(None)` and other comparisons with `None` use an explicit JSON null
 literal. Omitting the operand is distinct and is valid only for operators whose
-shape permits it. A comparison whose two attribute operands both resolve to
-`None` is indeterminate, so an absent claim and an empty resource field never
-establish a relationship.
+shape permits it.
 
 ## Attribute provenance
 

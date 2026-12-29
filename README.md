@@ -25,12 +25,12 @@ trusted; AccessGate decides what that caller is allowed to do.
 - **Fail closed:** policy and audit failures deny access by default.
 - **Exact matching:** built-in role, action, owner, and tenant comparisons never
   use substring matching.
-- **Safe ABAC:** missing attributes, two attributes that are both null, NaN
-  operands (also inside collections), non-numeric operands to ordered comparisons, non-collection operands
-  to collection operators, and operator failures are indeterminate, cannot be
-  negated into access, and deny by default. Equality and membership are
-  type-aware, so a value of another type is a definite non-match that `neq`,
-  `not_in` and `Not` turn into a match.
+- **Safe ABAC:** missing attributes, two attributes or lists that have only a
+  null in common, NaN operands (also inside collections), non-numeric operands
+  to ordered comparisons, non-collection operands to collection operators, and
+  operator failures are indeterminate, cannot be negated into access, and deny
+  by default. Equality and membership are type-aware, so a value of another
+  type is a definite non-match that `neq`, `not_in` and `Not` turn into a match.
 - **Immutable inputs:** request attributes, literal values, and decision metadata
   are recursively snapshotted before evaluation or audit.
 - **Bounded evaluation:** serialized policies, condition trees, MCP messages, and

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import runpy
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -17,6 +19,8 @@ from access_gate import (
     AttributeSource,
     AuthorizationEngine,
     AuthorizationRequest,
+    Comparison,
+    ConditionResult,
     ConditionState,
     ContextAttribute,
     Effect,
@@ -147,6 +151,18 @@ def test_unorderable_or_nan_operands_cannot_slip_past_a_boundary(value: object) 
     )
     assert not AuthorizationEngine([limit, RolePolicy({"reviewer"})]).decide(request).allowed
     assert not AuthorizationEngine([below_limit]).decide(request).allowed
+
+
+@pytest.mark.parametrize("operator", ["gt", "gte", "lt", "lte"])
+@pytest.mark.parametrize("left, right", [("nan", 1.0), (1.0, "nan"), (1, "nan"), ("nan", "nan")])
+def test_nan_is_never_above_or_below(operator: str, left: object, right: object) -> None:
+    values = {"left": left, "right": right}
+    request = abac_request(
+        context={name: float("nan") if value == "nan" else value for name, value in values.items()}
+    )
+    compared = Comparison(ContextAttribute("left"), operator, ContextAttribute("right"))
+
+    assert evaluate(compared, request) is ConditionState.INDETERMINATE
 
 
 @pytest.mark.parametrize("nan", [float("nan"), Decimal("NaN"), complex("nan")])
@@ -400,6 +416,110 @@ def test_two_null_attributes_never_establish_a_relationship() -> None:
     assert evaluate(other_tenant, scoped) is ConditionState.MATCH
 
 
+# What values_list() across a many-to-many relation gives for an object without any.
+WITHOUT_TEAMS = {"team": None, "teams": [None]}
+
+
+@pytest.mark.parametrize("collection", [list, set, tuple])
+@pytest.mark.parametrize(
+    "shares_a_team",
+    [
+        ResourceAttribute("teams").intersects(SubjectAttribute("teams")),
+        ResourceAttribute("teams").contains(SubjectAttribute("team")),
+        ResourceAttribute("team").is_in(SubjectAttribute("teams")),
+        ResourceAttribute("teams").subset_of(SubjectAttribute("teams")),
+        ResourceAttribute("teams").superset_of(SubjectAttribute("teams")),
+    ],
+    ids=lambda condition: condition.operator,
+)
+def test_two_without_a_team_do_not_share_one(
+    shares_a_team: Comparison, collection: Callable[[list[object]], object]
+) -> None:
+    def shared(subject: dict[str, object], resource: dict[str, object]) -> ConditionResult:
+        subject, resource = (
+            {**attributes, "teams": collection(cast("list[object]", attributes["teams"]))}
+            for attributes in (subject, resource)
+        )
+        request = abac_request(subject_attributes=subject, resource_attributes=resource)
+        return shares_a_team.evaluate(request, OperatorRegistry())
+
+    unknown = shared(WITHOUT_TEAMS, WITHOUT_TEAMS)
+
+    assert unknown.state is ConditionState.INDETERMINATE
+    assert unknown.metadata["issue"] == "null_operands"
+    assert unknown.reason == "The compared attributes have only a null in common."
+    request = abac_request(subject_attributes=WITHOUT_TEAMS, resource_attributes=WITHOUT_TEAMS)
+    assert not AuthorizationEngine([AttributePolicy(shares_a_team)]).decide(request).allowed
+    in_one = {"team": "a", "teams": ["a"]}
+    assert shared(in_one, in_one).state is ConditionState.MATCH
+    # As with eq, a null on one side only is a value like any other.
+    assert shared(in_one, WITHOUT_TEAMS).state is ConditionState.NO_MATCH
+
+
+def test_a_null_between_two_lists_does_not_hide_what_they_share() -> None:
+    both, neither = ("a", None), ("b", None)
+    teams = ResourceAttribute("teams")
+
+    def state(condition: object, subject: object, resource: object) -> ConditionState:
+        return evaluate(
+            condition,
+            abac_request(
+                subject_attributes={"teams": subject}, resource_attributes={"teams": resource}
+            ),
+        )
+
+    shared = teams.intersects(SubjectAttribute("teams"))
+    within = teams.subset_of(SubjectAttribute("teams"))
+    assert state(shared, both, both) is ConditionState.MATCH
+    assert state(shared, both, neither) is ConditionState.INDETERMINATE
+    assert state(Not(shared), both, neither) is ConditionState.INDETERMINATE
+    assert state(within, both, both) is ConditionState.INDETERMINATE
+    assert state(within, both, ("a",)) is ConditionState.MATCH
+    assert state(within, both, ("b", None)) is ConditionState.NO_MATCH
+
+
+@pytest.mark.parametrize("operator", ["not_contains", "not_in"])
+def test_a_null_does_not_slip_past_a_boundary_of_lists(operator: str) -> None:
+    team, teams = ResourceAttribute("team"), SubjectAttribute("teams")
+    foreign = teams.does_not_contain(team) if operator == "not_contains" else team.is_not_in(teams)
+    boundary = AttributePolicy(foreign, match_effect=Effect.DENY, name="own_teams")
+    engine = AuthorizationEngine([boundary, RolePolicy({"reviewer"})])
+
+    def allowed(resource_team: object, subject_teams: object) -> bool:
+        request = abac_request(
+            subject_attributes={"teams": subject_teams}, resource_attributes={"team": resource_team}
+        )
+        return engine.decide(request).allowed
+
+    assert allowed("a", ["a", None]) and not allowed("b", ["a", None])
+    assert not allowed(None, ["a", None]) and not allowed(None, ["a"])
+
+
+def test_a_null_in_a_list_can_be_asked_for() -> None:
+    request = abac_request(subject_attributes=WITHOUT_TEAMS, resource_attributes=WITHOUT_TEAMS)
+    teams, team = ResourceAttribute("teams"), ResourceAttribute("team")
+
+    for condition in (
+        teams.contains(None),
+        team.is_in([None, "a"]),
+        teams.intersects([None]),
+        teams.subset_of([None, "a"]),
+        teams.superset_of([None]),
+        # Whole lists are compared as they are.
+        teams.equals(SubjectAttribute("teams")),
+    ):
+        assert evaluate(condition, request) is ConditionState.MATCH
+
+
+def test_a_custom_operator_decides_itself_what_a_null_in_a_list_means() -> None:
+    mine = OperatorRegistry({"contains": lambda left, right: right in left})
+    condition = ResourceAttribute("teams").contains(SubjectAttribute("team"))
+    request = abac_request(subject_attributes=WITHOUT_TEAMS, resource_attributes=WITHOUT_TEAMS)
+
+    assert condition.evaluate(request, mine).state is ConditionState.MATCH
+    assert evaluate(condition, request) is ConditionState.INDETERMINATE
+
+
 def test_all_of_no_match_wins_over_an_indeterminate_child() -> None:
     condition = AllOf(
         SubjectAttribute("missing").equals(True),
@@ -408,6 +528,38 @@ def test_all_of_no_match_wins_over_an_indeterminate_child() -> None:
     request = abac_request(subject_attributes={"department": "safety"})
 
     assert evaluate(condition, request) is ConditionState.NO_MATCH
+
+
+def test_a_group_tells_the_state_of_each_condition_it_looked_at() -> None:
+    match, no_match = (ContextAttribute("a").equals(value) for value in (1, 2))
+    unknown = ContextAttribute("absent").equals(1)
+    request = abac_request(context={"a": 1})
+    every, some = (
+        {
+            name: group(*conditions).evaluate(request, OperatorRegistry()).metadata["children"]
+            for name, conditions in {
+                "first": (match, no_match, unknown),
+                "last": (unknown, no_match, match),
+                "known": (match, match) if group is AllOf else (no_match, no_match),
+                "open": (match, unknown) if group is AllOf else (no_match, unknown),
+            }.items()
+        }
+        for group in (AllOf, AnyOf)
+    )
+
+    # Neither looks further than it has to.
+    assert every == {
+        "first": ("match", "no_match"),
+        "last": ("indeterminate", "no_match"),
+        "known": ("match", "match"),
+        "open": ("match", "indeterminate"),
+    }
+    assert some == {
+        "first": ("match",),
+        "last": ("indeterminate", "no_match", "match"),
+        "known": ("no_match", "no_match"),
+        "open": ("no_match", "indeterminate"),
+    }
 
 
 def test_any_of_match_wins_over_an_indeterminate_child() -> None:

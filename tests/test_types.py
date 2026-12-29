@@ -2,11 +2,25 @@ from __future__ import annotations
 
 import json
 from array import array
-from collections import UserList, deque
+from collections import ChainMap, OrderedDict, UserList, deque
+from enum import Enum
+from types import MappingProxyType
+from typing import Any
 
 import pytest
 
 from access_gate import AuthorizationRequest, Decision, Effect, Resource, Subject
+
+
+@pytest.mark.parametrize("kind", [dict, OrderedDict, ChainMap, MappingProxyType])
+def test_attributes_can_be_any_mapping(kind: Any) -> None:
+    given = kind({"tenant": "a", "groups": ["reader"]})
+    for attributes in (
+        Subject("user-1", attributes=given).attributes,
+        Resource("record", attributes=given).attributes,
+        AuthorizationRequest(Subject("user-1"), "read", context=given).context,
+    ):
+        assert dict(attributes) == {"tenant": "a", "groups": ("reader",)}
 
 
 def test_authorization_inputs_are_recursive_immutable_snapshots() -> None:
@@ -34,6 +48,10 @@ def test_request_resource_and_decision_mappings_are_immutable() -> None:
     )
     decision = Decision.allow("Allowed.", metadata={"trace": {"policy": "reader"}})
 
+    device = request.context["device"]
+    assert request.context.get("device") is device and "device" in request.context
+    assert request.context.get("missing") is None and "missing" not in request.context
+    assert request.context.get("missing", 1) == 1
     with pytest.raises(TypeError):
         request.context["device"] = {}
     with pytest.raises(TypeError):
@@ -54,6 +72,9 @@ def test_authorization_values_reject_cycles_and_invalid_runtime_types() -> None:
         AuthorizationRequest(Subject("user-1"), "")
     with pytest.raises(TypeError, match="non-empty"):
         Resource("")
+    for wrong in ("text", ["name"], [("name", "value")], None, 1):
+        with pytest.raises(TypeError, match=r"subject\.attributes must be a mapping"):
+            Subject("user-1", attributes=wrong)  # type: ignore[arg-type]
 
 
 def test_authorization_values_validate_all_security_critical_fields() -> None:
@@ -61,6 +82,8 @@ def test_authorization_values_validate_all_security_critical_fields() -> None:
         Subject(1)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="role"):
         Subject("user-1", roles={1})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="only non-empty strings"):
+        Subject("user-1", roles=[["reader"]])  # type: ignore[arg-type,list-item]
     with pytest.raises(TypeError, match="boolean"):
         Subject("user-1", authenticated="yes")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="non-empty identifier"):
@@ -143,6 +166,19 @@ def test_other_mutable_containers_are_snapshotted() -> None:
         Subject("user-1", attributes={"cycle": cyclic})
 
 
+def test_a_name_can_be_a_member_of_an_enumeration_of_text() -> None:
+    class Field(str, Enum):
+        TENANT = "tenant"
+
+    subject = Subject("user-1", attributes={Field.TENANT: "a", "level": 2})
+
+    assert subject.attributes == {"tenant": "a", "level": 2}
+    assert subject.attributes["tenant"] == "a"
+    for wrong in ({1: "a"}, {Field.TENANT: "a", 1: "b"}, {"tenant": "a", None: "b"}):
+        with pytest.raises(TypeError, match="keys must be strings"):
+            Subject("user-1", attributes=wrong)  # type: ignore[arg-type]
+
+
 def test_immutable_values_have_json_serializable_public_snapshots() -> None:
     request = AuthorizationRequest(
         Subject("user-1", roles={"reader"}, attributes={"teams": ["safety"]}),
@@ -158,6 +194,12 @@ def test_immutable_values_have_json_serializable_public_snapshots() -> None:
 
     assert json.loads(json.dumps(request.to_dict()))["subject"]["roles"] == ["reader"]
     assert json.loads(json.dumps(decision.to_dict()))["effect"] == "allow"
+
+
+def test_roles_can_come_from_anything_that_can_be_read_once() -> None:
+    names = ["reader", "editor", "reader"]
+    for given in (names, tuple(names), set(names), iter(names), dict.fromkeys(names).keys()):
+        assert Subject("user-1", roles=given).roles == {"reader", "editor"}  # type: ignore[arg-type]
 
 
 def test_subject_role_count_is_bounded() -> None:

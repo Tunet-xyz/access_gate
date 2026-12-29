@@ -282,6 +282,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registry of its own, and each registry had its own copy of those
   functions. Every registry now holds the same ones.
 
+### Security
+
+- A null that two attributes have in common is no relationship in lists either.
+  `contains`, `in`, `intersects`, `subset_of` and `superset_of` between two
+  attributes matched when all the two sides shared was a null: with
+  `resource.attributes.team_ids intersects subject.attributes.team_ids`, a user
+  without a team was allowed every document without a team, if both lists were
+  `[None]`. That is what Django's `values_list("teams__id", flat=True)` gives
+  for an object without teams. The comparison is now indeterminate
+  (`issue: null_operands`), as `eq` of two nulls has been since 1.0. By default
+  a grant then denies, a deny rule with `not_in` or `not_contains` no longer
+  lets such a request past, and `engine.resource_filter()` leaves such rows
+  out. This is in 1.0, 1.1 and 1.2; there, build these lists without nulls.
+
+  Where a null was meant, compare with an explicit `null` in the policy. A
+  grant that leaves the request to other grants when nothing is known sets
+  `on_indeterminate` to abstain, as with `eq`. See "Nulls" in `docs/abac.md`.
+- Numbers chosen to share one hash count against the limit of 100,000
+  comparisons. In Python all multiples of `2**61 - 1` have the same hash, and
+  a set compares each of them with all the others. A caller who could choose
+  10,000 integers of a list attribute, about 250 kB of JSON, made each
+  `intersects`, `subset_of` or `superset_of` that reads it take a second, and
+  nearly three with one more pair of brackets around each; now it takes some
+  milliseconds and is indeterminate, which denies by default. Lists of
+  strings were never affected, as their hashes are secret. This is in 1.0,
+  1.1 and 1.2; limit the size of request bodies there.
+- `Subject` checks that roles are strings before it makes a set of them, for
+  the same reason.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

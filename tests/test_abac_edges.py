@@ -256,6 +256,28 @@ def test_large_primitive_collection_comparison_remains_exact() -> None:
     )
 
 
+@pytest.mark.parametrize("member", ["text", 1, None, UUID(int=1), ("a", "list")])
+def test_a_list_over_the_size_limit_is_indeterminate(member: object) -> None:
+    left, right = SubjectAttribute("ids"), ContextAttribute("ids")
+    comparisons = [
+        left.intersects(right),
+        left.subset_of(right),
+        left.superset_of(right),
+        left.contains(ContextAttribute("one")),
+        ContextAttribute("one").is_in(left),
+    ]
+    for length, expected in (
+        (10_000, ConditionState.MATCH),
+        (10_001, ConditionState.INDETERMINATE),
+    ):
+        value = request(
+            subject_attributes={"ids": [member] * length}, context={"ids": ["a"], "one": "a"}
+        )
+        # Something that is no match, by the size of the list alone.
+        states = {state(Not(comparison), value) for comparison in comparisons}
+        assert states == {expected}, (member, length)
+
+
 def test_complex_collection_comparison_budget_fails_closed() -> None:
     left = [{"value": index} for index in range(317)]
     right = [{"value": index} for index in range(317, 634)]
@@ -323,6 +345,91 @@ def test_exact_keys_of_hashable_containers_stay_type_aware() -> None:
     assert state(ContextAttribute("ints").equals(ContextAttribute("floats")), value) is (
         ConditionState.MATCH
     )
+
+
+class SameHash:
+    """A value with the hash of every other one, that counts what it is compared with."""
+
+    compared = 0
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __hash__(self) -> int:
+        return 7
+
+    def __eq__(self, other: object) -> bool:
+        SameHash.compared += 1
+        return isinstance(other, SameHash) and self.value == other.value
+
+
+@pytest.mark.parametrize("operator", ["intersects", "subset_of", "superset_of", "eq"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_members_that_share_a_hash_count_against_the_limit(
+    monkeypatch: pytest.MonkeyPatch, operator: str, nested: bool
+) -> None:
+    monkeypatch.setattr(SameHash, "compared", 0)
+    condition = ContextAttribute("left").compare(operator, ContextAttribute("right"))
+
+    def many(number: int) -> list[object]:
+        members = [SameHash(index) for index in range(number)]
+        return [(member,) for member in members] if nested else [*members]
+
+    left: object = many(5_000)
+    right: object = many(5_000)
+    if operator == "eq":
+        # Two lists are compared member by member; only sets are made into sets.
+        left, right = frozenset(many(500)), frozenset(many(500))
+    value = request(context={"left": left, "right": right})
+    SameHash.compared = 0
+
+    assert state(condition, value) is ConditionState.INDETERMINATE
+    # It used to be 25 million, and a caller can choose integers like that.
+    assert SameHash.compared < 3 * abac.MAX_FALLBACK_COMPARISONS
+
+    decision = AuthorizationEngine([AttributePolicy(condition)]).decide(value)
+    assert not decision.allowed
+
+
+def test_a_repeated_member_counts_with_the_comparisons_it_takes_to_find_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    condition = ContextAttribute("left").compare("intersects", ContextAttribute("right"))
+
+    def repeated(position: int) -> ConditionState:
+        # Few enough to be within the limit, and then one of them again and again.
+        members = [SameHash(index) for index in range(300)]
+        value = request(context={"left": [*members, *([members[position]] * 5_000)], "right": [0]})
+        return state(condition, value)
+
+    # The first of them is found at once, the last one after all the others.
+    assert repeated(0) is ConditionState.NO_MATCH
+    monkeypatch.setattr(SameHash, "compared", 0)
+    assert repeated(-1) is ConditionState.INDETERMINATE
+    assert SameHash.compared < 3 * abac.MAX_FALLBACK_COMPARISONS
+
+
+def test_integers_that_share_a_hash_are_compared_exactly_within_the_limit() -> None:
+    same = [index * (2**61 - 1) for index in range(1, 1_001)]
+    assert len({hash(number) for number in same}) == 1
+
+    def states(left: list[int], right: list[int]) -> tuple[ConditionState, ConditionState]:
+        value = request(context={"left": left, "right": right})
+        left_side, right_side = ContextAttribute("left"), ContextAttribute("right")
+        return (
+            state(left_side.intersects(right_side), value),
+            state(left_side.subset_of(right_side), value),
+        )
+
+    yes, no = ConditionState.MATCH, ConditionState.NO_MATCH
+    assert states(same[:300], same[299:]) == (ConditionState.INDETERMINATE,) * 2
+    assert states(same[:300], same[299:310]) == (yes, no)
+    assert states(same[:300], same[300:310]) == (no, no)
+    assert states(same[290:300], same[:300]) == (yes, yes)
+    # The same number many times is one member, and so are honest numbers.
+    assert states(same[:1] * 10_000, same[1:2]) == (no, no)
+    assert states(same[:1] * 10_000, same[:1]) == (yes, yes)
+    assert states(list(range(-5_000, 5_000)), list(range(-5_000, 5_000))) == (yes, yes)
 
 
 def test_nested_collection_comparisons_share_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:

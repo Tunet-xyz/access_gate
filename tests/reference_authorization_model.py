@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 
 def deny_overrides(effects: Sequence[str]) -> str:
@@ -32,5 +32,33 @@ def exact_equal(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
-def exact_contains(container: Sequence[object], member: object) -> bool:
-    return any(exact_equal(candidate, member) for candidate in container)
+def _same(left: object, right: object) -> bool | None:
+    """Whether two attributes, or an item of each, are the same. None: not known."""
+
+    return None if left is None and right is None else exact_equal(left, right)
+
+
+def _any(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return True if True in found else None if None in found else False
+
+
+def _all(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return False if False in found else None if None in found else True
+
+
+def list_operator(operator: str, left: object, right: object) -> bool | None:
+    """A list operator between two attributes by its definition, in three-valued logic."""
+
+    if operator in {"not_in", "not_contains"}:
+        answer = list_operator(operator.removeprefix("not_"), left, right)
+        return None if answer is None else not answer
+    if operator in {"in", "superset_of"}:
+        return list_operator("contains" if operator == "in" else "subset_of", right, left)
+    assert isinstance(left, list)
+    if operator == "contains":
+        return _any(_same(item, right) for item in left)
+    assert isinstance(right, list)
+    each = [_any(_same(item, other) for other in right) for item in left]
+    return _any(each) if operator == "intersects" else _all(each)

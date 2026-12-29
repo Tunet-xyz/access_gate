@@ -28,7 +28,7 @@ extension failures, abstention, and ambiguous results must not create access.
 
 | Threat | Package control | Residual responsibility |
 | --- | --- | --- |
-| Missing, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
+| Missing, null, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
 | Role inheritance grants more than intended, or changes policies that were not written for it | `RoleHierarchy` is immutable, bounded and refuses cycles; inherited roles exist only inside a `RolePolicy` that was given the hierarchy, never in the subject, the engine, a deny policy or an ABAC condition | Review a hierarchy like a policy and keep it in trusted configuration; check every policy before expanding roles in a resolver |
 | Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, approval and distribution |

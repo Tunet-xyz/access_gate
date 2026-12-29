@@ -140,7 +140,9 @@ In AccessGate a null column is the value `None`. `None` equals nothing but
 `None`, so `status neq "published"` *matches* a row with no status, and a deny
 rule written that way denies it. An ordering comparison with `None`
 (`level gt 3`) is *indeterminate*: neither a match nor a miss, and the
-policy's `on_indeterminate` decides. In SQL, `status <> 'published'` and
+policy's `on_indeterminate` decides. So is a comparison of a null column with
+an attribute of the subject that is null, or a list that holds a null
+([nulls](abac.md#nulls)). In SQL, `status <> 'published'` and
 `level > 3` are both neither true nor false for a null row, the row is left
 out, and `NOT` of either still leaves it out.
 
