@@ -60,6 +60,7 @@ import access_gate
 import access_gate.cli
 import access_gate.filtering
 import access_gate.observability
+import access_gate.siem
 import access_gate.testing
 from access_gate.observability import CallbackMetricsSink, LoggingAuditSink
 seen = []

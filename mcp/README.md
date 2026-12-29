@@ -117,6 +117,7 @@ from working code:
 | `fastapi_authorizer` | `FastAPIAuthorizer.require()` as a dependency, with a resource resolver |
 | `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |
 | `audit_log_and_metrics` | A log line and a counter for every decision |
+| `decisions_for_a_siem` | Decisions written as OCSF or ECS with a logging formatter, and a stored line translated |
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
 | `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
 | `time_based_rules` | `time_facts()` in the context: office hours and a grant that expires, with policies that read no clock |

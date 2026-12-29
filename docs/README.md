@@ -22,6 +22,7 @@ Django adapter. These documents go further.
 | [AuthZEN decision point](authzen.md) | Answer OpenID AuthZEN Authorization API 1.0 requests from gateways and other services with an engine's decisions: what is served, what is trusted, and what fails closed |
 | [The `accessgate` command and editor support](command-line.md) | Validate, lint, test, compare (`diff`), explain, fingerprint, sign and verify policy files; JSON Schemas for editors |
 | [Logs and metrics for decisions](observability.md) | The logging, Prometheus, OpenTelemetry and callback audit sinks, and why metric labels are limited |
+| [Decisions for a SIEM](siem.md) | Writing decisions as OCSF or ECS, what each field and verb becomes, and rules to start with |
 | [MCP server](../mcp/README.md) | The local stdio server: policy validation and evaluation, fingerprints, envelope inspection, reference tables, recipes, limits, and boundaries |
 
 ## Security

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hmac
 import importlib
 import json
+import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -467,7 +469,19 @@ def test_the_reference_topics_match_the_tool_schema_and_the_resource() -> None:
 RUNNABLE_RECIPES = [name for name in REFERENCE["recipes"] if name != "django_view_authorization"]
 
 
+@pytest.fixture
+def audit_logger_is_put_back() -> Iterator[None]:
+    """A recipe may configure the audit logger, which later tests listen to."""
+
+    audit = logging.getLogger("access_gate.audit")
+    before = (list(audit.handlers), audit.level, audit.propagate)
+    yield
+    audit.handlers[:], level, audit.propagate = before
+    audit.setLevel(level)
+
+
 @pytest.mark.parametrize("name", RUNNABLE_RECIPES)
+@pytest.mark.usefixtures("audit_logger_is_put_back")
 def test_every_recipe_runs_against_this_package(name: str) -> None:
     recipe = REFERENCE["recipes"][name]
     if "cryptography" in recipe["code"]:

@@ -64,6 +64,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `accessgate lint --sarif` prints the findings as a SARIF 2.1.0 log for
   code scanning. Both go to standard output, are ASCII, and leave the exit
   status as it is.
+- Decisions in the schemas a SIEM reads. `access_gate.siem.OCSFFormatter`
+  writes the lines of `LoggingAuditSink` as API Activity events of the Open
+  Cybersecurity Schema Framework 1.10.0 and `ECSFormatter` as documents of the
+  Elastic Common Schema 9.5.0. Both are `logging` formatters without
+  dependencies; `to_ocsf()` and `to_ecs()` translate stored lines. The verb of
+  an action (`report.read`, `resources/read`, `shop.view_order`) becomes the
+  schema's activity, and in an impersonated session the actor is the person
+  who acted. A field that the schema has no place for keeps its name under
+  `unmapped` or `access_gate`, and a line that cannot be read becomes an event
+  that says so. See `docs/siem.md`, which also has rules to start with.
 - Impersonated sessions. SessionArmor's evidence can now say that someone
   else is using a session in the user's place (its `impersonate()`), and
   `SessionAssurancePolicy` reads it. By default such a session meets no

@@ -12,8 +12,8 @@ are not release evidence.
   MCP implementation.
 - Public exports and the optional Django, Django REST Framework, FastAPI,
   Starlette and Flask adapters.
-- The `accessgate` command, including its Ed25519 signing and verification, and
-  the audit sinks in `observability.py`.
+- The `accessgate` command, including its Ed25519 signing and verification,
+  the audit sinks in `observability.py` and the formatters in `siem.py`.
 - Parser and resource-exhaustion boundaries.
 - Tests, fuzz targets, benchmarks, type/lint/security configuration.
 - Build, dependency, publishing, SBOM, checksum, and attestation workflows.

@@ -122,7 +122,11 @@
       "access_gate.observability.CompositeAuditSink",
       "access_gate.observability.CallbackMetricsSink",
       "access_gate.observability.PrometheusAuditSink",
-      "access_gate.observability.OpenTelemetryAuditSink"
+      "access_gate.observability.OpenTelemetryAuditSink",
+      "access_gate.siem.OCSFFormatter",
+      "access_gate.siem.ECSFormatter",
+      "access_gate.siem.to_ocsf",
+      "access_gate.siem.to_ecs"
     ],
     "djangoAdapter": "pip install \"AccessGate[django]\"; from access_gate.adapters.django import DjangoAuthorizer",
     "cli": [
@@ -407,6 +411,11 @@
           "id": "prove_invariants",
           "goal": "Prove rules that must hold for every request, such as 'nobody without the role admin is allowed document.delete' or 'a tenant mismatch is always denied', with the prove_invariants tool, accessgate prove or access_gate.proofs.prove() in a test (recipe prove_policy_invariants). Each invariant is proved, violated with a real request that breaks it, or unknown.",
           "approval": "user decides which rules are invariants; unknown is never treated as proved, and a proof covers the policies given, with the deny-overrides strategy, not the application's resolvers or its own Python policies"
+        },
+        {
+          "id": "decisions_for_a_siem",
+          "goal": "Write each decision as OCSF or ECS for a SIEM with a logging formatter on the logger access_gate.audit, and set up the first rules (recipe decisions_for_a_siem; docs/siem.md).",
+          "approval": "user reviews who can read the SIEM: decisions hold subject and resource identifiers. The lines carry no client address and are not sealed"
         }
       ]
     },
@@ -507,6 +516,11 @@
             "summary": "Record every decision: one structured log line with LoggingAuditSink, and a counter by effect, action and policy for any metrics system.",
             "requires": "AccessGate 1.3 or later; PrometheusAuditSink needs AccessGate[prometheus], OpenTelemetryAuditSink needs AccessGate[opentelemetry]",
             "code": "import logging\nfrom collections import Counter\n\nfrom access_gate import AuthorizationEngine, RolePolicy, Subject\nfrom access_gate.observability import CallbackMetricsSink, CompositeAuditSink, LoggingAuditSink\n\nlogging.basicConfig(level=logging.INFO)\n\n# Any metrics client fits this callback. The labels are effect, action and\n# policy only: never a subject or a resource, which are unbounded and personal.\ndecisions: Counter[tuple[str, str, str]] = Counter()\n\n\ndef count(effect: str, action: str, policy: str) -> None:\n    decisions[(effect, action, policy)] += 1\n\n\nengine = AuthorizationEngine(\n    [RolePolicy({\"analyst\"}, actions={\"report.read\"})],\n    audit_sink=CompositeAuditSink(\n        LoggingAuditSink(),          # logger \"access_gate.audit\": allow at INFO, deny at WARNING\n        CallbackMetricsSink(count),\n        # PrometheusAuditSink(),     # counter access_gate_decisions_total\n        # OpenTelemetryAuditSink(),  # counter access_gate.decisions\n    ),\n)\n\nengine.authorize(Subject(\"user-7\", roles=frozenset({\"analyst\"})), \"report.read\")\nengine.authorize(Subject(\"user-8\"), \"report.read\")\n\nassert decisions[(\"allow\", \"report.read\", \"role\")] == 1\nassert decisions[(\"deny\", \"report.read\", \"role\")] == 1\n# The log lines look like:\n# AUTHZ {\"action\":\"report.read\",\"authenticated\":true,\"effect\":\"deny\",\"event\":\"authorization.decision\",\n#        \"policy\":\"role\",\"reason\":\"The subject lacks a required role.\",\"resource_id\":null,\n#        \"resource_kind\":null,\"subject\":\"user-8\"}\n"
+          },
+          "decisions_for_a_siem": {
+            "summary": "Write each decision in the schema a SIEM reads, OCSF or ECS, with a logging formatter: no other package and nothing sent over the network.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "# Django: this is settings.LOGGING. Flask, FastAPI, Starlette: pass it to\n# logging.config.dictConfig() when the application starts.\nimport logging\nimport logging.config\n\nfrom access_gate import AuthorizationEngine, Resource, RolePolicy, Subject\nfrom access_gate.observability import LoggingAuditSink\n\nLOGGING = {\n    \"version\": 1,\n    \"disable_existing_loggers\": False,\n    \"formatters\": {\n        # Or access_gate.siem.ECSFormatter for the Elastic Common Schema.\n        \"siem\": {\"()\": \"access_gate.siem.OCSFFormatter\", \"service\": \"shop\"},\n    },\n    \"handlers\": {\n        # Standard error, for a log agent to ship. A file works as well.\n        \"siem\": {\"class\": \"logging.StreamHandler\", \"formatter\": \"siem\"},\n    },\n    \"loggers\": {\n        # INFO records every decision, WARNING only the denials.\n        \"access_gate.audit\": {\"handlers\": [\"siem\"], \"level\": \"INFO\", \"propagate\": False},\n    },\n}\nlogging.config.dictConfig(LOGGING)\n\nengine = AuthorizationEngine(\n    [RolePolicy({\"analyst\"}, actions={\"report.read\"})], audit_sink=LoggingAuditSink()\n)\nengine.authorize(Subject(\"user-8\"), \"report.read\", Resource(\"report\", \"r-1\"))\n\n# What the SIEM receives, for a rule on it.\nfrom access_gate.siem import to_ecs, to_ocsf\n\nevent = {\n    \"event\": \"authorization.decision\",\n    \"effect\": \"deny\",\n    \"action\": \"report.read\",\n    \"subject\": \"user-8\",\n    \"authenticated\": True,\n    \"resource_kind\": \"report\",\n    \"resource_id\": \"r-1\",\n    \"policy\": \"role\",\n    \"reason\": \"The subject lacks a required role.\",\n}\nocsf = to_ocsf(event, service=\"shop\", time=1798550000, level=logging.WARNING)\nassert ocsf[\"type_name\"] == \"API Activity: Read\"\nassert ocsf[\"disposition\"] == \"Unauthorized\"\nassert ocsf[\"actor\"] == {\"user\": {\"uid\": \"user-8\"}}\necs = to_ecs(event, service=\"shop\", time=1798550000, level=logging.WARNING)\nassert ecs[\"event\"][\"type\"] == [\"access\", \"denied\"] and ecs[\"rule\"] == {\"name\": \"role\"}\n"
           },
           "audit_routes": {
             "summary": "Fail a test when a route of a Flask application has no AccessGate decision in front of it. django_routes() and fastapi_routes() work the same way.",

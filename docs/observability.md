@@ -33,6 +33,7 @@ AUTHZ {"action":"report.read","authenticated":true,"effect":"deny","event":"auth
 | `resource_kind`, `resource_id` | The resource, or `null` |
 | `policy`, `reason` | The policy that decided, and its reason |
 | `policy_set_id` | The fingerprint of the policy set, when the engine has one |
+| `impersonator` | Who is acting, when the session is used in the subject's place |
 
 Nothing else is logged: no subject or resource attributes, no roles, no request
 context. Control characters and terminal escape sequences are removed from
@@ -42,6 +43,13 @@ forge or break a log line.
 Options: `LoggingAuditSink(logger_name, allow_level=..., deny_level=...,
 include_subject=False)`. Leave the subject out when the log goes somewhere that
 must not hold user identifiers.
+
+### For a SIEM
+
+`access_gate.siem` (in AccessGate 1.3 or later) has formatters that write the
+same decisions as events of the Open Cybersecurity Schema Framework (OCSF) or
+as documents of the Elastic Common Schema (ECS), which are the names a SIEM's
+rules are written for. See [decisions for a SIEM](siem.md).
 
 ## Metrics
 
