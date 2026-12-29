@@ -699,7 +699,13 @@ def test_invariants_are_read_from_a_document_and_written_back() -> None:
                 "expect": "deny",
             },
             {"name": "launch", "actions": ["launch"], "expect": "deny"},
-            {"name": "everything", "expect": "deny", "actions": None, "when": None},
+            {
+                "name": "everything",
+                "expect": "deny",
+                "actions": None,
+                "when": None,
+                "trusted_session": True,
+            },
         ],
     }
     first, second, third = invariants_from_dict(json.loads(json.dumps(document)))
@@ -711,7 +717,11 @@ def test_invariants_are_read_from_a_document_and_written_back() -> None:
     )
     assert first.to_dict()["when"] == document["invariants"][0]["when"]  # type: ignore[index]
     assert second.when is None and third.actions is None
-    assert Invariant.from_dict(first.to_dict()).to_dict() == first.to_dict()
+    # About every session unless it says otherwise, and it says so in a document too.
+    assert [each.trusted_session for each in (first, second, third)] == [False, False, True]
+    for each in (first, second, third):
+        assert Invariant.from_dict(each.to_dict()).to_dict() == each.to_dict()
+        assert Invariant.from_dict(each.to_dict()).trusted_session is each.trusted_session
     assert prove(SHOP, [first, second]).ok
 
 
@@ -815,6 +825,7 @@ def test_an_invariant_validates_what_it_is_given() -> None:
         {"actions": "read"},
         {"actions": [1]},
         {"when": "a condition"},
+        {"trusted_session": 1},
     ):
         values: dict[str, object] = {"name": "n", "expect": "deny", **options}
         name = values.pop("name")
