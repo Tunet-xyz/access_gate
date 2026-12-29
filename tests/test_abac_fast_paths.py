@@ -5,7 +5,7 @@ import math
 import operator
 from collections import UserList
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from types import MappingProxyType
@@ -463,7 +463,7 @@ def test_only_a_condition_result_is_a_result() -> None:
         """What a condition returns, but not of its type."""
 
         state: ConditionState = ConditionState.MATCH
-        metadata: Mapping[str, object] = MappingProxyType({})
+        metadata: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
     class Unchecked:
         def evaluate(self, *args: object) -> object:
