@@ -226,6 +226,27 @@ def _freeze_mapping(value: Mapping[str, object], *, field_name: str) -> Mapping[
     return cast(Mapping[str, object], frozen)
 
 
+def _plain_text(value: str) -> str:
+    """The text that ``value`` holds.
+
+    A member of a text enum, or of another subclass of ``str``, is its text to
+    the policies: a database hands out plain text for the same value, and a
+    policy document can hold nothing else. Only the characters count, whatever
+    the class says about equality.
+    """
+
+    return value if type(value) is str else str.__str__(value)
+
+
+def _as_text(value: object) -> str:
+    """``str(value)``, except that a member of a text enum is its text.
+
+    ``str()`` of a member of ``class Role(str, Enum)`` is ``"Role.ADMIN"``.
+    """
+
+    return _plain_text(value) if isinstance(value, str) else str(value)
+
+
 def _thaw_value(value: object) -> object:
     """Convert immutable snapshots back into JSON-friendly containers."""
 

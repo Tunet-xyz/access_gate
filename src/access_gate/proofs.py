@@ -54,7 +54,7 @@ from .request_schema import (
     RequestSchemaPolicy,
     SchemaViolation,
 )
-from .types import AuthorizationRequest, Decision, Effect
+from .types import AuthorizationRequest, Decision, Effect, _plain_text
 
 INVARIANT_SCHEMA_VERSION: Final = "access_gate.invariants.v1"
 DEFAULT_MAX_REQUESTS: Final = 50_000
@@ -128,11 +128,13 @@ class Invariant:
             not chosen or not all(isinstance(action, str) and action for action in chosen)
         ):
             raise InvariantError("actions must hold at least one non-empty name when given.")
+        if chosen is not None:
+            chosen = frozenset(map(_plain_text, chosen))
         if when is not None and not callable(getattr(when, "evaluate", None)):
             raise InvariantError("when must be a condition.")
         if not isinstance(trusted_session, bool):
             raise InvariantError("trusted_session must be true or false.")
-        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "name", _plain_text(name))
         object.__setattr__(self, "expect", effect)
         object.__setattr__(self, "actions", chosen)
         object.__setattr__(self, "when", when)

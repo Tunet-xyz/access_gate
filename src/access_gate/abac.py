@@ -18,7 +18,14 @@ from types import MappingProxyType
 from typing import Final, Protocol, cast, runtime_checkable
 
 from .policies import MissEffect
-from .types import AuthorizationRequest, Decision, Effect, _freeze_value, _FrozenMapping
+from .types import (
+    AuthorizationRequest,
+    Decision,
+    Effect,
+    _freeze_value,
+    _FrozenMapping,
+    _plain_text,
+)
 
 POLICY_SCHEMA_VERSION = "access_gate.policy.v1"
 _OPERATOR_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -155,10 +162,25 @@ def _reject_nested_nan(*members: Iterable[object]) -> None:
 _PLAIN_COLLECTION_TYPES = frozenset({tuple, frozenset, list, set})
 
 
+_BY_CHARACTERS: Final[tuple[object, object]] = (str.__eq__, str.__hash__)
+
+
+def _is_text(kind: type) -> bool:
+    """Whether Python itself compares values of ``kind`` by their characters.
+
+    It does for the members of a text enum, and not for a subclass of ``str``
+    with an ``__eq__`` of its own.
+    """
+
+    return kind is str or (kind.__eq__, kind.__hash__) == _BY_CHARACTERS
+
+
 def _equals(left: object, right: object) -> bool:
     left_type, right_type = type(left), type(right)
     if left_type in _NAN_FREE_SCALAR_TYPES and right_type in _NAN_FREE_SCALAR_TYPES:
         return left_type is right_type and left == right
+    if isinstance(left, str) and isinstance(right, str):
+        return _plain_text(left) == _plain_text(right)
     _reject_nested_nan((left, right))
     return _equal(left, right)
 
@@ -168,6 +190,8 @@ def _equal(left: object, right: object, budget: _ComparisonBudget | None = None)
     _reject_nan(right)
     if _is_number(left) and _is_number(right):
         return bool(left == right)
+    if isinstance(left, str) and isinstance(right, str):
+        return _plain_text(left) == _plain_text(right)
     if type(left) is not type(right):
         return False
     if not isinstance(left, tuple | list | Mapping | frozenset | set):
@@ -249,9 +273,10 @@ def _exact_key(value: object, budget: _ComparisonBudget | None = None) -> object
         if isinstance(value, float) and isnan(value):
             return _UNHASHABLE
         return ("number", value)
-    if isinstance(value, str | bytes):
-        # Keyed by exact type, so a str subclass such as a StrEnum member matches
-        # a plain string here exactly when ``_equal`` would.
+    if isinstance(value, str):
+        # One key for a member of a text enum and for its text, as in ``_equal``.
+        return (str, _plain_text(value))
+    if isinstance(value, bytes):
         return (type(value), value)
     if value is None:
         return ("none", None)
@@ -370,17 +395,22 @@ def _plain_sets(
         for values in cast(tuple[Collection[int], Collection[int]], both):
             if values and not (-limit < min(values) and max(values) < limit):
                 return None
-    elif member_types and member_types != {str}:
+    elif not all(map(_is_text, member_types)):
         return None
     return frozenset(both[0]), frozenset(both[1])
 
 
 def _contains(container: object, member: object) -> bool:
     member_type = type(member)
-    if member_type in _NAN_FREE_SCALAR_TYPES and type(container) in _PLAIN_COLLECTION_TYPES:
+    if type(container) in _PLAIN_COLLECTION_TYPES:
         members = cast(Collection[object], container)
-        if len(members) <= MAX_COLLECTION_ITEMS and {member_type}.issuperset(map(type, members)):
-            return member in members
+        if len(members) <= MAX_COLLECTION_ITEMS:
+            if member_type in _NAN_FREE_SCALAR_TYPES and {member_type}.issuperset(
+                map(type, members)
+            ):
+                return member in members
+            if _is_text(member_type) and all(map(_is_text, {*map(type, members)})):
+                return member in members
     values = _required_collection(container, operand="collection")
     _reject_nested_nan(values, (member,))
     budget = _ComparisonBudget()
@@ -592,9 +622,27 @@ class Operand(Protocol):
     def label(self) -> str: ...
 
 
+def _plain(value: object) -> object:
+    """``value``, a frozen one, with plain text for each member of a text enum in it."""
+
+    if isinstance(value, str):
+        return _plain_text(value)
+    if isinstance(value, Mapping):
+        return _FrozenMapping({_plain(key): _plain(held) for key, held in value.items()})
+    if isinstance(value, tuple):
+        return tuple(map(_plain, value))
+    if isinstance(value, frozenset):
+        return frozenset(map(_plain, value))
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Literal:
-    """A literal condition operand."""
+    """A literal condition operand.
+
+    It is what a policy document can hold of it: a member of a text enum is
+    stored as its text.
+    """
 
     value: object
 
@@ -602,7 +650,7 @@ class Literal:
         object.__setattr__(
             self,
             "value",
-            _freeze_value(self.value, field_name="literal.value"),
+            _plain(_freeze_value(self.value, field_name="literal.value")),
         )
 
     def resolve(self, request: AuthorizationRequest) -> ResolvedValue:
@@ -1060,6 +1108,7 @@ class AttributePolicy:
                 raise ValueError("actions exceeds the maximum item count.")
             if not all(isinstance(action, str) and action for action in normalized_actions):
                 raise TypeError("actions must contain only non-empty strings.")
+            normalized_actions = frozenset(map(_plain_text, normalized_actions))
         try:
             condition_document = condition.to_dict()
         except RecursionError as error:
@@ -1079,7 +1128,7 @@ class AttributePolicy:
         object.__setattr__(self, "match_effect", match_effect)
         object.__setattr__(self, "on_no_match", on_no_match)
         object.__setattr__(self, "on_indeterminate", on_indeterminate)
-        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "name", _plain_text(name))
         object.__setattr__(
             self,
             "operators",
@@ -1260,9 +1309,9 @@ def _validate_serialized_literal(value: object) -> None:
 def _validate_lossless_literals(document: object) -> None:
     """Reject literals that a JSON round trip would load as different values.
 
-    Built-in operators compare exact types, so a ``str`` subclass such as an enum
-    member decides differently once it is reloaded as ``str``, and JSON turns
-    non-string object keys into strings.
+    JSON turns object keys that are not text into text. And a custom operand or
+    operator may tell a ``str`` subclass from the plain text it is reloaded as,
+    where a :class:`Literal` holds plain text from the start.
     """
 
     stack: list[object] = [document]
@@ -1280,8 +1329,6 @@ def _validate_lossless_literals(document: object) -> None:
         while values:
             item = values.pop()
             if isinstance(item, dict):
-                # Keys are compared by exact type too, so a str subclass key would
-                # reload as a plain str key that decides differently.
                 if not all(type(key) is str for key in item):
                     raise PolicySchemaError("literal object keys must be plain str values.")
                 values.extend(item.values())

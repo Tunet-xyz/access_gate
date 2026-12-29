@@ -37,7 +37,7 @@ matches, otherwise indeterminate if any child is indeterminate.
 
 | Operator | Meaning |
 | --- | --- |
-| `eq`, `neq` | Type-aware equality or inequality, also inside lists, mappings and sets; numeric int/float values interoperate, booleans remain distinct, and a `str` subclass such as a string enum member never equals a plain string. |
+| `eq`, `neq` | Type-aware equality or inequality, also inside lists, mappings and sets; numeric int/float values interoperate, booleans remain distinct, and a member of a [text enum](#text-enums) is its text. |
 | `in`, `not_in` | Exact membership of the left scalar in the right collection. |
 | `contains`, `not_contains` | Exact membership of the right scalar in the left collection. |
 | `intersects` | At least one exact value appears in both collections. |
@@ -65,6 +65,39 @@ limit is indeterminate and therefore denies by default. Hashable values that
 share one hash have to be compared in pairs too, and count against the same
 limit (*New after 1.2*). A caller who chooses the numbers of a list can choose
 such ones; honest lists of up to 10,000 items stay far below it.
+
+### Text enums
+
+A member of a text enum (Django's `TextChoices`, `StrEnum`,
+`class Status(str, Enum)`) is its text (*New after 1.2*). An object that the
+application has just made holds `Status.ARCHIVED`, the same object read from
+the database holds `"archived"`, and this rule denies both:
+
+```python
+AttributePolicy(
+    ResourceAttribute("status").equals(Status.ARCHIVED),
+    match_effect=Effect.DENY,
+    name="archived",
+)
+```
+
+It is also the rule that one has with `equals("archived")`: a policy holds the
+text, whichever of the two it is written with, and has the same document,
+signature and fingerprint. Roles, actions, resource kinds and the names of
+policies can be such members too; compare `decision.policy` with `==`, as with
+any text. The request keeps what you pass, so a policy in Python can still ask
+for the member itself.
+
+Every other subclass of `str` is its text as well, such as Django's
+`SafeString`: only the characters of a value count, whatever the class says of
+equality. Two kinds of enum are no text. A member of an `IntEnum` or of
+`IntegerChoices` is its number, and one of `class Status(Enum)` equals nothing
+but itself, so pass its `value`.
+
+**Up to 1.2** a condition finds a member different from its text, and a rule
+like the one above does not deny the object that holds one. Pass
+`document.status.value` there, or `str(document.status)` for `TextChoices`,
+which also takes the text.
 
 ### Nulls
 

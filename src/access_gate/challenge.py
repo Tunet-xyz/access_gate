@@ -17,7 +17,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .types import Decision
+from .types import Decision, _as_text, _plain_text
 
 __all__ = ["SIGN_IN", "STEP_UP", "SessionChallenge", "challenge_response", "session_challenge"]
 
@@ -115,7 +115,10 @@ def session_challenge(decision: Decision) -> SessionChallenge | None:
     ):
         return None
     return SessionChallenge(
-        action=str(action), reason=reason, methods=tuple(sorted(set(methods))), max_age=max_age
+        action=_as_text(action),
+        reason=_plain_text(reason),
+        methods=tuple(sorted(set(map(_plain_text, methods)))),
+        max_age=max_age,
     )
 
 

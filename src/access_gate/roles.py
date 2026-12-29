@@ -6,6 +6,8 @@ from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import final
 
+from .types import _plain_text
+
 MAX_HIERARCHY_ROLES = 1_024
 MAX_HIERARCHY_EDGES = 16_384
 MAX_ROLE_NAME_LENGTH = 512
@@ -19,7 +21,7 @@ def _role_name(value: object) -> str:
         raise TypeError("role names must be non-empty strings.")
     if len(value) > MAX_ROLE_NAME_LENGTH:
         raise ValueError("A role name exceeds the maximum length.")
-    return value
+    return _plain_text(value)
 
 
 def _cycle_error(cycle: list[str]) -> ValueError:
@@ -68,10 +70,7 @@ class RoleHierarchy:
             edges += len(parents)
             if edges > MAX_HIERARCHY_EDGES:
                 raise ValueError("The role hierarchy exceeds the maximum number of edges.")
-            inherited = frozenset(parents)
-            for parent in inherited:
-                _role_name(parent)
-            direct[name] = inherited
+            direct[name] = frozenset(map(_role_name, frozenset(parents)))
         for inherited in tuple(direct.values()):
             for parent in inherited:
                 direct.setdefault(parent, frozenset())

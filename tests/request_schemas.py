@@ -70,6 +70,8 @@ def conforms(value: object, declared: object) -> bool:
 def _same(value: object, item: object) -> bool:
     if type(item) in (int, float):
         return isinstance(value, int | float) and type(value) is not bool and value == item
+    if isinstance(item, str):
+        return isinstance(value, str) and str.__eq__(value, item)
     return type(value) is type(item) and value == item
 
 
@@ -77,7 +79,7 @@ def _is(value: object, name: str, declared: Mapping[str, Any]) -> bool:
     if name == "any":
         return True
     if name == "string":
-        return type(value) is str
+        return isinstance(value, str)
     if name == "null":
         return value is None
     if name == "boolean":
@@ -117,11 +119,6 @@ def attributes_conform(
 
 def request_conforms(document: Mapping[str, Any], request: AuthorizationRequest) -> bool:
     subject, resource = request.subject, request.resource
-    texts = [request.action, subject.identifier, *subject.roles]
-    if resource is not None:
-        texts += [resource.kind, *([] if resource.identifier is None else [resource.identifier])]
-    if any(type(text) is not str for text in texts):
-        return False
     about = document.get("subject", {})
     if "roles" in about and not set(subject.roles) <= set(about["roles"]):
         return False

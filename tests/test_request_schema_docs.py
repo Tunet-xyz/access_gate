@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,7 @@ GUIDE = (ROOT / "docs" / "request-schema.md").read_text(encoding="utf-8")
 SCHEMA, VIOLATION, TIME, MCP = [
     json.loads(block) for block in re.findall(r"```json\n(.*?)```", GUIDE, re.DOTALL)
 ]
-ENFORCE, ROLL_OUT, IN_A_TEST = re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
+ENFORCE, ROLL_OUT, IN_A_TEST, ENUMS = re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
 VERSION = {"schema_version": "access_gate.request_schema.v1"}
 
 EDITORS = AttributePolicy(
@@ -136,6 +137,25 @@ def test_the_advice_about_keys_and_enums_is_true() -> None:
     assert finding.message == (
         "The policy compares resource.attributes.owner_id as text, and it is a UUID object."
     )
+
+    names: dict[str, Any] = {
+        "RequestSchema": RequestSchema,
+        "Role": Enum("Role", {"EDITOR": "editor"}, type=str),
+        "Status": Enum("Status", {"DRAFT": "draft", "ARCHIVED": "archived"}, type=str),
+    }
+    exec(compile(ENUMS, "docs/request-schema.md", "exec"), names)  # noqa: S102
+    schema, member = names["schema"], names["Status"].DRAFT
+
+    assert json.loads(json.dumps(schema.to_dict())) == {
+        **VERSION,
+        "subject": {"roles": ["editor"]},
+        "resources": {"document": {"attributes": {"status": {"enum": ["draft", "archived"]}}}},
+    }
+    assert schema.violations(edit(status=member)) == schema.violations(edit(status="draft"))
+    assert [item.path for item in schema.violations(edit(status=member))] == [
+        "resource.attributes.tenant_id",
+        "resource.attributes.legal_hold",
+    ]
 
 
 def test_the_time_facts_conform() -> None:

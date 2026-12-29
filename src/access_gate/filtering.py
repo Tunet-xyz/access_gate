@@ -62,7 +62,7 @@ from .request_schema import (
     _Declared,
 )
 from .strategies import DenyOverrides
-from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
+from .types import AuthorizationRequest, Decision, Effect, Resource, Subject, _plain_text
 
 __all__ = [
     "ALWAYS",
@@ -381,8 +381,8 @@ def _stored_value(column: ResourceField, value: object, what: str) -> object:
         if column.nullable:
             return None
     elif column.type is FieldType.STRING:
-        if type(value) is str:
-            return value
+        if isinstance(value, str):
+            return _plain_text(value)
     elif column.type is FieldType.BOOLEAN:
         if type(value) is bool:
             return value
@@ -407,7 +407,7 @@ def _equal_target(column_type: FieldType, known: object) -> object:
     """
 
     if column_type is FieldType.STRING:
-        return known if type(known) is str else _NOTHING
+        return _plain_text(known) if isinstance(known, str) else _NOTHING
     if column_type is FieldType.BOOLEAN:
         return known if type(known) is bool else _NOTHING
     if column_type is FieldType.INTEGER:
@@ -417,8 +417,9 @@ def _equal_target(column_type: FieldType, known: object) -> object:
             return _NOTHING
         number = int(known)
         return number if _in_range(number) else _NOTHING
-    if type(known) is not str:
+    if not isinstance(known, str):
         return _NOTHING
+    known = _plain_text(known)
     if column_type is FieldType.INTEGER_TEXT:
         if _CANONICAL_INTEGER.fullmatch(known) is None or len(known) > 20:
             return _NOTHING
@@ -730,7 +731,7 @@ class _Evaluator:
                     samples.extend(n for n in (near - 1, near, near + 1) if _in_range(n))
             elif type(candidate) is bool and column.type is FieldType.BOOLEAN:
                 samples.append(candidate)
-            elif type(candidate) is str:
+            elif isinstance(candidate, str):
                 target = _equal_target(column.type, candidate)
                 if target is not _NOTHING:
                     samples.append(candidate)
@@ -816,10 +817,6 @@ def _text_equals(
     if column.type not in _TEXT_TYPES:
         # The policy requires a string attribute; this one never is.
         return NEVER
-    if type(value) is not str:
-        raise FilterNotSupported(
-            "it compares with a value that is not a plain string.", policy=policy
-        )
     target = _equal_target(column.type, value)
     return NEVER if target is _NOTHING else _test(attribute, column, "eq", target, False)
 
@@ -1057,7 +1054,7 @@ def resource_filter(
     if isinstance(resource_independent, str):
         raise TypeError("resource_independent must be a collection of policy names.")
     independent = frozenset(resource_independent)
-    unknown = independent - {str(policy.name) for policy in engine.policies}
+    unknown = independent - {_plain_text(policy.name) for policy in engine.policies}
     if unknown:
         raise ValueError(f"resource_independent names no policy of this engine: {sorted(unknown)}")
     if type(engine._strategy) is not DenyOverrides:
@@ -1072,7 +1069,7 @@ def resource_filter(
     allows: list[Predicate] = []
     permits: list[Predicate] = []
     for policy in engine._policies_for_action(action):
-        name = str(policy.name)
+        name = _plain_text(policy.name)
         kind = type(policy)
         try:
             if name in independent or kind in _RESOURCE_INDEPENDENT:

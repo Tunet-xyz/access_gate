@@ -43,7 +43,7 @@ from .engine import AuthorizationEngine
 from .integrity import policy_fingerprint
 from .request_schema import RequestSchema, RequestSchemaPolicy
 from .trace import DecisionTrace, StepOutcome
-from .types import AuthorizationRequest, Resource, Subject
+from .types import AuthorizationRequest, Decision, Resource, Subject, _plain_text
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +104,10 @@ class PolicyCase:
     @property
     def label(self) -> str:
         expected = "allow" if self.allowed else "deny"
-        request = self.request
-        return self.name or f"{expected} {request.action} for {request.subject.identifier}"
+        action, subject = self.request.action, self.request.subject.identifier
+        return _plain_text(
+            self.name or f"{expected} {_plain_text(action)} for {_plain_text(subject)}"
+        )
 
 
 def _request(
@@ -187,7 +189,7 @@ def run_policy_cases(
     if schema is None and checking:
         schema = checking[0].schema
     enforcing = {policy.name for policy in checking if policy.enforce}
-    outcomes: dict[str, set[str]] = {str(policy.name): set() for policy in engine.policies}
+    outcomes: dict[str, set[str]] = {name: set() for name in _named(engine)}
     failures: list[PolicyCaseFailure] = []
     count = 0
     for index, case in enumerate(cases, start=1):
@@ -209,11 +211,13 @@ def run_policy_cases(
             )
         elif decision.allowed is not case.allowed:
             found = "allowed" if decision.allowed else "denied"
-            message = f"expected {expected}, but the request was {found}: {decision.reason}"
+            message = (
+                f"expected {expected}, but the request was {found}: {_plain_text(decision.reason)}"
+            )
         elif case.policy is not None and decision.policy != case.policy:
             message = (
-                f"expected {case.policy} to decide, but {decision.policy or 'no policy'} did: "
-                f"{decision.reason}"
+                f"expected {_plain_text(case.policy)} to decide, but {_who(decision)} did: "
+                f"{_plain_text(decision.reason)}"
             )
         else:
             continue
@@ -289,14 +293,11 @@ class PolicyCaseChange:
         old, new = self.before.decision, self.after.decision
         if self.kind == DECIDED_DIFFERENTLY:
             outcome = "allowed" if new.allowed else "denied"
-            return (
-                f"still {outcome}, but decided by {new.policy or 'no policy'} "
-                f"instead of {old.policy or 'no policy'}"
-            )
+            return f"still {outcome}, but decided by {_who(new)} instead of {_who(old)}"
         was, now = ("denied", "allowed") if new.allowed else ("allowed", "denied")
         return (
-            f"was {was} ({old.policy or 'no policy'}: {old.reason}), "
-            f"now {now} ({new.policy or 'no policy'}: {new.reason})"
+            f"was {was} ({_who(old)}: {_plain_text(old.reason)}), "
+            f"now {now} ({_who(new)}: {_plain_text(new.reason)})"
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -395,8 +396,14 @@ class PolicySetComparison:
         }
 
 
+def _who(decision: Decision) -> str:
+    """The policy that decided, for a message."""
+
+    return _plain_text(decision.policy or "no policy")
+
+
 def _named(engine: AuthorizationEngine) -> dict[str, object]:
-    return {str(policy.name): policy for policy in engine.policies}
+    return {_plain_text(policy.name): policy for policy in engine.policies}
 
 
 def compare_policy_sets(
@@ -742,7 +749,7 @@ def policy_coverage(
     if not isinstance(engine, AuthorizationEngine):
         raise TypeError("policy_coverage requires an AuthorizationEngine.")
     policies = engine.policies
-    names = [str(policy.name) for policy in policies]
+    names = [_plain_text(policy.name) for policy in policies]
     evaluated = dict.fromkeys(names, 0)
     outcomes: dict[str, set[str]] = {name: set() for name in names}
     nodes: dict[str, list[_Node]] = {}

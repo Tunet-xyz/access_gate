@@ -43,7 +43,7 @@ from .integrity import (
 )
 from .proofs import DEFAULT_MAX_REQUESTS, Invariant, ProofReport, ProofResult, prove
 from .trace import DecisionTrace, PolicyStep, StepOutcome
-from .types import AuthorizationRequest, Decision, Resource, Subject
+from .types import AuthorizationRequest, Decision, Resource, Subject, _plain_text
 
 logger = logging.getLogger("access_gate.policy_source")
 
@@ -711,7 +711,7 @@ class ManagedPolicySet:
         if failure is None:
             return serving.engine.explain(request)
         steps = tuple(
-            PolicyStep(str(policy.name), StepOutcome.NOT_APPLICABLE)
+            PolicyStep(_plain_text(policy.name), StepOutcome.NOT_APPLICABLE)
             for policy in serving.engine.policies
         )
         return DecisionTrace(request, serving.engine._annotate(_DENIALS[failure]), steps)

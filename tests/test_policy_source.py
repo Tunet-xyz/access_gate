@@ -11,6 +11,7 @@ import os
 import threading
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -1582,6 +1583,28 @@ def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -
 def expiring(harness: Harness, **options: Any) -> ManagedPolicySet:
     harness.source.document = release(1, expires_at=ISSUED + 100)
     return harness.managed(**options)
+
+
+def test_a_policy_of_ones_own_goes_by_its_text_before_and_after_the_expiry(
+    harness: Harness,
+) -> None:
+    class Name(str, Enum):
+        HOURS = "office hours"
+
+    class Hours:
+        name = Name.HOURS
+
+        def evaluate(self, request: AuthorizationRequest) -> None:
+            return None
+
+    def factory(verified: PolicySetRelease) -> AuthorizationEngine:
+        return AuthorizationEngine([*verified.policies, Hours()])
+
+    managed = expiring(harness, engine_factory=factory)
+    for now, outcome in ((ISSUED + 10, "abstain"), (ISSUED + 500, "not_applicable")):
+        harness.clock.now = now
+        step = managed.explain(REQUEST).steps[1]
+        assert f"{step.policy}: {step.outcome.value}" == f"office hours: {outcome}"
 
 
 def test_an_expired_set_denies_every_decision_and_says_so_once(

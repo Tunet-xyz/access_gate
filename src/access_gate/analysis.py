@@ -67,7 +67,7 @@ from .request_schema import (
     _type_of,
     _walk,
 )
-from .types import Effect
+from .types import Effect, _as_text, _plain_text
 
 __all__ = ["LINT_CODES", "LINT_NOTES", "MAX_LINT_POLICIES", "PolicyFinding", "lint_policies"]
 
@@ -648,7 +648,7 @@ class _Analysis:
     ) -> str:
         words = _words(declared)
         kind = _type_of(value)
-        # Bytes, a member of a text enum and the like never equal text.
+        # Bytes and the like never equal text.
         other = f"a value of the type {type(value).__name__}" if kind is None else _TYPES[kind][0]
         whole = declared is side.declared
         advice = ""
@@ -984,8 +984,12 @@ def _actions(policy: object) -> frozenset[str] | None:
     """The actions a policy is asked about, as the engine reads them. ``None``: every one."""
 
     actions = getattr(policy, "actions", None)
-    if isinstance(actions, frozenset) and actions and all(type(name) is str for name in actions):
-        return actions
+    if (
+        isinstance(actions, frozenset)
+        and actions
+        and all(isinstance(action, str) and action for action in actions)
+    ):
+        return frozenset(map(_plain_text, actions))
     return None
 
 
@@ -1003,7 +1007,7 @@ def _undeclared_actions(policy: object, schema: RequestSchema) -> Iterator[Polic
 
 
 def _name(policy: object) -> str:
-    return str(getattr(policy, "name", type(policy).__name__))
+    return _as_text(getattr(policy, "name", type(policy).__name__))
 
 
 def _python_policy_findings(policy: object, scope: _Scope) -> list[PolicyFinding]:

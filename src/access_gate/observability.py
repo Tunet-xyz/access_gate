@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING
 
 from .policies import SESSION_ASSURANCE_CONTEXT_KEY, impersonator
 from .protocols import AuditSink
-from .types import AuthorizationRequest, Decision
+from .types import AuthorizationRequest, Decision, _plain_text
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
@@ -92,9 +92,14 @@ def _loggable(value: str) -> str:
 
 
 def _labels(request: AuthorizationRequest, decision: Decision) -> tuple[str, str, str]:
-    """The only three facts of a decision that may label a metric."""
+    """The only three facts of a decision that may label a metric.
 
-    return (decision.effect.value, request.action, decision.policy or NO_POLICY_LABEL)
+    Plain text: a metrics library calls ``str()``, which gives a member of a
+    text enum another name than its text.
+    """
+
+    policy = decision.policy or NO_POLICY_LABEL
+    return (decision.effect.value, _plain_text(request.action), _plain_text(policy))
 
 
 def _level(value: object, name: str) -> int:

@@ -329,6 +329,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `status eq "active"` went unreported. A loaded policy has an operator
   registry of its own, and each registry had its own copy of those
   functions. Every registry now holds the same ones.
+- Django's `default_subject_resolver` gives a role in `access_gate_roles` that
+  is a member of `class Role(str, Enum)` its text. `str()` of such a member is
+  `Role.ADMIN` and not `admin`, so no policy knew the role: neither one that
+  grants to it nor one that denies it. `TextChoices` and `StrEnum` were not
+  affected. This is in 1.0, 1.1 and 1.2.
+- `explain()` and the test helpers know a policy that is named by a member of
+  `class Name(str, Enum)`. A trace called it `Name.HOURS` and had it as
+  `not_applicable` when it had decided, and `run_policy_cases()` said that no
+  case reached it. The decisions were right. This is in 1.2.
 
 ### Security
 
@@ -347,6 +356,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Where a null was meant, compare with an explicit `null` in the policy. A
   grant that leaves the request to other grants when nothing is known sets
   `on_indeterminate` to abstain, as with `eq`. See "Nulls" in `docs/abac.md`.
+- A member of a text enum is its text in conditions. Django's `TextChoices`,
+  `StrEnum` and `class Status(str, Enum)` have members that equal their text
+  in Python, but a condition compared exact types and found the two
+  different. `status eq "archived"` did not match `Status.ARCHIVED`: a deny
+  rule held for an object read from the database, and not for the same object
+  while it had the member that the application had just given it. The
+  documentation said so, which was not enough. Conditions now compare text by
+  its characters, whichever subclass of `str` holds it, in every operator and
+  inside lists and objects.
+
+  **This changes decisions** about requests that hold such members. A rule
+  that did not match one now does, a grant as well as a denial, and `neq` and
+  `not_in` no longer do. `RolePolicy`, `OwnerPolicy` and
+  `TenantBoundaryPolicy` have always decided this way. A policy keeps plain
+  text of what it is written with, so one with members can be dumped, signed
+  and identified, which was refused, and is the same policy as the one with
+  text. That goes for its name as well: compare `decision.policy` with `==`
+  and not with `is`. Resource filters take members too. The request keeps
+  what the application passes. This is in 1.0, 1.1 and 1.2; pass `.value`
+  there. See "Text enums" in `docs/abac.md`.
 - Numbers chosen to share one hash count against the limit of 100,000
   comparisons. In Python all multiples of `2**61 - 1` have the same hash, and
   a set compares each of them with all the others. A caller who could choose

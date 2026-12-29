@@ -340,18 +340,6 @@ def test_a_strange_name_is_quoted_and_a_long_one_cut() -> None:
     assert f"'{'x' * 100}'" in whole.message and f"'{'x' * 97}...'" in cut.message
 
 
-def test_one_role_of_a_subclass_of_text_is_found_among_others() -> None:
-    schema = about("context", {"attributes": {}})
-    roles = [f"role-{number}" for number in range(40)]
-
-    def violations(*names: str) -> tuple[SchemaViolation, ...]:
-        return schema.violations(AuthorizationRequest(Subject("u", roles=[*roles, *names]), "a"))
-
-    assert violations("other") == ()
-    (found,) = violations(Status.DRAFT)
-    assert (found.path, found.problem) == ("subject.roles[]", "type")
-
-
 def test_at_most_so_many_violations_are_reported() -> None:
     many = {f"n{index}": index for index in range(100)}
 
@@ -374,12 +362,16 @@ class Status(str, Enum):
     DRAFT = "draft"
 
 
+class Plain(Enum):
+    DRAFT = "draft"
+
+
 class Level(IntEnum):
     ONE = 1
 
 
 VALUES: dict[str, list[object]] = {
-    "string": ["", "a"],
+    "string": ["", "a", Status.DRAFT],
     "integer": [0, -1, 2**70, 1.0, Level.ONE],
     "number": [0.5, math.inf, 1e-300],
     "boolean": [True, False],
@@ -390,7 +382,7 @@ VALUES: dict[str, list[object]] = {
     "decimal": [Decimal("1.5"), Decimal(1)],
     "date": [date(2027, 1, 1)],
     "datetime": [datetime(2027, 1, 1, tzinfo=timezone.utc), datetime(2027, 1, 1)],
-    "no type": [Status.DRAFT, math.nan, Decimal("NaN"), b"a", 1j, object()],
+    "no type": [Plain.DRAFT, math.nan, Decimal("NaN"), b"a", 1j, object()],
 }
 
 
@@ -407,41 +399,15 @@ def test_a_value_has_one_type_and_an_integer_is_a_number() -> None:
                 assert holds("any", value)
 
 
-def test_a_value_of_no_type_is_named_and_a_text_enum_explained() -> None:
+def test_a_value_of_no_type_is_named() -> None:
     schema = about("context", {"attributes": {"x": "string", "y": "number"}})
 
-    found = schema.violations(read(context={"x": Status.DRAFT, "y": math.nan}))
+    found = schema.violations(read(context={"x": Plain.DRAFT, "y": math.nan}))
 
     assert [item.message for item in found] == [
-        "context.x is a value of the type Status, not text. It is a subclass of str, which never "
-        "equals text: pass its value.",
+        "context.x is a value of the type Plain, not text.",
         "context.y is NaN, not a number.",
     ]
-
-
-def test_what_a_request_always_has_is_plain_text() -> None:
-    """A comparison finds a text enum different from its text, also without a schema."""
-
-    class Name(str, Enum):
-        USER = "user-1"
-        EDITOR = "editor"
-        READ = "document.read"
-        DOCUMENT = "document"
-
-    request = AuthorizationRequest(
-        Subject(Name.USER, roles={Name.EDITOR, "admin"}, attributes={"tenant_id": "t-1"}),
-        Name.READ,
-        Resource(Name.DOCUMENT, Name.USER, {"owner_id": "user-1", "status": "draft"}),
-        context={"mfa": True},
-    )
-
-    parts = ["action", "subject.id", "subject.roles[]", "resource.kind", "resource.id"]
-    assert problems(request) == [(part, "type") for part in parts]
-    assert [item.path for item in _NO_SCHEMA.violations(request)] == parts
-    assert SCHEMA.violations(request)[0].message == (
-        "action is a value of the type Name, not text. It is a subclass of str, which never "
-        "equals text: pass its value."
-    )
 
 
 def test_listed_values_are_compared_as_the_policies_compare() -> None:
@@ -636,7 +602,7 @@ def test_a_document_that_is_not_valid(changes: dict[str, object], message: str) 
         ({"enum": [["a"]]}, "x.enum can have only text, numbers, booleans and null"),
         ({"enum": [math.nan]}, "x.enum can have only text"),
         ({"enum": [math.inf]}, "x.enum can have only text"),
-        ({"enum": [Status.DRAFT]}, "x.enum can have only text"),
+        ({"enum": [Plain.DRAFT]}, "x.enum can have only text"),
         ({"enum": [1, 1.0]}, "x.enum has a value twice"),
         ({"type": "string", "enum": ["a", 1]}, "x.enum has a value that is not text"),
         ({"type": "any", "enum": ["a"]}, "x.enum goes with a type only"),
@@ -793,7 +759,7 @@ _scalars = st.sampled_from(
         if name not in {"array", "object", "no type"}
         for value in values
     ]
-    + [Status.DRAFT, math.nan, "b", 2, 2.5]
+    + [Plain.DRAFT, math.nan, "b", 2, 2.5]
 )
 _values = st.recursive(
     _scalars,

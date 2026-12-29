@@ -18,7 +18,7 @@ from .challenge import (
     challenge_metadata,
 )
 from .roles import RoleHierarchy
-from .types import AuthorizationRequest, Decision
+from .types import AuthorizationRequest, Decision, _plain_text
 
 
 class MissEffect(str, Enum):
@@ -124,7 +124,7 @@ def _names(
         raise ValueError(f"{field_name} exceeds the maximum item count.")
     if not all(isinstance(value, str) and value for value in names):
         raise TypeError(f"{field_name} must contain only non-empty strings.")
-    return names
+    return frozenset(map(_plain_text, names))
 
 
 def _actions(values: Collection[str] | None) -> frozenset[str] | None:
@@ -134,7 +134,7 @@ def _actions(values: Collection[str] | None) -> frozenset[str] | None:
 def _policy_name(value: str) -> str:
     if not isinstance(value, str) or not value:
         raise TypeError("policy name must be a non-empty string.")
-    return value
+    return _plain_text(value)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -248,7 +248,7 @@ class OwnerPolicy:
             raise TypeError("owner_attribute must be a non-empty string.")
         if not isinstance(on_miss, MissEffect):
             raise TypeError("on_miss must be a MissEffect value.")
-        object.__setattr__(self, "owner_attribute", owner_attribute)
+        object.__setattr__(self, "owner_attribute", _plain_text(owner_attribute))
         object.__setattr__(self, "on_miss", on_miss)
         object.__setattr__(self, "name", _policy_name(name))
 
@@ -262,7 +262,7 @@ class OwnerPolicy:
             request.subject.authenticated
             and request.subject.identifier
             and isinstance(owner_id, str)
-            and owner_id == request.subject.identifier
+            and _plain_text(owner_id) == _plain_text(request.subject.identifier)
         ):
             return Decision.allow("The subject owns the resource.", policy=self.name)
         if self.on_miss is MissEffect.ABSTAIN:
@@ -292,8 +292,8 @@ class TenantBoundaryPolicy:
             raise TypeError("subject_attribute must be a non-empty string.")
         if not isinstance(resource_attribute, str) or not resource_attribute:
             raise TypeError("resource_attribute must be a non-empty string.")
-        object.__setattr__(self, "subject_attribute", subject_attribute)
-        object.__setattr__(self, "resource_attribute", resource_attribute)
+        object.__setattr__(self, "subject_attribute", _plain_text(subject_attribute))
+        object.__setattr__(self, "resource_attribute", _plain_text(resource_attribute))
         object.__setattr__(self, "name", _policy_name(name))
 
     def evaluate(self, request: AuthorizationRequest) -> Decision | None:
@@ -312,7 +312,7 @@ class TenantBoundaryPolicy:
             or not resource_tenant
         ):
             return Decision.deny("Tenant scope is invalid.", policy=self.name)
-        if subject_tenant != resource_tenant:
+        if _plain_text(subject_tenant) != _plain_text(resource_tenant):
             return Decision.deny("Cross-tenant access is forbidden.", policy=self.name)
         return None
 

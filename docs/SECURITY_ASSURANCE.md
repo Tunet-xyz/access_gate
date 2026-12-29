@@ -11,7 +11,7 @@ NATO, government, or regulatory certification.
 | Default deny and deny-overrides | `engine.py`, `strategies.py` | engine, strategy, differential property tests |
 | Invalid or failing extensions cannot grant by default, and an ignored policy failure is named in the audited decision | engine result/error validation | adversarial engine and edge tests |
 | Missing data, nulls and negation fail closed, for the items of lists too | tri-state conditions in `abac.py` | ABAC edge and Hypothesis tests; list operators against a three-valued reference model |
-| Matching is exact and type-aware | built-in ABAC operators and core policies | model-based equality/membership properties |
+| Matching is exact and type-aware, and text is compared by its characters, whichever subclass of `str` holds it | built-in ABAC operators and core policies | model-based equality/membership properties; `tests/test_text_enums.py` swaps every text of drawn policies and requests for an enum member and expects the same decision, trace and filter |
 | Inputs and metadata are immutable snapshots | `types.py`, ABAC literal freezing | immutability and round-trip properties |
 | Untrusted policy input is bounded and strict | ABAC parser/schema, signed envelope parser | parser boundary, tampering, property and fuzz suites |
 | Policy deployments can be identified and verified, with pinned algorithms and keys refused before verification | `integrity.py`, engine `policy_set_id` | fingerprint, envelope tamper, pinning, duplicate-name tests |

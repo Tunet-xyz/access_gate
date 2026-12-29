@@ -16,7 +16,7 @@ from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
-from ..types import AuthorizationRequest, Decision, Resource, Subject
+from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
 
 _RESOLVER_POLICY = "access_gate.resolver"
 # Deliberate Django responses raised by a resolver are not resolver failures.
@@ -61,10 +61,10 @@ def default_subject_resolver(request: HttpRequest) -> Subject:
     if not isinstance(attributes_value, Mapping):
         attributes_value = {}
     return Subject(
-        identifier="" if identifier_value is None else str(identifier_value),
+        identifier="" if identifier_value is None else _as_text(identifier_value),
         authenticated=authenticated,
         roles=frozenset(
-            text for text in (str(role) for role in roles_value if role is not None) if text
+            text for text in (_as_text(role) for role in roles_value if role is not None) if text
         ),
         attributes=dict(attributes_value),
     )

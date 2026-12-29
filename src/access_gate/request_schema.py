@@ -39,7 +39,7 @@ from .abac import (
     _reject_json_constant,
 )
 from .policies import SESSION_ASSURANCE_CONTEXT_KEY
-from .types import AuthorizationRequest, Decision
+from .types import AuthorizationRequest, Decision, _as_text, _plain_text
 
 __all__ = [
     "MAX_VIOLATIONS",
@@ -89,7 +89,6 @@ _TYPES: Final[Mapping[str, tuple[str, object]]] = MappingProxyType(
     }
 )
 _SCALARS: Final = frozenset({_STRING, _INTEGER, _NUMBER, _BOOLEAN, _NULL})
-_PLAIN_TEXT: Final = frozenset({_STRING})
 # Python objects that an application can pass and no policy file can hold. A
 # policy can compare one only with another of its type, and can order none of
 # them. A datetime is a date as well, so it comes first.
@@ -109,7 +108,6 @@ _EXACT_TYPES: Final[Mapping[type, str]] = {
     tuple: _ARRAY,
     frozenset: _ARRAY,
 }
-_TEXT_OR_NONE: Final = frozenset({str, type(None)})
 
 _logger = logging.getLogger("access_gate.request_schema")
 
@@ -121,14 +119,14 @@ class RequestSchemaError(ValueError):
 def _shown(name: object) -> str:
     """A name in a message: quoted, in one line, and not too long."""
 
-    text = str(name)
+    text = _as_text(name)
     return repr(text if len(text) <= _MAX_SHOWN else text[: _MAX_SHOWN - 3] + "...")
 
 
 def _segment(name: object) -> str:
     """A name in a path. A request can have any text in one, so a strange one is quoted."""
 
-    text = str(name)
+    text = _as_text(name)
     plain = text.isprintable() and " " not in text and 0 < len(text) <= _MAX_SHOWN
     return text if plain else _shown(text)
 
@@ -151,16 +149,14 @@ def _did_you_mean(close: str | None) -> str:
 def _type_of(value: object) -> str | None:
     """The type a value in a request has for the policies.
 
-    ``None`` for a value of any other type, for NaN, and for an enum member or
-    another subclass of ``str``, which never equals text.
+    ``None`` for a value of any other type, and for NaN.
     """
 
-    kind = type(value)
-    if kind is str:
+    if isinstance(value, str):
         return _STRING
     if value is None:
         return _NULL
-    if kind is bool:
+    if isinstance(value, bool):
         return _BOOLEAN
     if isinstance(value, int):
         return _INTEGER
@@ -195,16 +191,13 @@ def _in_words(types: Iterable[str]) -> str:
 
 def _mistyped(path: str, value: object, types: frozenset[str]) -> str:
     kind = _type_of(value)
-    advice = ""
     if kind is not None:
         actual = _TYPES[kind][0]
     elif isinstance(value, float | Decimal):
         actual = "NaN"
     else:
         actual = f"a value of the type {type(value).__name__}"
-        if isinstance(value, str):
-            advice = " It is a subclass of str, which never equals text: pass its value."
-    return f"{path} is {actual}, not {_in_words(types)}.{advice}"
+    return f"{path} is {actual}, not {_in_words(types)}."
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,7 +402,7 @@ class _Attributes:
                 return
             if name not in self.declared:
                 where = f"{path}.{_segment(name)}"
-                close = _suggestion(str(name), self.declared) if check.suggest else None
+                close = _suggestion(_as_text(name), self.declared) if check.suggest else None
                 check.add(
                     where,
                     "unknown",
@@ -492,16 +485,14 @@ class _Reader:
         if not isinstance(value, Mapping):
             raise RequestSchemaError(f"{where} must be an object.")
         self.count(len(value), where)
-        for name in value:
-            self.name(name, where)
-        return cast("Mapping[str, object]", value)
+        return {self.name(name, where): held for name, held in value.items()}
 
     def name(self, name: object, where: str) -> str:
-        if type(name) is not str or not name or len(name) > _MAX_NAME:
+        if not isinstance(name, str) or not name or len(name) > _MAX_NAME:
             raise RequestSchemaError(
                 f"{where}: a name must be text of 1 to {_MAX_NAME} characters."
             )
-        return name
+        return _plain_text(name)
 
     def boolean(self, document: Mapping[str, object], name: str, where: str) -> bool:
         value = document.get(name, False)
@@ -607,7 +598,7 @@ class _Reader:
                 )
         if len(set(map(_exact_key, value))) != len(value):
             raise RequestSchemaError(f"{where}.enum has a value twice.")
-        return tuple(value)
+        return tuple(_plain_text(item) if isinstance(item, str) else item for item in value)
 
     def action(self, value: object, where: str, kinds: Collection[str] | None) -> _Action:
         document = self.fields(value, where, ("resource", "attributes", "open", "description"))
@@ -851,20 +842,6 @@ class RequestSchema:
 
         subject, resource = request.subject, request.resource
         kind = None if resource is None else resource.kind
-        identifier = None if resource is None else resource.identifier
-        # A request takes any subclass of str for these, and a comparison finds
-        # it different from the same text.
-        names = (request.action, subject.identifier, kind, identifier, *subject.roles)
-        if not _TEXT_OR_NONE.issuperset(map(type, names)):
-            for path, name in (
-                ("action", request.action),
-                ("subject.id", subject.identifier),
-                ("subject.roles[]", next((r for r in subject.roles if type(r) is not str), None)),
-                ("resource.kind", kind),
-                ("resource.id", identifier),
-            ):
-                if name is not None and type(name) is not str:
-                    check.add(path, "type", _mistyped(path, name, _PLAIN_TEXT))
         action = None
         if self._actions is not None:
             action = self._actions.get(request.action)

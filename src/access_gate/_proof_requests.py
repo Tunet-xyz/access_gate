@@ -76,9 +76,6 @@ SMALL_LISTS_ASSUMED: Final = (
     "Lists hold text, numbers, booleans or null, and take no more than "
     f"{MAX_FALLBACK_COMPARISONS:,} comparisons to compare with one another."
 )
-PLAIN_TEXT_ASSUMED: Final = (
-    "Text is plain text, and not a member of a text enum or of another subclass of str."
-)
 
 #: Among the values to try for an attribute: a list, whose items are chosen later.
 _LIST: Final = object()
@@ -1030,15 +1027,6 @@ class _Requests:
             safe = item.values is not None or (item.types is not None and item.types <= _SAFE_ITEMS)
             if len(reading) > 1 and not safe and any(question.bulk for question in reading):
                 world.assumptions.setdefault(SMALL_LISTS_ASSUMED)
-        for ref, declared in can.items():
-            reading = [question for question in questions if ref in question.refs]
-            if (
-                ref != _AUTHENTICATED
-                and (self.schema is _NO_SCHEMA or declared.types is None)
-                and any(question.loose for question in reading)
-                and not all(question.loose for question in reading)
-            ):
-                world.assumptions.setdefault(PLAIN_TEXT_ASSUMED)
 
     def _tie(self) -> None:
         """Find the attributes that cannot hold their values whatever the others are.

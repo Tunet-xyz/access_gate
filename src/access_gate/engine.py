@@ -13,7 +13,15 @@ from .exceptions import AuthorizationDenied
 from .protocols import AuditSink, DecisionStrategy, Policy
 from .strategies import DenyOverrides
 from .trace import DecisionTrace, PolicyStep, StepOutcome
-from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
+from .types import (
+    AuthorizationRequest,
+    Decision,
+    Effect,
+    Resource,
+    Subject,
+    _as_text,
+    _plain_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -88,7 +96,7 @@ class AuthorizationEngine:
             name = getattr(policy, "name", None)
             if not isinstance(name, str) or not name:
                 raise TypeError("Every policy must have a non-empty string name.")
-            policy_names.append(name)
+            policy_names.append(_plain_text(name))
         if len(set(policy_names)) != len(policy_names):
             raise ValueError("Policy names must be unique within an authorization engine.")
         global_policies: list[tuple[int, Policy]] = []
@@ -145,7 +153,7 @@ class AuthorizationEngine:
         decision = self._evaluate(request, evaluated)
         steps = tuple(
             evaluated.get(name) or PolicyStep(name, StepOutcome.NOT_APPLICABLE)
-            for name in (str(policy.name) for policy in self._policies)
+            for name in (_plain_text(policy.name) for policy in self._policies)
         )
         return DecisionTrace(request, decision, steps)
 
@@ -164,8 +172,9 @@ class AuthorizationEngine:
                 if self._policy_error_mode is ErrorMode.RAISE:
                     raise
                 if steps is not None:
-                    steps[policy.name] = PolicyStep(
-                        policy.name,
+                    name = _plain_text(policy.name)
+                    steps[name] = PolicyStep(
+                        name,
                         StepOutcome.ERROR,
                         "A policy failed during evaluation."
                         if self._policy_error_mode is ErrorMode.DENY
@@ -181,16 +190,17 @@ class AuthorizationEngine:
                         )
                     )
                 else:
-                    ignored.append(str(getattr(policy, "name", type(policy).__name__)))
+                    ignored.append(_as_text(getattr(policy, "name", type(policy).__name__)))
                 continue
             if steps is not None:
-                steps[policy.name] = (
-                    PolicyStep(policy.name, StepOutcome.ABSTAIN)
+                name = _plain_text(policy.name)
+                steps[name] = (
+                    PolicyStep(name, StepOutcome.ABSTAIN)
                     if decision is None
                     else PolicyStep(
-                        policy.name,
+                        name,
                         StepOutcome.ALLOW if decision.effect is Effect.ALLOW else StepOutcome.DENY,
-                        decision.reason,
+                        _plain_text(decision.reason),
                     )
                 )
             if decision is not None:

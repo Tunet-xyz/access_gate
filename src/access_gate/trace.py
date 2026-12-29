@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from .types import AuthorizationRequest, Decision
+from .types import AuthorizationRequest, Decision, _plain_text
 
 
 class StepOutcome(str, Enum):
@@ -66,10 +66,11 @@ class DecisionTrace:
     def describe(self) -> str:
         """A multi-line, human-readable account. It holds reasons, never attributes."""
 
-        effect = "ALLOW" if self.decision.allowed else "DENY"
+        decision = self.decision
+        effect = "ALLOW" if decision.allowed else "DENY"
         lines = [
-            f"{effect} {self.request.action}: {self.decision.reason}"
-            + (f" [{self.decision.policy}]" if self.decision.policy else "")
+            f"{effect} {_plain_text(self.request.action)}: {_plain_text(decision.reason)}"
+            + (f" [{_plain_text(decision.policy)}]" if decision.policy else "")
         ]
         for step in self.steps:
             detail = step.error_type if step.outcome is StepOutcome.ERROR else step.reason

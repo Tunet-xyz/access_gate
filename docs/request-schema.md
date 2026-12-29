@@ -205,9 +205,20 @@ it never equals `subject.id`.
 **Dates.** A policy can order numbers only. Pass a time as epoch seconds and
 declare `integer`.
 
-**Text enums.** A member of a `str` enum equals its text in Python, but
-AccessGate compares exact types and finds the two different. Pass
-`document.status.value`. The schema reports such a value as not being text.
+**Text enums.** A member of one is [its text](abac.md#text-enums), so it
+conforms to `string` and to an `enum` with that text. A schema that is made in
+Python can take the names and values from the application, and
+`schema.to_dict()` is the document for a file:
+
+```python
+schema = RequestSchema(
+    {
+        "schema_version": "access_gate.request_schema.v1",
+        "subject": {"roles": [*Role]},
+        "resources": {"document": {"attributes": {"status": {"enum": [*Status]}}}},
+    }
+)
+```
 
 **The time.** For [`time_facts()`](abac.md) in the context:
 

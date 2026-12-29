@@ -225,10 +225,6 @@ What a proof takes for granted about the requests is in `assumptions`:
   values can fail to evaluate in ways no small request shows.
 - Where several policies ask about the same lists, these are not so large, or
   made so as to be slow to compare, that comparing them is given up.
-- Where a `RolePolicy`, an `OwnerPolicy` or a `TenantBoundaryPolicy` reads the
-  same attribute as a condition: text is plain text, and not a member of a
-  text enum. Such a member is text to these policies and equal to no text in a
-  condition.
 
 A [request schema](#with-a-request-schema) that declares the attributes makes
 most of these unnecessary.

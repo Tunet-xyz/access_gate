@@ -726,11 +726,6 @@ def test_an_empty_list_is_reported_with_and_without_a_schema() -> None:
             "condition.right",
             "resource.attributes.owner_id is text, which never equals a value of the type bytes.",
         ),
-        (
-            R("owner_id").equals(Effect.DENY),
-            "condition.right",
-            "resource.attributes.owner_id is text, which never equals a value of the type Effect.",
-        ),
     ],
 )
 def test_a_comparison_that_the_types_rule_out(
@@ -940,12 +935,20 @@ def test_a_subclass_or_another_policy_is_not_judged() -> None:
         pass
 
     class Odd:
-        actions = "document.raed"  # Not what the engine reads.
+        name = "odd"
+
+        def __init__(self, actions: object) -> None:
+            self.actions = actions
 
         def evaluate(self, request: AuthorizationRequest) -> None:
             return None
 
-    assert found(Mine({"admn"}, actions=READ), Odd()) == []
+    wrong = "document.raed"
+    assert found(Mine({"admn"}, actions=READ)) == []
+    assert [item.code for item in found(Odd(frozenset({wrong})))] == ["undeclared-action"]
+    # The engine reads nothing else as actions, and asks such a policy about every one.
+    for actions in (wrong, [wrong], frozenset({wrong, 3}), frozenset({wrong, ""}), None):
+        assert found(Odd(actions)) == [], actions
 
 
 # --- the schema of the engine ---------------------------------------------------------------

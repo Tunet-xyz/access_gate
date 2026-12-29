@@ -871,11 +871,17 @@ def test_a_resource_independent_policy_with_an_invalid_result_follows_the_error_
         assert engine.authorize(ALICE, READ, DOCUMENTS[0]).allowed is expected
 
 
-def test_a_tenant_that_is_a_string_subclass_is_refused_not_guessed() -> None:
+def test_a_tenant_that_is_a_string_subclass_is_its_text() -> None:
     class Tagged(str):
-        pass
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = str.__hash__
 
     engine = AuthorizationEngine([TenantBoundaryPolicy(), AuthenticatedPolicy()])
+    subject = Subject("7", attributes={"tenant_id": Tagged("acme")})
 
-    with pytest.raises(FilterNotSupported, match="not a plain string"):
-        engine.resource_filter(Subject("7", attributes={"tenant_id": Tagged("acme")}), READ, SCHEMA)
+    rows = agrees(engine, subject)
+
+    assert rows.describe() == "tenant_id eq ?"
+    assert isinstance(rows.predicate, FieldTest) and type(rows.predicate.value) is str

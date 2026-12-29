@@ -57,7 +57,7 @@ from .request_schema import (
     _walk,
 )
 from .strategies import DenyOverrides
-from .types import AuthorizationRequest, Decision, Effect, Subject
+from .types import AuthorizationRequest, Decision, Effect, Subject, _as_text
 
 _Ref = tuple[AttributeSource, str]
 
@@ -443,7 +443,6 @@ class _Question:
         "follow",
         "index",
         "lists",
-        "loose",
         "ordered",
         "refs",
         "textual",
@@ -461,7 +460,6 @@ class _Question:
         follow: Callable[[Mapping[_Ref, object]], _Follower] | None = None,
         bulk: bool = False,
         compared: tuple[_Ref, _Ref] | None = None,
-        loose: bool = False,
         textual: bool = False,
     ) -> None:
         self.index = -1
@@ -481,8 +479,6 @@ class _Question:
         self.bulk = bulk
         #: Two attributes that it compares with each other.
         self.compared = compared
-        #: Whether a subclass of ``str`` is text to it. It is not to a comparison.
-        self.loose = loose
         #: Whether it takes nothing but text, even of values that are equal.
         self.textual = textual
 
@@ -862,7 +858,7 @@ class _World:
 
     def _policy(self, policy: object) -> _Rule | None:
         kind = type(policy)
-        name = str(getattr(policy, "name", kind.__name__))
+        name = _as_text(getattr(policy, "name", kind.__name__))
         where = f"Policy {name!r}"
         if kind is RequestSchemaPolicy:
             checking = cast(RequestSchemaPolicy, policy)
@@ -932,7 +928,7 @@ class _World:
             refs.append(_AUTHENTICATED)
         return self._decides(
             policy,
-            _Question(refs, _effect_of(policy), constants=("",), loose=True, textual=True),
+            _Question(refs, _effect_of(policy), constants=("",), textual=True),
         )
 
     def _role_policy(self, policy: RolePolicy) -> _Rule:
@@ -959,7 +955,6 @@ class _World:
                 distinct=True,
                 lists=[_ROLES],
                 follow=lambda chosen: follow,
-                loose=True,
             ),
         )
 

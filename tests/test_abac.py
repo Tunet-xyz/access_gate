@@ -333,6 +333,10 @@ class _Role(str, Enum):
     ADMIN = "admin"
 
 
+class _Plain(Enum):
+    ADMIN = "admin"
+
+
 @pytest.mark.parametrize(
     ("operator", "left", "right", "expected"),
     [
@@ -342,11 +346,13 @@ class _Role(str, Enum):
         ("eq", {"n": [1, {"mfa": True}]}, {"n": [1.0, {"mfa": True}]}, ConditionState.MATCH),
         ("in", [True], [[1], [2]], ConditionState.NO_MATCH),
         ("subset_of", [[True]], [[1]], ConditionState.NO_MATCH),
-        ("eq", _Role.ADMIN, "admin", ConditionState.NO_MATCH),
-        ("in", _Role.ADMIN, ["admin"], ConditionState.NO_MATCH),
-        ("intersects", [_Role.ADMIN], ["admin"], ConditionState.NO_MATCH),
-        ("intersects", [_Role.ADMIN, ["x"]], ["admin"], ConditionState.NO_MATCH),
-        ("intersects", [_Role.ADMIN], [_Role.ADMIN], ConditionState.MATCH),
+        # A member of a text enum is its text; tests/test_text_enums.py has more.
+        ("eq", _Role.ADMIN, "admin", ConditionState.MATCH),
+        ("in", _Role.ADMIN, ["admin"], ConditionState.MATCH),
+        ("intersects", [_Role.ADMIN, ["x"]], ["admin"], ConditionState.MATCH),
+        ("eq", _Plain.ADMIN, "admin", ConditionState.NO_MATCH),
+        ("intersects", [_Plain.ADMIN], ["admin"], ConditionState.NO_MATCH),
+        ("intersects", [_Plain.ADMIN], [_Plain.ADMIN], ConditionState.MATCH),
     ],
 )
 def test_exact_equality_applies_inside_containers_and_to_every_operator(

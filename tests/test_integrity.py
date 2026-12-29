@@ -642,11 +642,30 @@ class _Role(str, Enum):
     ADMIN = "admin"
 
 
+@dataclass(frozen=True)
+class _MemberOperand:
+    """An operand of the application's own, which may tell a member from its text."""
+
+    value: object
+
+    def resolve(self, request: object) -> object:
+        return self.value
+
+    def to_dict(self) -> dict[str, object]:
+        return {"value": self.value}
+
+    @property
+    def label(self) -> str:
+        return "member"
+
+
 def test_literals_that_json_would_retype_cannot_be_identified_or_dumped() -> None:
+    role = ContextAttribute("role")
     for condition in (
-        ContextAttribute("role").is_in([_Role.ADMIN]),
         ContextAttribute("labels").equals({1: "x"}),
-        ContextAttribute("grants").equals({_Role.ADMIN: True}),
+        role.equals(_MemberOperand(_Role.ADMIN)),
+        role.is_in(_MemberOperand([_Role.ADMIN])),
+        role.equals(_MemberOperand({_Role.ADMIN: True})),
     ):
         lossy = AttributePolicy(condition, name="lossy")
         with pytest.raises(PolicyIntegrityError, match="canonically serializable"):
@@ -656,13 +675,11 @@ def test_literals_that_json_would_retype_cannot_be_identified_or_dumped() -> Non
         with pytest.raises(PolicySchemaError, match="not JSON serializable"):
             dumps_policy(lossy)
 
-    targets = AttributePolicy(
-        ContextAttribute("role").equals("admin"),
-        actions=[_Role.ADMIN],
-        name="enum_targets",
-    )
-    restored = loads_policy(dumps_policy(targets))
-    assert policy_fingerprint(restored) == policy_fingerprint(targets)
+    # A literal and a name are stored as their text.
+    for member in (_Role.ADMIN, [_Role.ADMIN], {_Role.ADMIN: True}):
+        written = AttributePolicy(role.equals(member), actions=[_Role.ADMIN], name="enum")
+        restored = loads_policy(dumps_policy(written))
+        assert policy_fingerprint(restored) == policy_fingerprint(written)
 
 
 def test_unencodable_policy_text_is_an_integrity_error_before_verification() -> None:
