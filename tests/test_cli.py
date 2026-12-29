@@ -1477,7 +1477,7 @@ def test_prove_prints_the_request_that_breaks_an_invariant_and_exits_with_one(
 
 def test_prove_fails_for_what_it_cannot_prove_unless_told_otherwise(tmp_path: Path) -> None:
     groups = AttributePolicy(
-        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").contains("staff"),
+        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").equals(["staff"]),
         actions={"document.read"},
         name="staff read",
     )
@@ -1488,13 +1488,13 @@ def test_prove_fails_for_what_it_cannot_prove_unless_told_otherwise(tmp_path: Pa
     unknown = run("prove", *arguments)
     assert unknown.status == 1
     assert "'reading needs a group': unknown: no request that breaks it was found" in unknown.out
-    assert "reads subject.attributes.groups as a collection." in unknown.out
+    assert "compares subject.attributes.groups with a value that is not a single" in unknown.out
     assert run("prove", "--allow-unknown", *arguments).status == 0
 
     only_admins = invariants_file(tmp_path, ONLY_ADMINS)
     policies = set_file(tmp_path, ADMINS, WALL)
     small = run("prove", "--max-requests", "3", "--invariants", only_admins, policies)
-    assert small.status == 1 and "more than the limit of 3" in small.out
+    assert small.status == 1 and "than max_requests allows, which is 3" in small.out
 
 
 def test_prove_says_when_an_invariant_applies_to_nothing(tmp_path: Path) -> None:

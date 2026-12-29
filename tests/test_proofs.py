@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from itertools import combinations
 
 import pytest
 
@@ -15,6 +16,7 @@ from access_gate import (
     Resource,
     Subject,
 )
+from access_gate._proof_requests import _between, _gaps
 from access_gate.abac import (
     AllOf,
     AnyOf,
@@ -40,6 +42,7 @@ from access_gate.policies import (
     MissEffect,
     OwnerPolicy,
     RolePolicy,
+    SessionAssurancePolicy,
     TenantBoundaryPolicy,
 )
 from access_gate.proofs import (
@@ -50,14 +53,11 @@ from access_gate.proofs import (
     Invariant,
     InvariantError,
     ProofResult,
-    _gaps,
     _plain,
-    _strictly_between,
     compare_exactly,
     invariants_from_dict,
     prove,
 )
-from access_gate.roles import RoleHierarchy
 
 S, R, A, C = (
     AttributeSource.SUBJECT,
@@ -240,20 +240,24 @@ def test_an_absent_attribute_does_not_meet_a_comparison_and_must_be_named() -> N
 
 
 def test_numbers_are_tried_at_below_between_and_above_every_bound() -> None:
-    assert _gaps([]) == []
+    assert _gaps([]) == [0] and _gaps([], 3) == [0, 1, 2]
     assert _gaps([10]) == [0, 11]
-    assert _gaps([0, 1]) == [-1, 0.5, 2] or _gaps([0, 1])[1] not in (0, 1)
-    low, between, high = _gaps([0, 1])
-    assert low < 0 < between < 1 < high
+    assert _gaps([0, 1]) == [-1, 0.5, 2]
     # Nothing lies between neighbouring floats, below minus infinity or above infinity.
-    assert _strictly_between(1.0, math.nextafter(1.0, 2.0)) is None
-    assert _strictly_between(None, -math.inf) is None and _strictly_between(math.inf, None) is None
-    assert _strictly_between(-math.inf, 5) < 5  # type: ignore[operator]
+    assert _between(1.0, math.nextafter(1.0, 2.0), 1) == []
+    assert _between(None, -math.inf, 1) == _between(math.inf, None, 1) == []
+    assert _between(-math.inf, 5, 1) == [0] and _between(-math.inf, -5, 2) == [-7, -6]
+    assert _between(5, math.inf, 2) == [6, 7]
     # Integers no float can hold are still told apart.
     huge = 10**400
-    assert _strictly_between(huge, huge + 2) == huge + 1
-    assert _strictly_between(huge, None) == huge + 1
-    assert _strictly_between(2**53, 2**53 + 1) is None
+    assert _between(huge, huge + 2, 1) == [huge + 1]
+    assert _between(huge, None, 2) == [huge + 1, huge + 2]
+    assert _between(huge, huge + 1, 1) == [] and _between(2**53, 2**53 + 1, 1) == []
+    # As many as there are, where these are fewer than are asked for.
+    near = [math.nextafter(1.0, 2.0)]
+    near.append(math.nextafter(near[0], 2.0))
+    assert _between(1.0, math.nextafter(near[1], 2.0), 5) == near
+    assert _between(2**53, 2**53 + 3, 5) == [2**53 + 1, 2**53 + 2]
 
     banded = engine(
         AttributePolicy(
@@ -467,31 +471,25 @@ def _unknown_cases() -> list[tuple[str, AuthorizationEngine, str]]:
         ),
         ("another strategy", engine(ok, strategy=_Strategy()), "_Strategy"),  # type: ignore[arg-type]
         ("an engine subclass", _Engine([ok]), "_Engine"),
-        (
-            "a role hierarchy",
-            engine(RolePolicy(["admin"], hierarchy=RoleHierarchy({"root": ["admin"]}), name="r")),
-            "role hierarchy",
-        ),
-        ("an owner policy", engine(OwnerPolicy()), "OwnerPolicy"),
-        ("a tenant policy", engine(TenantBoundaryPolicy()), "TenantBoundaryPolicy"),
         # A name with a dot in it, which is no path for a condition.
-        ("an owner.id", engine(OwnerPolicy(owner_attribute="owner.id")), "OwnerPolicy"),
+        ("an owner.id", engine(OwnerPolicy(owner_attribute="owner.id")), "a dot in its name"),
         (
             "an org.id",
             engine(TenantBoundaryPolicy(subject_attribute="org.id")),
-            "TenantBoundaryPolicy",
+            "a dot in its name",
         ),
         (
-            "a collection attribute",
-            engine(AttributePolicy(SubjectAttribute("groups").contains("staff"), name="g")),
-            "as a collection",
+            "a session under a.b",
+            engine(SessionAssurancePolicy(context_key="a.b")),
+            "a name with a dot in it",
         ),
         (
-            "membership in an attribute",
+            "a session that a condition reads",
             engine(
-                AttributePolicy(AttributeRef(S, "id").is_in(ResourceAttribute("editors")), name="m")
+                SessionAssurancePolicy(),
+                AttributePolicy(ContextAttribute("session_assurance").contains("x"), name="keys"),
             ),
-            "only eq and neq",
+            "compares the evidence of a session",
         ),
         (
             "an attribute inside another",
@@ -509,15 +507,6 @@ def _unknown_cases() -> list[tuple[str, AuthorizationEngine, str]]:
             "read as one value",
         ),
         (
-            "ordered and compared",
-            engine(
-                AttributePolicy(
-                    AllOf(AMOUNT.less_than(5), AMOUNT.equals(SubjectAttribute("limit"))), name="o"
-                )
-            ),
-            "ordered against a number",
-        ),
-        (
             "a list compared for equality",
             engine(AttributePolicy(STATUS.equals(["a", "b"]), name="l")),
             "not a single value",
@@ -525,16 +514,35 @@ def _unknown_cases() -> list[tuple[str, AuthorizationEngine, str]]:
         (
             "roles compared with an attribute",
             engine(AttributePolicy(ROLES.equals(ResourceAttribute("roles")), name="rr")),
-            "only eq and neq",
+            "taken as one value",
         ),
         (
-            "the action name compared with an attribute",
+            "roles looked for in an attribute",
+            engine(AttributePolicy(ROLES.is_in(ResourceAttribute("roles")), name="rr")),
+            "a list inside a list",
+        ),
+        (
+            "a list looked for in a list",
+            engine(AttributePolicy(SubjectAttribute("groups").contains(["a"]), name="g")),
+            "other than a single value",
+        ),
+        (
+            "a list of lists",
+            engine(AttributePolicy(SubjectAttribute("groups").intersects([["a"]]), name="g")),
+            "other than a list of values",
+        ),
+        (
+            "a list that is also one value",
             engine(
                 AttributePolicy(
-                    AttributeRef(A, "name").equals(ResourceAttribute("verb")), name="an"
+                    AllOf(
+                        SubjectAttribute("groups").contains("a"),
+                        SubjectAttribute("groups").equals(ResourceAttribute("groups")),
+                    ),
+                    name="g",
                 )
             ),
-            "only eq and neq",
+            "is also compared as one value",
         ),
     ]
 
@@ -566,17 +574,33 @@ def test_what_cannot_be_worked_out_for_every_request_is_never_proved(
 
 
 def test_a_counterexample_is_still_found_among_policies_that_are_not_analysed() -> None:
-    walled = engine(TenantBoundaryPolicy(), AuthenticatedPolicy())
-    result = one(
-        walled, Invariant("signed in is enough", expect="allow", when=AUTHENTICATED.equals(True))
-    )
-    assert result.status == VIOLATED and breaks(walled, result)
+    def fn(allows) -> AuthorizationEngine:  # type: ignore[no-untyped-def]
+        return engine(
+            FunctionPolicy(
+                "fn", lambda request: Decision.allow("fn", policy="fn") if allows(request) else None
+            )
+        )
 
-    owners = engine(OwnerPolicy(actions=["edit"]))
-    result = one(owners, Invariant("nobody edits", expect="deny", actions=["edit"]))
-    assert result.status == VIOLATED and breaks(owners, result)
-    request = result.counterexample
-    assert request.resource.attributes["owner_id"] == request.subject.identifier  # type: ignore[union-attr]
+    # The invariant alone cannot tell the two apart. The function does, and
+    # each value that something names is tried.
+    status = Invariant("a or b", expect="deny", when=STATUS.is_in(["a", "b"]))
+    for value in ("a", "b"):
+        picky = fn(lambda request, value=value: request.subject.attributes["status"] == value)
+        result = one(picky, status)
+        assert result.status == VIOLATED and breaks(picky, result)
+        assert result.counterexample.subject.attributes["status"] == value  # type: ignore[union-attr]
+
+    # So is every set of the roles that are named, and one that is not.
+    staff = Invariant("staff", expect="deny", when=ROLES.intersects(["admin", "editor"]))
+    for size in (1, 2, 3):
+        crowd = fn(lambda request, size=size: len(request.subject.roles) == size)
+        result = one(crowd, staff)
+        assert result.status == VIOLATED and breaks(crowd, result)
+
+    # What nothing but the function reads is not found, and that is not hidden.
+    hidden = fn(lambda request: "vip" in request.subject.attributes)
+    assert one(hidden, status).status == UNKNOWN
+    assert one(hidden, status, max_requests=1).status == UNKNOWN
 
 
 def test_a_policy_for_another_action_does_not_stand_in_the_way() -> None:
@@ -596,20 +620,33 @@ def test_a_policy_for_another_action_does_not_stand_in_the_way() -> None:
 
 
 def test_too_many_cases_is_unknown_and_a_counterexample_can_still_turn_up() -> None:
+    # Eight attributes that must all differ from each other.
+    names = [SubjectAttribute(f"a{index}") for index in range(8)]
     wide = engine(
         AttributePolicy(
-            AllOf(*(SubjectAttribute(f"a{index}").equals(index) for index in range(8))), name="wide"
+            AllOf(*(one.not_equals(other) for one, other in combinations(names, 2))), name="wide"
         )
     )
-    result = one(
-        wide,
-        Invariant("never", expect="deny", when=Not(SubjectAttribute("a0").equals(0))),
-        max_requests=500,
-    )
-    assert result.status == UNKNOWN and result.requests_checked == 500
-    assert "more than the limit of 500" in result.limits[-1]
+    never = Invariant("never", expect="deny", when=names[0].equals("x"))
+    result = one(wide, never, max_requests=40)
+    assert result.status == UNKNOWN and 0 < result.requests_checked <= 40
+    assert "more cases to look at than max_requests allows, which is 40" in result.limits[-1]
+    assert "subject.attributes.a0, subject.attributes.a1" in result.limits[-1]
     found = one(wide, Invariant("always", expect="allow"), max_requests=5)
-    assert found.status == VIOLATED
+    assert found.status == VIOLATED and breaks(wide, found)
+    # There are enough by default, and one of them is all different.
+    found = one(wide, never)
+    assert found.status == VIOLATED and breaks(wide, found)
+
+    # Attributes on their own do not multiply, however many there are.
+    long = engine(
+        AttributePolicy(
+            AllOf(*(SubjectAttribute(f"a{index}").equals(index) for index in range(40))),
+            name="long",
+        )
+    )
+    first = Not(SubjectAttribute("a0").equals(0))
+    assert one(long, Invariant("never", expect="deny", when=first), max_requests=500).proved
 
     for bad in (0, -1, True, 1.5, "10"):
         with pytest.raises(ValueError):
@@ -1044,7 +1081,6 @@ def test_operands_and_literals_that_are_not_analysed_are_never_proved() -> None:
         (Comparison(_Operand(), "eq", Literal("ok")), "operand of type _Operand"),  # type: ignore[arg-type]
         (Comparison(STATUS, "eq", _Operand()), "operand of type _Operand"),  # type: ignore[arg-type]
         (STATUS.is_in([["a"], "b"]), "other than a list of values"),
-        (STATUS.is_in({"a": 1}), "other than a list of values"),
     ]
     for condition, expected in cases:
         # A deny rule: nothing is allowed, so no request can break the invariant.
@@ -1064,17 +1100,20 @@ def test_operands_and_literals_that_are_not_analysed_are_never_proved() -> None:
 
 
 def test_a_condition_that_raises_for_one_request_is_asked_about_the_next() -> None:
-    class RaisesWithoutAStatus(_Raises):
+    class RaisesAtFirst(_Raises):
+        asked = 0
+
         def evaluate(self, request, operators):  # type: ignore[no-untyped-def]
-            if STATUS.exists().evaluate(request, operators).matched:
+            self.asked += 1
+            if self.asked > 2:
                 return STATUS.exists().evaluate(request, operators)
             return super().evaluate(request, operators)
 
     anyone = engine(AttributePolicy(STATUS.exists(), on_no_match=MissEffect.ABSTAIN, name="any"))
-    never = Invariant("never", expect="deny", when=RaisesWithoutAStatus())  # type: ignore[arg-type]
+    never = Invariant("never", expect="deny", when=RaisesAtFirst())  # type: ignore[arg-type]
     result = one(anyone, never)
 
-    assert result.status == VIOLATED and result.requests_checked > 1
+    assert result.status == VIOLATED and result.requests_checked > 2
 
 
 def test_role_names_are_found_at_any_depth_of_a_literal() -> None:
@@ -1182,10 +1221,12 @@ def test_a_policy_for_every_action_changes_every_action() -> None:
 
 
 def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> None:
-    def groups(name: str) -> AttributePolicy:
-        return AttributePolicy(
-            SubjectAttribute("groups").contains(name), actions=["read"], name="groups"
-        )
+    def groups(name: str) -> FunctionPolicy:
+        def member(request: AuthorizationRequest) -> Decision | None:
+            held = request.subject.attributes.get("groups", ())
+            return Decision.allow("a member", policy="groups") if name in held else None  # type: ignore[operator]
+
+        return FunctionPolicy("groups", member, actions=["read"])
 
     pay = AttributePolicy(AMOUNT.less_than(10), actions=["pay"], name="pay")
     comparison = compare_exactly(engine(groups("staff"), pay), engine(groups("crew"), pay))
@@ -1194,7 +1235,7 @@ def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> 
     # The two differ, for a subject in one group and not the other, and no
     # request that was tried shows it.
     assert (read.relation, read.exact) == ("equivalent", False)
-    assert "as a collection" in read.limits[0]
+    assert "is a FunctionPolicy" in read.limits[0]
     assert (paid.exact, other.exact) == (True, True)
     assert comparison.relation == "equivalent" and not comparison.exact
     assert comparison.unsettled == (read,)
@@ -1202,10 +1243,8 @@ def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> 
     # A difference that is found is real, and a second one may be hidden.
     wider = compare_exactly(engine(groups("staff")), engine(groups("staff"), AuthenticatedPolicy()))
     assert wider.relation == "wider" and not wider.exact
-    # For "read" the groups policy still denies whoever it did, as far as it
-    # was checked; for any other action only the new policy is asked.
     assert [(item.relation, item.exact) for item in wider.actions] == [
-        ("equivalent", False),
+        ("wider", False),
         ("wider", True),
     ]
     # What a proof takes for granted, a comparison does too, and only where it matters.
@@ -1228,7 +1267,7 @@ def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> 
 
     limited = compare_exactly(SHOP, SHOP, max_requests=3)
     assert limited.relation == "equivalent" and not limited.exact
-    assert any("more than the limit of 3" in limit for limit in limited.actions[0].limits)
+    assert any("max_requests allows, which is 3" in text for text in limited.actions[0].limits)
 
     for wrong in ((object(), SHOP), (SHOP, object())):
         with pytest.raises(TypeError):

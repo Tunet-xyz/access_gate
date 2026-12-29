@@ -188,15 +188,16 @@ same rules before a release is published, and treat this check as the last
 line. Publish the correction with a higher sequence.
 
 **Time.** The check runs in the thread that refreshes, once for each new
-release in each process. It takes about 30 microseconds a case: for four
-invariants, about 0.3 seconds with 12 policies, 1 second with 40, and 3 seconds
-with 160, where one of them reached the limit, on one server core. `accessgate prove` prints the number of cases,
-and `invariant_max_requests` (50,000) bounds them for each invariant: one that
-needs more is `unknown`. A document that was refused is not checked again until
-it changes or `refresh()` is called. Where a request must not wait that long,
-and in an application that decides on an event loop, set
-`refresh_interval=None` and refresh from a job of your own, for example with
-`await asyncio.to_thread(managed.refresh)`.
+release in each process. Four invariants take about 0.1 seconds with 13
+policies, 0.5 seconds with 43 and 2 seconds with 163, on one server core. One
+that is `unknown`, because the engine holds a Python policy for example, takes
+about two seconds of its own, and up to ten in a policy set with many
+attributes: `invariant_max_requests` (50,000) bounds the requests that are then
+decided to look for one that breaks the rule. A document that was refused is
+not checked again until it changes or `refresh()` is called. Where a request
+must not wait that long, and in an application that decides on an event loop,
+set `refresh_interval=None` and refresh from a job of your own, for example
+with `await asyncio.to_thread(managed.refresh)`.
 
 ## Triggering a refresh
 
@@ -396,7 +397,7 @@ source, the verifier or the factory are never logged.
 | `on_refresh` | `None` | Called with every `RefreshResult` |
 | `invariants` | None | Rules every release must keep for every request, as `Invariant` objects |
 | `allow_unknown_invariants` | `False` | Accept a release for which an invariant could not be proved |
-| `invariant_max_requests` | `50000` | The most cases to check for one invariant |
+| `invariant_max_requests` | `50000` | The most cases to look at for one invariant |
 
 ## What it does not do
 

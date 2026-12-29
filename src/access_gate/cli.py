@@ -1272,7 +1272,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_positive_integer,
         default=DEFAULT_MAX_REQUESTS,
         metavar="N",
-        help=f"the most cases to check for one invariant (default {DEFAULT_MAX_REQUESTS}); "
+        help=f"the most cases to look at for one invariant (default {DEFAULT_MAX_REQUESTS}); "
         "an invariant that needs more is unknown",
     )
     proving.add_argument(
@@ -1391,7 +1391,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_positive_integer,
         default=DEFAULT_MAX_REQUESTS,
         metavar="N",
-        help=f"the most cases to compare for one action (default {DEFAULT_MAX_REQUESTS})",
+        help=f"the most cases to look at for one action (default {DEFAULT_MAX_REQUESTS})",
     )
     diff.add_argument(
         "--allow-unknown",

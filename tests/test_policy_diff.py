@@ -324,7 +324,7 @@ def test_diff_says_what_its_answer_assumes(tmp_path: Path) -> None:
 
 def test_diff_does_not_pass_what_it_could_not_compare(tmp_path: Path) -> None:
     groups = AttributePolicy(
-        SubjectAttribute("groups").contains("staff"), actions={READ}, name="groups"
+        SubjectAttribute("groups").equals(["staff"]), actions={READ}, name="groups"
     )
     old = set_file(tmp_path, groups, name="old.json")
     new = set_file(tmp_path, groups, staff("finance", actions=(EXPORT,)), name="new.json")
@@ -342,7 +342,7 @@ def test_diff_does_not_pass_what_it_could_not_compare(tmp_path: Path) -> None:
     assert found.status == 1 and "Action 'report.export': wider." in found.out
 
     small = run("diff", "--old", new, "--new", new, "--max-requests", "2", "--fail-on", "changed")
-    assert small.status == 1 and "more than the limit of 2" in small.out
+    assert small.status == 1 and "than max_requests allows, which is 2" in small.out
 
 
 def test_diff_reports_unreadable_input_on_both_sides(

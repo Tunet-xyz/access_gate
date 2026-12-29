@@ -2057,7 +2057,8 @@ OWNERS_READ = Invariant(
     "a trusted device is never locked out", expect="allow", actions={READ}, when=TRUSTED
 )
 VIP_ANYWHERE = AnyOf(TRUSTED, SubjectAttribute("vip").equals(True))
-TAGGED = AllOf(TRUSTED, ContextAttribute("tags").contains(MARKER))
+# A list compared as one value is not worked out for every request.
+TAGGED = AllOf(TRUSTED, ContextAttribute("tags").equals([MARKER]))
 
 
 def ruled(sequence: int, condition: Any) -> str:

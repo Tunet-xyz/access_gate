@@ -627,7 +627,7 @@ def test_proving_invariants_answers_each_one_and_claims_nothing_it_cannot_show()
     admins = AttributePolicy(roles.contains("admin"), actions={"document.delete"}, name="admins")
     wall = AttributePolicy(tenants[0].not_equals(tenants[1]), match_effect=Effect.DENY, name="wall")
     groups = AttributePolicy(
-        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").contains("staff"),
+        AttributeRef(AttributeSource.SUBJECT, "attributes.groups").equals(["staff"]),
         actions={"document.read"},
         name="staff",
     )
@@ -667,7 +667,7 @@ def test_proving_invariants_answers_each_one_and_claims_nothing_it_cannot_show()
     assert content["results"][3]["vacuous"] is True
     text = result["content"][0]["text"]
     assert text.startswith("4 invariant(s) over 3 policy(ies): 2 proved, 1 violated, 1 unknown.")
-    assert "- readers: unknown" in text and "as a collection" in text
+    assert "- readers: unknown" in text and "a value that is not a single value" in text
     assert "- typo: proved (it applies to no request at all)" in text
 
 

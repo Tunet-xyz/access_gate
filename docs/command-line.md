@@ -94,7 +94,8 @@ unknown:
 
 ```console
 $ accessgate prove --invariants invariants.json policies/*.json
-'only admins delete': proved for every request (60 of 120 case(s) apply).
+'only admins delete': proved for every request (2 of 4 case(s) apply).
+  assuming: Attributes that are compared with each other, and the items of lists among them, are text, numbers, booleans or null.
 1 invariant(s) over 2 policy(ies): 1 proved, 0 violated, 0 unknown
 ```
 
@@ -208,7 +209,7 @@ A rewrite that decides the same is reported as equivalent, with no cases
 written. The comparison is of allow and deny, not of which policy decided.
 It rests on the same analysis as [`prove`](policy-proofs.md): where the
 policies hold something that is not worked out for every request (a custom
-operator, an attribute read as a collection), the action is reported
+operator, two lists compared as one value), the action is reported
 "as far as it was checked" with the reason, and never as equivalent for
 certain. A difference that is printed is always real. An `assuming:` line
 states what "alike" takes for granted, as it does for `prove`.

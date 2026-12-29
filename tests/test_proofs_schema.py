@@ -471,7 +471,13 @@ def test_two_attributes_that_are_both_true_or_false() -> None:
 
     alike = Invariant("i", expect="allow", when=managed.equals(expected))
     same = one(policies, alike, schema=schema)
-    assert same.proved and same.requests_applied == 2
+    # Both true and both false are allowed: one request stands for the two.
+    assert same.proved and same.requests_applied == 1
+    for value in (True, False):
+        both = AllOf(managed.equals(expected), managed.equals(value))
+        found = one(policies, Invariant("i", expect="deny", when=both), schema=schema)
+        assert found.status == VIOLATED
+        assert set(found.counterexample.context.values()) == {value}  # type: ignore[union-attr]
     differ = one(policies, Invariant("i", expect="allow"), schema=schema)
     assert differ.status == VIOLATED
     context = differ.counterexample.context  # type: ignore[union-attr]
@@ -572,7 +578,7 @@ def test_a_type_can_settle_what_a_proof_otherwise_assumes() -> None:
             }
         ),
     )
-    assert lists.status == UNKNOWN and "can be lists or objects" in lists.limits[0]
+    assert lists.status == UNKNOWN and "can hold lists or objects" in lists.limits[0]
 
 
 def test_whole_numbers_between_two_bounds() -> None:

@@ -46,14 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Invariant` names the decision every request must get whose action is in
   `actions` and for which `when` matches. Each is answered `proved`,
   `violated` with a real request that breaks it and the engine's decision
-  for it, or `unknown` when the policies hold something that is not worked
-  out for every request (a custom condition or operator, a Python policy
-  with logic of its own, an attribute read as a collection, another
-  strategy), which is never counted as proved. An invariant that applies to
-  no request is marked vacuous. The exit status is 1 for a violated or
-  unknown invariant; `--allow-unknown`, `--strict`, `--max-requests` and
-  `--json` adjust that. The MCP tool `prove_invariants` does the same for an
-  agent. See `docs/policy-proofs.md`.
+  for it, or `unknown`, which is never counted as proved. The policy classes
+  that come with AccessGate are worked out for every request, role
+  hierarchies and session policies included, and so are the built-in
+  operators, on single values and on lists. `unknown` is the answer when the
+  policies hold something else (a `FunctionPolicy` or a policy class of your
+  own, a custom condition or operator, a list compared as one value, another
+  strategy), or when there are more cases than `max_requests`. With
+  `trusted_session=True` an invariant applies only to requests whose session
+  the engine's session policies accept. An invariant that applies to no
+  request is marked vacuous. The exit status is 1 for a violated or unknown
+  invariant; `--allow-unknown`, `--strict`, `--max-requests` and `--json`
+  adjust that. The MCP tool `prove_invariants` does the same for an agent.
+  See `docs/policy-proofs.md`.
 - `ManagedPolicySet(invariants=...)`: rules stated in the application's code
   that every signed release must keep for every request. They are proved
   against the engine a release would produce, code policies included, before

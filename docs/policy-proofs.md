@@ -65,6 +65,25 @@ Two things to know when you write `when`:
   result's `vacuous` is then true, and the command says so. It usually means
   a typo in a path or an action name, or a `when` that contradicts itself.
 
+**With a session policy.** A
+[`SessionAssurancePolicy`](../README.md#sessionarmor-integration) denies whoever
+has no trusted session. So "admins can always export" is false for an engine
+that has one, whatever the other policies say. `trusted_session=True` makes an
+invariant apply only to requests whose session every session policy for the
+action accepts:
+
+```python
+Invariant(
+    "admins can always export",
+    expect="allow",
+    actions={"report.export"},
+    when=ROLES.contains("admin"),
+    trusted_session=True,
+)
+```
+
+State what is *denied* without it, so that it holds for every session.
+
 As a file, for the command and for a pipeline:
 
 ```json
@@ -90,19 +109,21 @@ As a file, for the command and for a pipeline:
 }
 ```
 
-`description` is for readers and is not read. `invariants_from_dict()` loads
-the document in Python; `Invariant.to_dict()` writes one entry.
+`description` is for readers and is not read, and an entry can have
+`"trusted_session": true`. `invariants_from_dict()` loads the document in
+Python; `Invariant.to_dict()` writes one entry.
 
 ## The command
 
 ```console
 $ accessgate prove --invariants invariants.json policies/*.json
-'only admins delete': proved for every request (60 of 120 case(s) apply).
+'only admins delete': proved for every request (2 of 4 case(s) apply).
+  assuming: Attributes that are compared with each other, and the items of lists among them, are text, numbers, booleans or null.
 'admins always delete': VIOLATED by this request:
 {
   "action": "document.delete",
   "resource": null,
-  "subject": {"attributes": {}, "authenticated": true, "identifier": "other-4", "roles": ["admin"]},
+  "subject": {"attributes": {}, "authenticated": true, "identifier": "other-5", "roles": ["admin"]},
   ...
 }
   decided deny by 'tenant wall'; the invariant expects allow.
@@ -116,70 +137,80 @@ unknown, so the command is a CI check as it stands.
 | Option | Meaning |
 | --- | --- |
 | `--invariants FILE` | The invariants document. Required |
-| `--max-requests N` | The most cases to check for one invariant (default 50,000). An invariant that needs more is `unknown` |
+| `--max-requests N` | The most cases to look at for one invariant (default 50,000). An invariant that needs more is `unknown` |
 | `--allow-unknown` | Do not fail for an invariant that is `unknown` |
 | `--strict` | Also fail for an invariant that is proved only because it applies to no request |
 | `--request-schema FILE` | Look only at requests that conform to this [schema](#with-a-request-schema) |
 | `--json` | Print the report as JSON, with every counterexample |
 
 Values named `other-1`, `other-2` and so on in a counterexample stand for
-"some value the policies do not mention".
+"some value the policies do not mention". It holds nothing that it could do
+without: the admin above is refused because the request names no tenant.
 
 ## How it works, and what "proved" rests on
 
 The policies carry no expression language, so a decision can depend on a
-request only through the comparisons the policies make. For each attribute a
-comparison reads, the values it can hold fall into a small number of cases:
+request only through what the policies ask of it: is this attribute equal to
+that one, is this role among the subject's, is the session trusted. Requests
+with the same answers are decided alike, so one of them stands for all.
+
+Which answers there can be together is worked out one attribute after the
+other. Each is given the values that a policy can tell apart:
 
 - each constant the attribute is compared with;
-- for an attribute ordered against numbers, a number below the lowest bound,
-  between each neighbouring pair of bounds and above the highest, where such
-  a number exists;
-- some other value, and as many different other values as there are
-  attributes compared with each other;
-- `null`;
-- a value no comparison can evaluate (a NaN);
-- absent;
+- in a comparison of numbers, one below, between each neighbouring pair of and
+  above the constants, where such a number exists;
+- some other value, and as many different other values as there are attributes
+  that can share them;
+- `null`, a value no comparison can evaluate (a NaN), and nothing at all;
+- for a list and for the subject's roles, every selection of the items that a
+  policy can tell apart;
+- for the evidence of a session, one that every session policy accepts, one
+  that none accepts and, to compare two policy sets, those that one of them
+  only just accepts.
 
-and for the subject's roles, every combination of the role names the
-policies mention, with and without one more role. One request is built for
-every combination, for each action the policies name and for one action none
-of them names, and for a request with and without a resource. The engine
-then decides each of them. Nothing is modelled: a counterexample is a
-request the real engine really decides that way.
+What can no longer make a difference is dropped on the way: once a policy
+denies, nobody looks at what the others would say. What is left is one request
+for each outcome there can be, and the engine decides each of these. Nothing is
+modelled: a counterexample is a request the real engine really decides that
+way. Should the engine decide one of them differently than was worked out, the
+answer is `unknown`.
 
-`proved` additionally needs every request there could be to behave like one
-of the requests that were built. That is true when everything in the policy
-set, and in the invariant's `when`, is one of these:
+`proved` additionally needs every request there could be to have one of these
+outcomes. That is true when everything in the policy set, and in the
+invariant's `when`, is one of these:
 
-| Analysed | |
+| Worked out for every request | |
 | --- | --- |
 | `AttributePolicy` with `all_of`, `any_of`, `not` | Any nesting, any `match_effect`, `on_no_match` and `on_indeterminate` |
 | `exists`, `not_exists` | On any attribute |
 | `eq`, `neq` | An attribute with a text, number, boolean or null constant, or two attributes with each other |
-| `in`, `not_in` | An attribute in a constant list of such values |
-| `gt`, `gte`, `lt`, `lte` | An attribute against a number |
-| Any built-in operator on `subject.roles` | Against a constant |
-| `RolePolicy` | Without a hierarchy |
-| `AuthenticatedPolicy` | |
+| `gt`, `gte`, `lt`, `lte` | An attribute with a number, or two attributes with each other |
+| `in`, `not_in`, `contains`, `not_contains` | An attribute in a list of such constants, a constant in a list the request holds, or one attribute in another |
+| `intersects`, `subset_of`, `superset_of` | A list the request holds with a list of such constants, or two lists it holds with each other |
+| Any built-in operator on `subject.roles` | With a constant. The list operators also with another list |
+| `RolePolicy` | With and without a hierarchy |
+| `AuthenticatedPolicy`, `OwnerPolicy`, `TenantBoundaryPolicy` | |
+| `SessionAssurancePolicy` | With any options, for any evidence |
 | `RequestSchemaPolicy` | |
 | The engine | An `AuthorizationEngine` with the default deny-overrides strategy |
 
 Anything else makes the answer `unknown`, with the reason in `limits`:
 
+- `FunctionPolicy` and any policy class of your own;
 - a custom condition or a custom operator;
-- `FunctionPolicy`, `OwnerPolicy`, `TenantBoundaryPolicy`,
-  `SessionAssurancePolicy`, a `RolePolicy` with a hierarchy, and any policy
-  class of your own;
-- an attribute read as a collection (`contains`, `intersects`, `subset_of`,
-  `superset_of` on anything but the subject's roles), and membership of one
-  attribute in another;
-- two attributes compared with anything but `eq` and `neq`;
+- another decision strategy, or an engine subclass;
+- lists or objects that are compared as one value: `eq` with a list, a list
+  that is looked for in another list, or an attribute that one policy reads as
+  a list and another one compares with an attribute;
+- more than four lists that are compared with each other;
 - an attribute that lies inside another one that is also read
   (`context.device` and `context.device.id`);
-- an attribute that is ordered against a number and also compared with
-  another attribute;
-- another decision strategy, or an engine subclass;
+- a condition that compares the evidence of a session with an attribute or
+  reads it as a list;
+- an owner or tenant attribute, or a name for the evidence, with a dot in it;
+- session policies that no session can satisfy together, or whose clocks show
+  different times;
 - more cases than `max_requests`.
 
 A policy that only applies to actions the invariant does not cover is left
@@ -187,10 +218,40 @@ out, so one such policy elsewhere in the set does not make every answer
 unknown. Counterexamples are still looked for among policies that are not
 analysed, and one that is found is as real as any other.
 
-When two attributes are compared with each other, a proof assumes they hold
-text, numbers, booleans or null, and says so in `assumptions`: equality
-between two large nested values can fail to evaluate in ways no small
-request shows.
+What a proof takes for granted about the requests is in `assumptions`:
+
+- Attributes that are compared with each other, and the items of lists among
+  them, are text, numbers, booleans or null. Equality between two large nested
+  values can fail to evaluate in ways no small request shows.
+- Where several policies ask about the same lists, these are not so large, or
+  made so as to be slow to compare, that comparing them is given up.
+- Where a `RolePolicy`, an `OwnerPolicy` or a `TenantBoundaryPolicy` reads the
+  same attribute as a condition: text is plain text, and not a member of a
+  text enum. Such a member is text to these policies and equal to no text in a
+  condition.
+
+A [request schema](#with-a-request-schema) that declares the attributes makes
+most of these unnecessary.
+
+### The number of cases
+
+It depends on how much of the policy set hangs together, not on its size. Of
+300 policies for one action, each with a condition of its own, a proof takes
+about a tenth of a second. In an application with 300 actions, 50 resource
+kinds and 250 policies, a rule about every action takes one to two.
+
+What multiplies are attributes that are all compared with each other. A policy
+that asks of six attributes whether each is equal to another one of them has
+about 700 cases, with eight attributes about 10,000, and with nine more than
+the default limit. The reason in `limits` then names the attributes. A larger
+`max_requests` helps with one or two more of them. The limit is for one
+invariant, all its actions together, so naming the `actions` it is about helps
+too.
+
+An answer that cannot be `proved` takes longer than one that is: as many more
+requests as `max_requests` allows are then decided to look for one that breaks
+the rule. That takes about two seconds with the default limit, and up to ten
+with many attributes.
 
 ## With a request schema
 
@@ -202,7 +263,7 @@ to it are looked at:
 
 ```console
 $ accessgate prove --invariants invariants.json --request-schema requests.schema.json policies.json
-'held documents stay as they are': proved for every request (4 of 8 case(s) apply).
+'held documents stay as they are': proved for every request (1 of 2 case(s) apply).
   assuming: Requests that do not conform to the request schema are left out: a RequestSchemaPolicy in the engine denies them.
 1 invariant(s) over 2 policy(ies): 1 proved, 0 violated, 0 unknown
 ```
@@ -277,6 +338,10 @@ in use keeps serving. See
   any function a `FunctionPolicy` wraps, many times with made-up requests.
   It audits nothing and uses no audit sink, but a policy with side effects
   of its own has them.
+- **Time that passes.** The clocks of the session policies stand still while a
+  proof runs, so it is about one moment, with the same time for all of them. A
+  session that runs out between two policies of one decision is not among the
+  requests.
 - **Routes.** That every view asks the engine at all is what
   [route audit](route-audit.md) checks.
 
@@ -291,7 +356,8 @@ def test_the_policy_invariants_hold():
 `ProofReport.ok` is true when every invariant is proved; `violated` and
 `unknown` list the others. Each `ProofResult` carries `status`,
 `counterexample` and `decision` (when violated), `limits` (when unknown),
-`assumptions`, `vacuous`, and the number of cases checked and applied.
+`assumptions`, `vacuous`, and the number of requests that were decided
+(`requests_checked`) and that the invariant applies to (`requests_applied`).
 
 `compare_exactly()` returns an `ExactComparison`: `relation`, `exact`,
 `actions`, `widened`, `narrowed`, `unsettled` and `to_dict()`.
