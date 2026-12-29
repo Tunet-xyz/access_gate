@@ -328,6 +328,35 @@ def test_a_required_attribute_is_not_left_out_of_an_object_that_is_given() -> No
     assert document.complete(given, {"folder": {"locked": None}}) is None
 
 
+def test_a_counterexample_conforms_where_one_attribute_is_read_inside_another() -> None:
+    """Such a request is searched for, and an object that is tried is tried for several."""
+
+    schema = RequestSchema(
+        {
+            "schema_version": "access_gate.request_schema.v1",
+            "resources": {"document": {}},
+            "context": {
+                "attributes": {"box": {"type": "object", "attributes": {"a": {"enum": ["x"]}}}}
+            },
+        }
+    )
+    box, whole = ContextAttribute("box"), ResourceAttribute("whole")
+    policies = engine(
+        AuthenticatedPolicy(name="signed in"),
+        deny(box.not_equals(whole), name="another box"),
+        deny(ResourceAttribute("whole.part").equals(1), name="part"),
+    )
+
+    for expect in ("allow", "deny"):
+        for when in (None, box.equals(whole), box.not_equals(whole), whole.exists()):
+            result = one(policies, Invariant("rule", expect=expect, when=when), schema=schema)
+            if result.status == UNKNOWN:
+                continue
+            assert result.status == VIOLATED and result.counterexample is not None
+            assert schema.violations(result.counterexample) == ()
+            assert result.counterexample.context["box"] == {"a": "x"}
+
+
 def test_only_a_subject_that_is_not_signed_in_lacks_a_required_attribute() -> None:
     tenant = SubjectAttribute("tenant")
     # No policy asks whether the subject is authenticated.

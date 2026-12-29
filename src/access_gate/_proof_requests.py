@@ -847,9 +847,9 @@ class _Walk:
 def _nest(target: dict[str, object], path: Sequence[str], value: object) -> None:
     for segment in path[:-1]:
         inner = target.get(segment)
-        if not isinstance(inner, dict):
-            inner = {}
-            target[segment] = inner
+        # A copy, because an object that is there can be the value of others too.
+        inner = {**inner} if isinstance(inner, dict) else {}
+        target[segment] = inner
         target = inner
     target[path[-1]] = value
 
