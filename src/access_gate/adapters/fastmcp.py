@@ -60,6 +60,9 @@ MAPPING_FAILED = -32602
 UNAVAILABLE = -32603
 
 _POLICY = "access_gate.fastmcp"
+# What a name the policies would allow is answered with when the server has
+# nothing by it: the denial of a request that no policy allows.
+_NOT_ALLOWED = Decision.deny("No policy allowed the request.", policy="access_gate.default_deny")
 _MAX_OBJECTS = 16
 # Middleware that answers from a store without calling on. Listed before this
 # one, it would serve a result with no decision and no audit record.
@@ -499,15 +502,16 @@ class AccessGateMiddleware(Middleware):
         caller: tuple[Any, Subject, Mapping[str, object]],
         action: str,
         resource: Resource,
+        *,
+        exists: bool = True,
     ) -> None:
         """Raise unless the policies allow it. A failure to decide refuses too."""
 
         try:
-            decision = self._decider.decide(
-                AuthorizationRequest(
-                    subject=caller[1], action=action, resource=resource, context=caller[2]
-                )
+            request = AuthorizationRequest(
+                subject=caller[1], action=action, resource=resource, context=caller[2]
             )
+            decision = self._decider.decide(request) if exists else self._decide_unknown(request)
             if not isinstance(decision, Decision):
                 raise TypeError("decide() must return a Decision.")
         except Exception as error:
@@ -537,34 +541,54 @@ class AccessGateMiddleware(Middleware):
         action: str,
         resource: Resource,
     ) -> None:
-        """Deny what the server does not have, as it would deny what is not allowed.
+        """Deny what the server does not have, as it would deny what is not allowed."""
 
-        The refusal is audited, and then the name is decided as one the
-        server has would be: by the same policies, through the same audit
-        sink, with the same handling of a failure. So the answer does not
-        tell an unknown name from a hidden one: not by its data (a step-up
-        challenge, with ``denial_data``) and not by how a failure shows.
-        A name the policies would allow is refused all the same, and is not
-        decided, so that nothing is audited as allowed that did not run.
+        self._decide(caller, action, resource, exists=False)
+        raise MCPError(code=DENIED, message="Access denied.")  # pragma: no cover
+
+    def _decide_unknown(self, request: AuthorizationRequest) -> Decision:
+        """The denial of a name the server does not have, audited. Never an allow.
+
+        The policies decide it once, as they would a name the server has, and
+        the audit sink gets one record. The answer is theirs, so that it does
+        not tell an unknown name from a hidden one: not by its data (a step-up
+        challenge, with ``denial_data``), not by how a failure shows and not by
+        how often the policies are asked. A name they would allow is answered
+        as one that no policy allows, and is never audited as allowed.
         """
 
-        self._record(caller[1], action, resource, "The server has nothing by that name.", caller[2])
-        allowed = False
+        unknown = "The server has nothing by that name."
         explain = getattr(self._decider, "explain", None)
-        if callable(explain):
-            try:
-                decision = explain(
-                    AuthorizationRequest(
-                        subject=caller[1], action=action, resource=resource, context=caller[2]
-                    )
-                ).decision
-                allowed = isinstance(decision, Decision) and decision.allowed is True
-            except Exception:
-                # Deciding fails below as it would for a name the server has.
-                allowed = False
-        if not allowed:
-            self._decide(caller, action, resource)
-        raise MCPError(code=DENIED, message="Access denied.")
+        record = getattr(self._decider, "record_denial", None)
+        if not callable(explain) or not callable(record):
+            # Asked first without an audit record, because decide() would audit an allow.
+            if request.action in self._decider.permitted_actions(
+                request.subject, (request.action,), request.resource, context=request.context
+            ):
+                self._record(
+                    request.subject,
+                    request.action,
+                    cast(Resource, request.resource),
+                    unknown,
+                    request.context,
+                )
+                return _NOT_ALLOWED
+            return self._decider.decide(request)
+        answer = explain(request).decision
+        if not isinstance(answer, Decision):
+            raise TypeError("explain() must hold a Decision.")
+        if answer.allowed is not False:
+            answer = _NOT_ALLOWED
+        audited = record(
+            request,
+            Decision.deny(
+                unknown,
+                policy=_POLICY,
+                metadata={"answered_with": {"policy": answer.policy, "reason": answer.reason}},
+            ),
+        )
+        # With ErrorMode.DENY a failure to audit is an answer of its own.
+        return answer if getattr(audited, "policy", None) == _POLICY else audited
 
     def _record(
         self,

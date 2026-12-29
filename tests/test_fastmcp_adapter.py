@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any
 
@@ -330,13 +331,13 @@ def test_a_denied_list_is_refused_whole() -> None:
         lambda c: c.list_prompts(),
     ):
         assert world.refused(call).error.code == DENIED
-    # A call is still decided on its own, and the tool runs. The MCP client
-    # then lists the tools to check the result, and reports that refusal: let
-    # a caller who may call tools list them.
-    assert (
-        world.refused(lambda c: c.call_tool_mcp("get_customer", {"id": "42"})).error.code == DENIED
-    )
+    # A call is still decided on its own, and the tool runs. FastMCP's client
+    # then lists the tools to check the result, and is refused: 4.2.11 reports
+    # that as the call's failure, 4.2.12 returns the result unchecked.
+    with suppress(MCPError):
+        world.do(lambda c: c.call_tool_mcp("get_customer", {"id": "42"}))
     assert world.ran == ["get_customer 42"]
+    assert ("alice", "tools/call", "tool", "get_customer", True) in world.trail()
 
 
 def test_an_entry_that_cannot_be_checked_is_left_out(caplog: pytest.LogCaptureFixture) -> None:
@@ -1251,16 +1252,20 @@ def test_a_denials_data_does_not_tell_a_hidden_tool_from_an_unknown_one() -> Non
             other.error.message,
             other.error.data,
         )
-    # A hidden name is audited once, with its decision. An unknown one twice:
-    # as unknown, and with the decision it was answered with.
+    # Each is audited once: a hidden name with its decision, an unknown one as
+    # unknown, with the denial it was answered with beside it.
     assert [(name, allowed) for _who, _action, _kind, name, allowed in world.trail()] == [
         ("wipe", False),
         ("no_such_tool", False),
-        ("no_such_tool", False),
         ("internal", False),
         ("no_such_prompt", False),
-        ("no_such_prompt", False),
     ]
+    decided, unnamed = (decision for _request, decision in world.audit[:2])
+    assert unnamed.reason == "The server has nothing by that name."
+    assert unnamed.metadata["answered_with"] == {
+        "policy": decided.policy,
+        "reason": decided.reason,
+    }
     assert world.ran == []
 
 
@@ -1421,3 +1426,107 @@ def test_an_unknown_name_the_policies_would_allow_is_still_refused_and_not_audit
 
     assert (error.error.code, error.error.data) == (DENIED, None)
     assert world.trail() == [("alice", "tools/call", "tool", "no_such_tool", False)]
+
+
+# --- found in a third review: how often an unknown name is decided, and what is recorded ---------
+
+
+@pytest.mark.parametrize("answer", ["deny", "challenge", "raise"])
+def test_an_unknown_name_is_decided_and_recorded_as_often_as_a_hidden_one(answer: str) -> None:
+    asked: list[str | None] = []
+
+    def counting(request: AuthorizationRequest) -> Decision:
+        asked.append(request.resource.identifier if request.resource else None)
+        if request.action in LISTS:
+            return Decision.allow("lists")
+        if answer == "raise":
+            raise RuntimeError("the directory is down")
+        return step_up(request) if answer == "challenge" else Decision.deny("not for you")
+
+    world = World(counting, denial_data=challenge_data)
+
+    _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+
+    assert asked == ["wipe", "no_such_tool"]
+    assert [entry[3] for entry in world.trail()] == ["wipe", "no_such_tool"]
+
+
+@pytest.mark.parametrize("explains", [True, False])
+def test_an_allow_is_never_recorded_for_a_name_the_server_does_not_have(explains: bool) -> None:
+    class Plain:
+        """A decider of the application's own, with what the middleware requires."""
+
+        def __init__(self, engine: AuthorizationEngine) -> None:
+            self.decide = engine.decide
+            self.permitted_actions = engine.permitted_actions
+
+    world = World(lambda request: Decision.allow("anything"), denial_data=lambda d: {"help": "ask"})
+    if not explains:
+        world.middleware._decider = Plain(world.engine)
+
+    error = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {})).error
+
+    # Answered like any denial, with the data any denial has.
+    assert (error.code, error.message, error.data) == (DENIED, "Access denied.", {"help": "ask"})
+    # A decider that cannot record a denial records nothing, and never an allow.
+    assert [entry[4] for entry in world.trail()] == ([False] if explains else [])
+    assert world.ran == []
+
+
+def test_what_denial_data_is_told_does_not_say_that_the_name_is_unknown() -> None:
+    told: list[tuple[str | None, str]] = []
+
+    def data(decision: Decision) -> dict[str, str]:
+        told.append((decision.policy, decision.reason))
+        return {"reason": decision.reason}
+
+    # Only what is tagged for administrators is denied, so the policies would
+    # allow a name that has no tag.
+    def by_tag(request: AuthorizationRequest) -> Decision | None:
+        tags = request.resource.attributes.get("tags", ()) if request.resource else ()
+        return None if "admin" in tags else Decision.allow("untagged")
+
+    world = World(by_tag, denial_data=data)  # type: ignore[arg-type]
+    _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+    assert told == [("access_gate.default_deny", "No policy allowed the request.")] * 2
+
+
+@pytest.mark.parametrize("mode", list(ErrorMode))
+def test_a_failure_to_audit_an_unknown_name_shows_as_it_does_for_a_hidden_one(
+    mode: ErrorMode,
+) -> None:
+    class Broken:
+        def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+            raise RuntimeError("the audit store is down")
+
+    world = World(_challenge, denial_data=challenge_data)
+    world.middleware._decider = AuthorizationEngine(
+        [FunctionPolicy("house", _challenge)],
+        audit_sink=Broken(),
+        audit_error_mode=mode,
+        policy_set_id="release-7",
+    )
+
+    error = _same(
+        world, lambda c: c.call_tool_mcp("wipe", {}), lambda c: c.call_tool_mcp("no_such_tool", {})
+    )
+    assert error.code == (UNAVAILABLE if mode is ErrorMode.RAISE else DENIED)
+    # Only a decision that could be given carries its challenge.
+    assert (error.data is not None) == (mode is ErrorMode.IGNORE)
+
+
+def test_a_decider_that_explains_with_something_else_refuses() -> None:
+    world = World(_challenge)
+    world.middleware._decider = SimpleNamespace(
+        decide=world.engine.decide,
+        permitted_actions=world.engine.permitted_actions,
+        record_denial=world.engine.record_denial,
+        explain=lambda request: SimpleNamespace(decision="allow"),
+    )
+
+    error = world.refused(lambda c: c.call_tool_mcp("no_such_tool", {})).error
+    assert error.code == UNAVAILABLE

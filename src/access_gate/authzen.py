@@ -213,31 +213,65 @@ def bearer_authenticator(tokens: Mapping[str, str]) -> Callable[[Mapping[str, st
     return authenticate
 
 
-def _session_keys(decider: object, depth: int = 0) -> frozenset[str]:
+def _shown(owner: object, name: str) -> object:
+    """An attribute, or None when there is none or reading it fails."""
+
+    try:
+        return getattr(owner, name, None)
+    except Exception:
+        return None
+
+
+def _held(owner: object) -> list[object]:
+    """What an object holds: its attributes, and what is in those that are collections."""
+
+    try:
+        attributes = list(vars(owner).values())
+    except TypeError:
+        attributes = []
+    # A property is not among them, and neither is the engine of a bound decide().
+    attributes += [_shown(owner, name) for name in ("engine", "primary", "candidate")]
+    attributes.append(_shown(_shown(owner, "decide"), "__self__"))
+    found: list[object] = []
+    for value in attributes:
+        if isinstance(value, Mapping):
+            value = tuple(value.values())
+        found.extend(value if isinstance(value, list | tuple | set | frozenset) else (value,))
+    return found
+
+
+def _session_keys(decider: object) -> frozenset[str]:
     """The context keys the session policies of a decider read, where they can be seen.
 
-    Looked for in the decider's own ``policies`` and in the engine it wraps
-    (``engine``, ``primary``, ``candidate``), as they are now: policies a
-    ``ManagedPolicySet`` loads later are not seen. Looking never fails; a
-    decider that shows nothing gives nothing.
+    Looked for in the ``policies`` of the decider and of every decider it
+    holds, as they are now. Looking never fails and ends after 256 deciders;
+    one that shows nothing gives nothing.
     """
 
     found: set[str] = set()
-    # An inspection for a warning must not refuse a decider.
-    with suppress(Exception):
-        policies = getattr(decider, "policies", None)
-        if isinstance(policies, tuple | list):
-            found.update(
-                policy.context_key
-                for policy in policies
-                if isinstance(policy, SessionAssurancePolicy)
-                and isinstance(policy.context_key, str)
+    seen: list[object] = []
+    pending = [decider]
+    while pending and len(seen) < 256:
+        current = pending.pop()
+        if any(current is each for each in seen):
+            continue
+        seen.append(current)
+        # An inspection must not refuse a decider.
+        with suppress(Exception):
+            policies = _shown(current, "policies")
+            if isinstance(policies, Mapping):
+                policies = policies.values()
+            for policy in policies if isinstance(policies, Collection) else ():
+                if isinstance(policy, SessionAssurancePolicy):
+                    key = _shown(policy, "context_key")
+                    if isinstance(key, str):
+                        found.add(key)
+        with suppress(Exception):
+            pending.extend(
+                each
+                for each in _held(current)
+                if not isinstance(each, type) and callable(_shown(each, "decide"))
             )
-        if depth < 4:
-            for name in ("engine", "primary", "candidate"):
-                inner = getattr(decider, name, None)
-                if inner is not None and inner is not decider and not callable(inner):
-                    found |= _session_keys(inner, depth + 1)
     return frozenset(found)
 
 
@@ -263,11 +297,11 @@ class AuthZENDecisionPoint:
       when there is one.
 
     A caller cannot supply what a policy reads as verified evidence: the keys
-    in ``reserved_context_keys`` (by default ``session_assurance``, which
-    :class:`~access_gate.SessionAssurancePolicy` reads) are removed from a
-    request's context before the resolver sees it. Only the resolver can put
-    them there. Name here every context key your policies trust in that way,
-    such as a ``context_key`` you gave that policy.
+    in ``reserved_context_keys`` are removed from a request's context before
+    the resolver sees it. Only the resolver can put them there. By default
+    they are ``session_assurance`` and the ``context_key`` of every
+    :class:`~access_gate.SessionAssurancePolicy` that the decider shows. Give
+    the whole set when another policy of yours trusts a key in that way.
 
     The answer is ``{"decision": true}`` or ``{"decision": false}``, and
     nothing more unless ``decision_context`` adds a ``context`` (see
@@ -293,7 +327,7 @@ class AuthZENDecisionPoint:
         issuer: str | None = None,
         max_evaluations: int = DEFAULT_MAX_EVALUATIONS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
-        reserved_context_keys: Collection[str] = (SESSION_ASSURANCE_CONTEXT_KEY,),
+        reserved_context_keys: Collection[str] | None = None,
     ) -> None:
         if not callable(getattr(decider, "decide", None)):
             raise TypeError("decider must have a decide() method.")
@@ -311,15 +345,19 @@ class AuthZENDecisionPoint:
         ):
             if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= most:
                 raise ValueError(f"{name} must be an integer between 1 and {most}.")
-        if isinstance(reserved_context_keys, (str, bytes)) or not isinstance(
-            reserved_context_keys, Collection
-        ):
-            raise TypeError("reserved_context_keys must be a collection of strings.")
-        reserved = frozenset(reserved_context_keys)
-        if len(reserved) > 64 or not all(isinstance(key, str) and key for key in reserved):
-            raise TypeError("reserved_context_keys must be at most 64 non-empty strings.")
+        read = _session_keys(decider)
+        if reserved_context_keys is None:
+            reserved = read | {SESSION_ASSURANCE_CONTEXT_KEY}
+        else:
+            if isinstance(reserved_context_keys, (str, bytes)) or not isinstance(
+                reserved_context_keys, Collection
+            ):
+                raise TypeError("reserved_context_keys must be a collection of strings.")
+            reserved = frozenset(reserved_context_keys)
+            if len(reserved) > 64 or not all(isinstance(key, str) and key for key in reserved):
+                raise TypeError("reserved_context_keys must be at most 64 non-empty strings.")
         self._reserved_context_keys = reserved
-        for key in sorted(_session_keys(decider) - reserved):
+        for key in sorted(read - reserved):
             logger.warning(
                 "AccessGate AuthZEN: a SessionAssurancePolicy reads its evidence from "
                 "the context key %r, which is not in reserved_context_keys, so a "

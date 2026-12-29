@@ -110,23 +110,27 @@ the one that is decided, with its own tags and annotations. A tool, resource,
 prompt or version that the server does not have is denied like one the caller
 may not use, with the same answer, so a caller cannot tell which names exist.
 That holds however the decision goes. An unknown name is decided as a name
-the server has would be: by the same policies, through the same audit sink,
-with the same handling of a failure. So the data of the denial (a step-up
-challenge, with `denial_data`) is the same, and so is the error when a policy
-raises or the audit sink is down. The unknown name is given the attributes
-every component has, its `name` and empty `tags`, so a policy that reads
-`attributes["tags"]` decides it as it decides an untagged tool. A completion
-for an unknown prompt or resource is decided as a prompt or a resource, not
-as the server.
+the server has would be: once, by the same policies, with one record in the
+same audit sink and the same handling of a failure. So the data of the denial
+(a step-up challenge, with `denial_data`) is the same, and so is the error
+when a policy raises or the audit sink is down. The unknown name is given the
+attributes every component has, its `name` and empty `tags`, so a policy that
+reads `attributes["tags"]` decides it as it decides an untagged tool. A
+completion for an unknown prompt or resource is decided as a prompt or a
+resource, not as the server.
 
-The audit trail has two records for an unknown name: one that says the
-server has nothing by that name, and the denial it was answered with. A name
-the policies would allow is refused all the same, with the first record
-alone: nothing is audited as allowed that did not run.
+The record of an unknown name says that the server has nothing by that name.
+The denial the caller was answered with is in the decision's metadata, under
+`answered_with`. A name the policies would allow is refused all the same, as
+one that no policy allows, and `denial_data` is asked for its data like any
+denial's: nothing is audited as allowed that did not run.
 
-One limit remains: a policy that decides by something only a real component
+Two limits remain. A policy that decides by something only a real component
 has (an annotation, a version, a tag) can deny a hidden tool for one reason
-and an unknown name for another, and the data follows the reason.
+and an unknown name for another, and the data follows the reason. And how
+long FastMCP takes to look a name up is not hidden. A decider of your own
+without `explain()` and `record_denial()` is asked twice for an unknown name:
+an `AuthorizationEngine` and a `ManagedPolicySet` have both.
 
 The server's id is `server_id` if you pass one, else the FastMCP server's
 name. It is never taken from the caller's token.
@@ -202,7 +206,9 @@ out.
 
 Allow `tools/list` to callers who may call tools. The MCP Python client lists
 the tools after a call that succeeded, to check the result against the tool's
-output schema, and reports a refusal of that list as the call's failure.
+output schema. When that list is refused, FastMCP 4.2.11's client reports the
+call as failed, although the tool ran, and 4.2.12's returns the result
+unchecked.
 
 ## Who is asking
 
@@ -272,9 +278,9 @@ therefore use the same names. This is not an implementation of the binding:
 
 ## Limits
 
-- Tested with FastMCP 4.2.11 and its in-memory client only: not with an HTTP
-  transport, a real token verifier, or another FastMCP release. The official
-  MCP SDK's own middleware is not covered.
+- Tested with FastMCP 4.2.11 and 4.2.12 and their in-memory client only: not
+  with an HTTP transport, a real token verifier, or another FastMCP release.
+  The official MCP SDK's own middleware is not covered.
 - Anything the server's `get_tool()`, `get_resource()`,
   `get_resource_template()` or `get_prompt()` does not return is denied.
   FastMCP features that address a tool by another name or synthesize a

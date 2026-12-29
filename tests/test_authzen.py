@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -13,11 +14,13 @@ import pytest
 
 from access_gate import (
     AuthorizationEngine,
+    AuthorizationRequest,
     Decision,
     FunctionPolicy,
     OwnerPolicy,
     RolePolicy,
     SessionAssurancePolicy,
+    ShadowAuthorizationEngine,
     Subject,
     authzen,
 )
@@ -1137,9 +1140,26 @@ def test_the_reserved_context_keys_can_be_named() -> None:
     assert point(policy, reserved_context_keys={"armor"}).evaluate(
         ask(context=forged), caller=GATEWAY
     ) == {"decision": False}
-    for invalid in ("armor", [""], [1], None, 5, [str(n) for n in range(65)]):
+    for invalid in ("armor", [""], [1], 5, [str(n) for n in range(65)]):
         with pytest.raises(TypeError, match="reserved_context_keys"):
             point(reserved_context_keys=invalid)
+
+
+def test_the_key_a_session_policy_reads_is_reserved_unless_the_keys_are_named(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    forged = {"armor": forged_evidence(), "session_assurance": forged_evidence()}
+    for policy in (SessionAssurancePolicy(context_key="armor"), SessionAssurancePolicy()):
+        assert point(policy).evaluate(ask(context=forged), caller=GATEWAY) == {"decision": False}
+        # The resolver can still supply it, from a session it verified.
+        verified = point(
+            policy,
+            context_resolver=lambda context, caller: {
+                "armor": forged_evidence(),
+                "session_assurance": forged_evidence(),
+            },
+        )
+        assert verified.evaluate(ask(), caller=GATEWAY) == {"decision": True}
 
 
 def test_the_depth_check_reads_each_byte_once() -> None:
@@ -1222,11 +1242,12 @@ def test_a_session_policy_whose_key_is_not_reserved_is_warned_of(
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
         point(SessionAssurancePolicy())
+        point(SessionAssurancePolicy(context_key="armor"))
         point(SessionAssurancePolicy(context_key="armor"), reserved_context_keys={"armor"})
     assert caplog.records == []
 
     with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
-        point(SessionAssurancePolicy(context_key="armor"))
+        point(SessionAssurancePolicy(context_key="armor"), reserved_context_keys={"other"})
         point(SessionAssurancePolicy(), reserved_context_keys=())
     assert [record.getMessage().count("a caller can supply it") for record in caplog.records] == [
         1,
@@ -1235,19 +1256,84 @@ def test_a_session_policy_whose_key_is_not_reserved_is_warned_of(
     assert "'armor'" in caplog.records[0].getMessage()
 
 
-def test_the_warning_looks_through_a_decider_that_wraps_an_engine(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    engine = AuthorizationEngine([SessionAssurancePolicy(context_key="armor")])
+class Decides:
+    """A decider of the application's own, around whatever it is given."""
 
-    class Wrap:
-        def __init__(self) -> None:
-            self.engine = engine
-            self.decide = engine.decide
+    def __init__(self, decide: Any, **held: Any) -> None:
+        self.decide = decide
+        self.__dict__.update(held)
+
+
+def _deep(engine: AuthorizationEngine) -> Decides:
+    decider: Any = engine
+    for _ in range(9):
+        decider = Decides(lambda request: None, inner=decider)
+    return decider  # type: ignore[no-any-return]
+
+
+class CallableEngine(AuthorizationEngine):
+    def __call__(self, request: AuthorizationRequest) -> Decision:
+        return self.decide(request)
+
+
+class BesideAFailure(Decides):
+    @property
+    def policies(self) -> list[object]:
+        raise RuntimeError("not now")
+
+    @property
+    def engine(self) -> object:
+        raise RuntimeError("not now")
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda engine: Decides(engine.decide),
+        lambda engine: Decides(lambda request: None, engine=engine),
+        lambda engine: Decides(lambda request: None, _any_name=engine),
+        lambda engine: Decides(lambda request: None, by_tenant={"acme": engine}),
+        lambda engine: Decides(lambda request: None, both=[AuthorizationEngine([]), engine]),
+        lambda engine: Decides(lambda request: None, policies=set(engine.policies)),
+        lambda engine: Decides(lambda request: None, policies=frozenset(engine.policies)),
+        lambda engine: Decides(lambda request: None, policies=deque(engine.policies)),
+        lambda engine: Decides(lambda request: None, policies={"session": engine.policies[0]}),
+        lambda engine: Decides(
+            lambda request: None, policies={"session": engine.policies[0]}.values()
+        ),
+        lambda engine: Decides(lambda request: None, engine=CallableEngine(engine.policies)),
+        lambda engine: BesideAFailure(lambda request: None, inner=engine),
+        lambda engine: ShadowAuthorizationEngine(
+            engine.policies, candidate=AuthorizationEngine([])
+        ),
+        lambda engine: ShadowAuthorizationEngine([], candidate=engine),
+        _deep,
+    ],
+)
+def test_a_session_policy_is_found_through_what_wraps_its_engine(
+    wrap: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    decider = wrap(AuthorizationEngine([SessionAssurancePolicy(context_key="armor")]))
 
     with caplog.at_level(logging.WARNING, logger="access_gate.authzen"):
-        AuthZENDecisionPoint(Wrap(), subject_resolver=directory)
+        AuthZENDecisionPoint(decider, subject_resolver=directory)
+        assert caplog.records == []
+        AuthZENDecisionPoint(
+            decider, subject_resolver=directory, reserved_context_keys={"session_assurance"}
+        )
     assert ["'armor'" in record.getMessage() for record in caplog.records] == [True]
+
+
+def test_looking_for_session_policies_ends() -> None:
+    class Endless:
+        def decide(self, request: AuthorizationRequest) -> Decision:
+            return Decision.deny("no")
+
+        @property
+        def engine(self) -> object:
+            return Endless()
+
+    AuthZENDecisionPoint(Endless(), subject_resolver=directory)
 
 
 @pytest.mark.parametrize("shape", ["method", "raises", "strings", "itself"])

@@ -139,16 +139,19 @@ caller and the key, so over AuthZEN the policy denies unless your
 `context_resolver` adds evidence from a session your own application
 verified.
 
-`reserved_context_keys` names the keys removed in that way; the default is
-`("session_assurance",)`. Add every other context key a policy of yours
-treats as verified: the `context_key` you gave `SessionAssurancePolicy`, or
-a key such as `device_trusted` that only your resolver should set. A
-`SessionAssurancePolicy` whose key is not reserved is logged as a warning
-when the decision point is created. The check reads the decider's policies
-as they are then, through a wrapper that keeps its engine as `engine`
-(`ManagedPolicySet`), `primary` or `candidate`. It does not see policies a
-`ManagedPolicySet` loads later, or a decider that shows no policies: reserve
-the key yourself.
+By default the keys removed in that way are `session_assurance` and the
+`context_key` you gave any `SessionAssurancePolicy`. They are found when the
+decision point is created, in the decider's `policies` and in those of every
+engine it holds: a `ManagedPolicySet`, a `ShadowAuthorizationEngine`, or a
+decider of your own that keeps an engine, or several, in its attributes. A decider that shows
+neither (one that closes over its engine in a function) gives nothing to
+find: name the keys yourself.
+
+`reserved_context_keys` replaces that default. Name every context key a policy
+of yours treats as verified, such as a `device_trusted` that only your
+resolver should set, and the session keys with them. A
+`SessionAssurancePolicy` whose key you left out is logged as a warning when
+the decision point is created, because a caller can then supply its evidence.
 
 ```python
 AuthZENDecisionPoint(
