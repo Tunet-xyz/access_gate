@@ -52,6 +52,7 @@ from access_gate.proofs import (
     ProofResult,
     _gaps,
     _strictly_between,
+    compare_exactly,
     invariants_from_dict,
     prove,
 )
@@ -1072,3 +1073,163 @@ def test_sets_in_a_counterexample_are_written_as_lists() -> None:
     assert result.status == VIOLATED
     document = result.to_dict()
     assert json.loads(json.dumps(document))["counterexample"]["subject"]["roles"] == []
+
+
+# -- two policy sets, compared for every request ---------------------------------------------
+
+
+def test_two_policy_sets_are_compared_action_by_action() -> None:
+    before = engine(
+        AttributePolicy(ROLES.contains("admin"), actions=["delete"], name="admins"),
+        AttributePolicy(ROLES.intersects(["editor", "admin"]), actions=["edit"], name="editors"),
+        AttributePolicy(AMOUNT.less_than(1000), actions=["pay"], name="pay"),
+        AuthenticatedPolicy(actions=["read"]),
+    )
+    after = engine(
+        AttributePolicy(ROLES.intersects(["admin", "lead"]), actions=["delete"], name="admins"),
+        AttributePolicy(ROLES.contains("admin"), actions=["edit"], name="editors"),
+        AttributePolicy(
+            AllOf(AMOUNT.less_than(2000), AMOUNT.greater_than(10)), actions=["pay"], name="pay"
+        ),
+        # Written another way, deciding the same.
+        AttributePolicy(AUTHENTICATED.equals(True), actions=["read"], name="signed in"),
+    )
+
+    comparison = compare_exactly(before, after)
+
+    found = {item.action: item for item in comparison.actions}
+    assert [item.action for item in comparison.actions] == ["delete", "edit", "pay", "read", None]
+    assert {action: item.relation for action, item in found.items()} == {
+        "delete": "wider",
+        "edit": "narrower",
+        "pay": "incomparable",
+        "read": "equivalent",
+        None: "equivalent",
+    }
+    assert comparison.exact and comparison.relation == "incomparable"
+    assert all(item.exact and not item.limits for item in comparison.actions)
+    assert [item.action for item in comparison.widened] == ["delete", "pay"]
+    assert [item.action for item in comparison.narrowed] == ["edit", "pay"]
+    assert comparison.unsettled == ()
+
+    lead = found["delete"].newly_allowed
+    assert lead is not None and found["delete"].newly_denied is None
+    assert not before.decide(lead).allowed and after.decide(lead).allowed
+    editor = found["edit"].newly_denied
+    assert editor is not None
+    assert before.decide(editor).allowed and not after.decide(editor).allowed
+    assert found["pay"].newly_allowed.resource.attributes["amount"] == 1000  # type: ignore[union-attr]
+    assert found["pay"].newly_denied.resource.attributes["amount"] <= 10  # type: ignore[union-attr]
+
+    document = json.loads(json.dumps(comparison.to_dict()))
+    assert (document["relation"], document["exact"]) == ("incomparable", True)
+    assert document["actions"][0]["newly_allowed"]["subject"]["roles"] == ["lead"]
+    assert "newly_denied" not in document["actions"][0]
+
+    assert compare_exactly(before, before).relation == "equivalent"
+    assert compare_exactly(after, before).relation == "incomparable"
+    assert compare_exactly(engine(), before).relation == "wider"
+    assert compare_exactly(before, engine()).relation == "narrower"
+    assert compare_exactly(engine(), engine()).exact
+
+
+def test_a_policy_for_every_action_changes_every_action() -> None:
+    before = engine(AttributePolicy(ROLES.contains("admin"), actions=["delete"], name="admins"))
+    after = engine(
+        *before.policies,
+        AttributePolicy(STATUS.equals("suspended"), match_effect=Effect.DENY, name="suspended"),
+        AttributePolicy(AttributeRef(A, "name").equals("ping"), name="ping"),
+    )
+    comparison = compare_exactly(before, after)
+
+    assert {item.action: item.relation for item in comparison.actions} == {
+        "delete": "narrower",
+        "ping": "wider",
+        None: "equivalent",
+    }
+    assert comparison.exact and comparison.relation == "incomparable"
+
+
+def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> None:
+    def groups(name: str) -> AttributePolicy:
+        return AttributePolicy(
+            SubjectAttribute("groups").contains(name), actions=["read"], name="groups"
+        )
+
+    pay = AttributePolicy(AMOUNT.less_than(10), actions=["pay"], name="pay")
+    comparison = compare_exactly(engine(groups("staff"), pay), engine(groups("crew"), pay))
+    paid, read, other = comparison.actions
+
+    # The two differ, for a subject in one group and not the other, and no
+    # request that was tried shows it.
+    assert (read.relation, read.exact) == ("equivalent", False)
+    assert "as a collection" in read.limits[0]
+    assert (paid.exact, other.exact) == (True, True)
+    assert comparison.relation == "equivalent" and not comparison.exact
+    assert comparison.unsettled == (read,)
+
+    # A difference that is found is real, and a second one may be hidden.
+    wider = compare_exactly(engine(groups("staff")), engine(groups("staff"), AuthenticatedPolicy()))
+    assert wider.relation == "wider" and not wider.exact
+    # For "read" the groups policy still denies whoever it did, as far as it
+    # was checked; for any other action only the new policy is asked.
+    assert [(item.relation, item.exact) for item in wider.actions] == [
+        ("equivalent", False),
+        ("wider", True),
+    ]
+    # Both kinds found: nothing is left to rule out.
+    opaque = FunctionPolicy("fn", lambda request: None, actions=["read"])
+    both = compare_exactly(
+        engine(opaque, AttributePolicy(STATUS.equals("a"), actions=["read"], name="a")),
+        engine(opaque, AttributePolicy(STATUS.equals("b"), actions=["read"], name="b")),
+    )
+    assert both.actions[0].relation == "incomparable" and both.actions[0].exact
+    assert both.actions[0].limits == () and both.exact
+
+    limited = compare_exactly(SHOP, SHOP, max_requests=3)
+    assert limited.relation == "equivalent" and not limited.exact
+    assert any("more than the limit of 3" in limit for limit in limited.actions[0].limits)
+
+    for wrong in ((object(), SHOP), (SHOP, object())):
+        with pytest.raises(TypeError):
+            compare_exactly(*wrong)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        compare_exactly(SHOP, SHOP, max_requests=0)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_an_exact_comparison_holds_for_requests_drawn_at_random(seed: int) -> None:
+    rng = random.Random(1000 + seed)
+    settled = 0
+    for _ in range(25):
+        policies = [_policy(rng, index) for index in range(rng.randint(1, 4))]
+        changed = list(policies)
+        for number in range(rng.randint(0, 2)):
+            roll = rng.random()
+            if roll < 0.5 and changed:
+                changed[rng.randrange(len(changed))] = _policy(rng, 10 + number)
+            elif roll < 0.75:
+                changed.append(_policy(rng, 10 + number))
+            elif changed:
+                changed.pop(rng.randrange(len(changed)))
+        before, after = engine(*policies), engine(*changed)
+        comparison = compare_exactly(before, after, max_requests=3_000)
+        by_action = {item.action: item for item in comparison.actions}
+
+        for item in comparison.actions:
+            for request, was in ((item.newly_allowed, False), (item.newly_denied, True)):
+                if request is not None:
+                    assert before.decide(request).allowed is was
+                    assert after.decide(request).allowed is not was
+        for _ in range(200):
+            request = _request(rng)
+            item = by_action.get(request.action, by_action[None])
+            if not item.exact:
+                continue
+            settled += 1
+            was, now = before.decide(request).allowed, after.decide(request).allowed
+            if now and not was:
+                assert item.newly_allowed is not None, (item.to_dict(), request)
+            if was and not now:
+                assert item.newly_denied is not None, (item.to_dict(), request)
+    assert settled > 500

@@ -190,6 +190,44 @@ text, numbers, booleans or null, and says so in `assumptions`: equality
 between two large nested values can fail to evaluate in ways no small
 request shows.
 
+## Comparing two policy sets
+
+The same analysis answers what a change to the policies does, with no test
+cases:
+
+```python
+from access_gate.proofs import compare_exactly
+
+comparison = compare_exactly(current_engine, proposed_engine)
+comparison.relation     # "equivalent", "wider", "narrower" or "incomparable"
+comparison.exact        # whether no other difference can exist
+for item in comparison.widened:
+    print(item.action, item.newly_allowed)   # a real request, newly allowed
+```
+
+Each `ActionComparison` in `comparison.actions` is for one action either
+set names, or for every other action together (`action` is `None`):
+
+| `relation` | The new set |
+| --- | --- |
+| `equivalent` | decides every request as the old one does |
+| `wider` | allows a request the old one denies (`newly_allowed`), and denies none it allows |
+| `narrower` | denies a request the old one allows (`newly_denied`), and allows none it denies |
+| `incomparable` | does both |
+
+A request that is found is real: both engines decided it. `exact` says
+whether what was not found cannot exist. It is false when the policies asked
+about that action hold something from the list above that is not worked out
+for every request, with the reason in `limits`; "equivalent" is then
+"no difference was found", and `comparison.unsettled` lists those actions.
+Only allow and deny are compared: a request that is decided alike by another
+policy, or for another reason, is not a difference here.
+
+`accessgate diff --old OLD --new NEW` is the command
+([the `accessgate` command](command-line.md#diff)). In CI,
+`--fail-on widened` stops a change that allows any request the current
+policies deny, and one where that could not be ruled out.
+
 ## What a proof does not cover
 
 - **The request.** A proof is about every request the engine could be given.
@@ -219,5 +257,8 @@ def test_the_policy_invariants_hold():
 `counterexample` and `decision` (when violated), `limits` (when unknown),
 `assumptions`, `vacuous`, and the number of cases checked and applied.
 
-An AI agent reaches the same check through the MCP tool `prove_invariants`,
-with up to 16 policies and 16 invariants a call.
+`compare_exactly()` returns an `ExactComparison`: `relation`, `exact`,
+`actions`, `widened`, `narrowed`, `unsettled` and `to_dict()`.
+
+An AI agent reaches the invariant check through the MCP tool
+`prove_invariants`, with up to 16 policies and 16 invariants a call.

@@ -257,16 +257,7 @@ class ProofResult:
             "assumptions": list(self.assumptions),
         }
         if self.counterexample is not None:
-            request = self.counterexample
-            document["counterexample"] = {
-                "subject": _plain(request.subject.to_dict()),
-                "action": request.action,
-                "resource": None
-                if request.resource is None
-                else _plain(request.resource.to_dict()),
-                "context": _plain(request.context),
-                "action_attributes": _plain(request.action_attributes),
-            }
+            document["counterexample"] = _request_document(self.counterexample)
         if self.decision is not None:
             document["decision"] = {
                 "effect": self.decision.effect.value,
@@ -298,6 +289,16 @@ class ProofReport:
 
     def to_dict(self) -> dict[str, object]:
         return {"ok": self.ok, "results": [result.to_dict() for result in self.results]}
+
+
+def _request_document(request: AuthorizationRequest) -> dict[str, object]:
+    return {
+        "subject": _plain(request.subject.to_dict()),
+        "action": request.action,
+        "resource": None if request.resource is None else _plain(request.resource.to_dict()),
+        "context": _plain(request.context),
+        "action_attributes": _plain(request.action_attributes),
+    }
 
 
 def _plain(value: object) -> object:
@@ -802,6 +803,46 @@ def _world(engine: AuthorizationEngine, invariant: Invariant, action: str | None
     return world
 
 
+def _names_in_use(world: _World) -> set[str]:
+    taken = {
+        value
+        for constants in world.constants.values()
+        for value in constants.values()
+        if isinstance(value, str)
+    }
+    return taken | world.roles | world.actions
+
+
+def _every_action(world: _World, taken: set[str]) -> list[str]:
+    """Every action a policy or a comparison names, and one that none does."""
+
+    named = {
+        value
+        for value in world.constants.get(_ACTION_NAME, {}).values()
+        if type(value) is str and value
+    }
+    return [*sorted(world.actions | named), _fresh(taken)]
+
+
+def _quiet(engine: AuthorizationEngine) -> AuthorizationEngine:
+    """The same policies and settings, without the audit sink."""
+
+    return AuthorizationEngine(
+        engine.policies,
+        strategy=engine._strategy,
+        policy_error_mode=engine._policy_error_mode,
+        strategy_error_mode=engine._strategy_error_mode,
+    )
+
+
+def _decide(engine: AuthorizationEngine, request: AuthorizationRequest) -> Decision | None:
+    try:
+        return engine.decide(request)
+    except Exception:
+        # A policy raised and the engine is set to raise: nothing is allowed.
+        return None
+
+
 def _prove_one(
     engine: AuthorizationEngine,
     quiet: AuthorizationEngine,
@@ -812,21 +853,9 @@ def _prove_one(
     # the names in use; then one action at a time, with only the policies
     # that are asked about it.
     whole = _world(engine, invariant, None)
-    taken = {
-        value
-        for constants in whole.constants.values()
-        for value in constants.values()
-        if isinstance(value, str)
-    }
-    taken |= whole.roles | whole.actions | set(invariant.actions or ())
+    taken = _names_in_use(whole) | set(invariant.actions or ())
     if invariant.actions is None:
-        named = {
-            value
-            for value in whole.constants.get(_ACTION_NAME, {}).values()
-            if type(value) is str and value
-        }
-        # Every action a policy or a comparison names, and one that none does.
-        actions = [*sorted(whole.actions | named), _fresh(taken)]
+        actions = _every_action(whole, taken)
     else:
         actions = sorted(invariant.actions)
 
@@ -850,11 +879,7 @@ def _prove_one(
                 if state is not ConditionState.MATCH:
                     continue
             applied += 1
-            try:
-                decision: Decision | None = quiet.decide(request)
-            except Exception:
-                # A policy raised and the engine is set to raise: nothing is allowed.
-                decision = None
+            decision = _decide(quiet, request)
             effect = Effect.DENY if decision is None else decision.effect
             if effect is not invariant.expect:
                 return ProofResult(invariant, VIOLATED, checked, applied, request, decision)
@@ -889,15 +914,185 @@ def prove(
     chosen = tuple(invariants)
     if not all(isinstance(invariant, Invariant) for invariant in chosen):
         raise TypeError("invariants must be Invariant objects.")
-    quiet = AuthorizationEngine(
-        engine.policies,
-        strategy=engine._strategy,
-        policy_error_mode=engine._policy_error_mode,
-        strategy_error_mode=engine._strategy_error_mode,
-    )
+    quiet = _quiet(engine)
     return ProofReport(
         tuple(_prove_one(engine, quiet, invariant, max_requests) for invariant in chosen)
     )
+
+
+# -- comparing two policy sets ---------------------------------------------------------------
+
+EQUIVALENT: Final = "equivalent"
+WIDER: Final = "wider"
+NARROWER: Final = "narrower"
+INCOMPARABLE: Final = "incomparable"
+
+
+def _relation(allowed: bool, denied: bool) -> str:
+    if allowed and denied:
+        return INCOMPARABLE
+    if allowed:
+        return WIDER
+    return NARROWER if denied else EQUIVALENT
+
+
+@dataclass(frozen=True, slots=True)
+class ActionComparison:
+    """How two policy sets differ for one action.
+
+    ``action`` is ``None`` for every action neither set names. ``relation``
+    says what was found: ``wider`` when the new set allows a request the old
+    one denies, ``narrower`` when it denies one the old one allows,
+    ``incomparable`` when both, ``equivalent`` when neither.
+
+    ``exact`` says whether that is the whole truth. A request that was found
+    is always real, so ``incomparable`` is always exact; for the others,
+    ``exact`` is false when the policies hold something that is not worked out
+    for every request (``limits`` says what), and then a difference that was
+    not found may still exist.
+    """
+
+    action: str | None
+    relation: str
+    exact: bool
+    requests_checked: int
+    newly_allowed: AuthorizationRequest | None = None
+    newly_denied: AuthorizationRequest | None = None
+    limits: tuple[str, ...] = ()
+    assumptions: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        document: dict[str, object] = {
+            "action": self.action,
+            "relation": self.relation,
+            "exact": self.exact,
+            "requests_checked": self.requests_checked,
+            "limits": list(self.limits),
+            "assumptions": list(self.assumptions),
+        }
+        if self.newly_allowed is not None:
+            document["newly_allowed"] = _request_document(self.newly_allowed)
+        if self.newly_denied is not None:
+            document["newly_denied"] = _request_document(self.newly_denied)
+        return document
+
+
+@dataclass(frozen=True, slots=True)
+class ExactComparison:
+    """What :func:`compare_exactly` found, action by action."""
+
+    actions: tuple[ActionComparison, ...]
+
+    @property
+    def relation(self) -> str:
+        """The relation over every action together."""
+
+        return _relation(
+            any(item.newly_allowed is not None for item in self.actions),
+            any(item.newly_denied is not None for item in self.actions),
+        )
+
+    @property
+    def exact(self) -> bool:
+        """Whether no difference can exist beyond the ones found."""
+
+        return self.relation == INCOMPARABLE or all(item.exact for item in self.actions)
+
+    @property
+    def widened(self) -> tuple[ActionComparison, ...]:
+        return tuple(item for item in self.actions if item.newly_allowed is not None)
+
+    @property
+    def narrowed(self) -> tuple[ActionComparison, ...]:
+        return tuple(item for item in self.actions if item.newly_denied is not None)
+
+    @property
+    def unsettled(self) -> tuple[ActionComparison, ...]:
+        """The actions for which a difference could exist that was not found."""
+
+        return tuple(item for item in self.actions if not item.exact)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "relation": self.relation,
+            "exact": self.exact,
+            "actions": [item.to_dict() for item in self.actions],
+        }
+
+
+def compare_exactly(
+    before: AuthorizationEngine,
+    after: AuthorizationEngine,
+    *,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> ExactComparison:
+    """Compare what two policy sets decide for every request, with no test cases.
+
+    For each action either set names, and once for every other action, the
+    answer is whether ``after`` is ``equivalent`` to ``before``, ``wider``
+    (it allows a request ``before`` denies), ``narrower`` or
+    ``incomparable``, with a real request for each difference found. Only
+    allow and deny are compared, not which policy decided or the reason.
+
+    ``max_requests`` bounds the work for one action. Nothing is audited.
+    """
+
+    engines = (before, after)
+    if not all(isinstance(engine, AuthorizationEngine) for engine in engines):
+        raise TypeError("compare_exactly requires two AuthorizationEngine objects.")
+    if type(max_requests) is not int or max_requests < 1:
+        raise ValueError("max_requests must be a positive integer.")
+
+    def world(action: str | None) -> _World:
+        found = _World()
+        for engine in engines:
+            found.read_engine(engine, None if action is None else frozenset({action}))
+        found.settle()
+        return found
+
+    whole = world(None)
+    taken = _names_in_use(whole)
+    actions = _every_action(whole, taken)
+    old, new = _quiet(before), _quiet(after)
+    results = []
+    for index, action in enumerate(actions):
+        found = world(action)
+        limits = dict(found.limits)
+        requests = _Requests(found, action, taken)
+        checked = 0
+        allowed: AuthorizationRequest | None = None
+        denied: AuthorizationRequest | None = None
+        for request in islice(requests, max_requests):
+            checked += 1
+            was, now = _decide(old, request), _decide(new, request)
+            was_allowed = was is not None and was.effect is Effect.ALLOW
+            now_allowed = now is not None and now.effect is Effect.ALLOW
+            if now_allowed and not was_allowed and allowed is None:
+                allowed = request
+            elif was_allowed and not now_allowed and denied is None:
+                denied = request
+            if allowed is not None and denied is not None:
+                break
+        else:
+            if requests.count > max_requests:
+                limits.setdefault(
+                    f"There are {requests.count} cases to check, more than the limit of "
+                    f"{max_requests}: only the first {max_requests} were."
+                )
+        both = allowed is not None and denied is not None
+        results.append(
+            ActionComparison(
+                None if index == len(actions) - 1 else action,
+                _relation(allowed is not None, denied is not None),
+                both or not limits,
+                checked,
+                allowed,
+                denied,
+                () if both else tuple(limits),
+                tuple(found.assumptions),
+            )
+        )
+    return ExactComparison(tuple(results))
 
 
 __all__ = [

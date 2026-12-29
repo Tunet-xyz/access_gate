@@ -176,7 +176,10 @@ Nothing is audited, and what a case expects is not looked at. The command-line
 form is [`accessgate diff`](command-line.md#diff).
 
 Cases that are decided alike do not make two policy sets equivalent. They show
-that the requests you thought of are decided as before.
+that the requests you thought of are decided as before. To compare two sets
+for every request, with no cases, use `access_gate.proofs.compare_exactly()`
+or `accessgate diff` without `--cases`
+([Comparing two policy sets](policy-proofs.md#comparing-two-policy-sets)).
 
 To state what must hold for every request, and have it proved or broken
 with a real request, see [Proving a rule for every request](policy-proofs.md).

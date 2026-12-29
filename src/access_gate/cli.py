@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO, cast
+from typing import TYPE_CHECKING, Final, TextIO, cast
 
 from . import __version__
 from .abac import AttributePolicy, PolicySchemaError, attribute_policy_from_dict, loads_policy
@@ -48,9 +48,12 @@ from .integrity import (
 )
 from .proofs import (
     DEFAULT_MAX_REQUESTS,
+    EQUIVALENT,
     UNKNOWN,
     VIOLATED,
+    ExactComparison,
     InvariantError,
+    compare_exactly,
     invariants_from_dict,
     prove,
 )
@@ -813,22 +816,68 @@ def _diff(args: argparse.Namespace, streams: _Streams) -> int:
     if problems:
         raise _combined(problems)
     cases = [] if args.cases is None else _load_cases(args.cases, streams)
-    comparison = compare_policy_sets(
-        AuthorizationEngine(sides[0]), AuthorizationEngine(sides[1]), cases
+    old, new = AuthorizationEngine(sides[0]), AuthorizationEngine(sides[1])
+    comparison = compare_policy_sets(old, new, cases)
+    # Without cases there is nothing else to compare, so every request is.
+    exact = (
+        compare_exactly(old, new, max_requests=args.max_requests)
+        if args.exact or args.cases is None
+        else None
     )
-    failed = (
-        args.fail_on == "widened"
-        and bool(comparison.newly_allowed)
-        or args.fail_on == "changed"
-        and not comparison.same_outcomes
-    )
+    widened = bool(comparison.newly_allowed)
+    changed = not comparison.same_outcomes
+    if exact is not None:
+        # A difference that could exist and was not found fails the check too.
+        unsettled = bool(exact.unsettled) and not args.allow_unknown
+        widened = widened or bool(exact.widened) or unsettled
+        changed = changed or exact.relation != EQUIVALENT or unsettled
+    failed = args.fail_on == "widened" and widened or args.fail_on == "changed" and changed
     if args.json:
-        streams.out_json({"ok": not failed, **comparison.to_dict()})
-    else:
-        streams.out_lines(comparison.describe())
-        if args.cases is None:
-            streams.out("Give --cases to see which requests are decided differently.")
+        document = {"ok": not failed, **comparison.to_dict()}
+        if exact is not None:
+            document["every_request"] = exact.to_dict()
+        streams.out_json(document)
+        return EXIT_FAILED if failed else EXIT_OK
+    streams.out_lines(comparison.describe())
+    if exact is not None:
+        _describe_exact(exact, streams)
     return EXIT_FAILED if failed else EXIT_OK
+
+
+_RELATIONS: Final = {
+    "equivalent": "decide as the old ones do",
+    "wider": "allow requests the old ones deny, and deny none the old ones allow",
+    "narrower": "deny requests the old ones allow, and allow none the old ones deny",
+    "incomparable": "allow requests the old ones deny, and deny requests the old ones allow",
+}
+
+
+def _describe_exact(exact: ExactComparison, streams: _Streams) -> None:
+    for item in exact.actions:
+        if item.relation == EQUIVALENT and item.exact:
+            continue
+        name = "Every other action" if item.action is None else f"Action {item.action!r}"
+        streams.out(f"{name}: {item.relation}{'' if item.exact else ', as far as it was checked'}.")
+        for title, request in (
+            ("newly allowed", item.newly_allowed),
+            ("newly denied", item.newly_denied),
+        ):
+            if request is not None:
+                streams.out(f"  {title}:")
+                shown = json.dumps(item.to_dict()[title.replace(" ", "_")], sort_keys=True)
+                streams.out(f"    {shown}")
+        for limit in item.limits:
+            streams.out(f"  not compared for every request: {limit}")
+    for assumption in dict.fromkeys(text for item in exact.actions for text in item.assumptions):
+        streams.out(f"  assuming: {assumption}")
+    alike = sum(item.relation == EQUIVALENT and item.exact for item in exact.actions)
+    certainty = "" if exact.exact else " A difference that was not found may still exist."
+    streams.out(
+        f"For every request, the new policies {_RELATIONS[exact.relation]}"
+        f"{'' if exact.exact else ', as far as that was checked,'} "
+        f"({alike} of {len(exact.actions)} action(s) are decided alike for certain, "
+        f"counting every action no policy names as one).{certainty}"
+    )
 
 
 def _explain(args: argparse.Namespace, streams: _Streams) -> int:
@@ -1245,14 +1294,20 @@ def _build_parser() -> argparse.ArgumentParser:
     diff = command(
         "diff",
         _diff,
-        "Show what a change to the policies does to the requests you test with.",
-        "Decides every case with the old policies and with the new ones, and prints\n"
-        "the cases they decide differently: newly allowed (the change widens access),\n"
-        "newly denied (someone loses access), or decided by another policy. It also\n"
-        "lists the policies added, removed and changed. What a case expects is not\n"
-        "looked at; `accessgate test` does that.\n\n"
-        "The exit status is 0 whatever differs, unless --fail-on is given. Cases that\n"
-        "are decided alike do not show that the two sets are equivalent.\n\n"
+        "Show what a change to the policies does: to every request, or to your cases.",
+        "Without --cases, compares the two sets for every request: for each action,\n"
+        "whether the new policies are equivalent to the old ones, wider (they allow a\n"
+        "request the old ones deny), narrower or incomparable, with a real request\n"
+        "for each difference. Policies that are not worked out for every request\n"
+        "make an answer uncertain, which is said and never passed as equivalent.\n\n"
+        "With --cases, decides every case with the old policies and with the new\n"
+        "ones, and prints the cases they decide differently: newly allowed (the\n"
+        "change widens access), newly denied (someone loses access), or decided by\n"
+        "another policy. Cases that are decided alike do not show that the two sets\n"
+        "are equivalent; add --exact for that. What a case expects is not looked at;\n"
+        "`accessgate test` does that. The policies added, removed and changed are\n"
+        "listed either way.\n\n"
+        "The exit status is 0 whatever differs, unless --fail-on is given.\n\n"
         "To compare with the policies on a branch:\n"
         "  git show main:policies.json > old.json\n"
         "  accessgate diff --old old.json --new policies.json --cases cases.json",
@@ -1269,8 +1324,26 @@ def _build_parser() -> argparse.ArgumentParser:
     diff.add_argument(
         "--fail-on",
         choices=("widened", "changed"),
-        help="exit with 1 when a case is newly allowed (widened), or when a case is "
-        "newly allowed or newly denied (changed)",
+        help="exit with 1 when a request is newly allowed (widened), or when one is "
+        "newly allowed or newly denied (changed); in the comparison of every request, "
+        "also when that could not be ruled out",
+    )
+    diff.add_argument(
+        "--exact",
+        action="store_true",
+        help="with --cases, also compare the two sets for every request",
+    )
+    diff.add_argument(
+        "--max-requests",
+        type=_positive_integer,
+        default=DEFAULT_MAX_REQUESTS,
+        metavar="N",
+        help=f"the most cases to compare for one action (default {DEFAULT_MAX_REQUESTS})",
+    )
+    diff.add_argument(
+        "--allow-unknown",
+        action="store_true",
+        help="with --fail-on, do not fail for a difference that could not be ruled out",
     )
     diff.add_argument("--json", action="store_true", help="print a JSON object")
 

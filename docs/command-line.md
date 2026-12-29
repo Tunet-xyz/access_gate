@@ -9,7 +9,7 @@ accessgate validate FILE...
 accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...
 accessgate prove --invariants INVARIANTS.json [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...
 accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]
-accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--fail-on widened|changed] [--json]
+accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]
 accessgate explain --policies FILE... --request REQUEST.json [--json]
 accessgate fingerprint [--json] FILE...
 accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N ...] FILE...
@@ -169,9 +169,38 @@ The command runs `access_gate.testing.run_policy_cases`; see
 ## Diff
 
 *New after 1.2.* `diff` answers the question a reviewer of a policy change
-has: which requests does this decide differently? It decides every case with
-the old policies and with the new ones and prints the cases whose decision
-changed:
+has: which requests does this decide differently? It answers in two ways.
+
+**For every request**, when no cases are given. For each action either set
+names, and once for every other action, it says whether the new policies are
+equivalent to the old ones, wider (they allow a request the old ones deny),
+narrower (they deny one the old ones allow) or incomparable (both), and
+prints a real request for each difference:
+
+```console
+$ git show main:policies.json > old.json
+$ accessgate diff --old old.json --new policies.json
+Changed: admins_delete.
+0 case(s): 0 newly allowed, 0 newly denied, 0 decided by another policy.
+Action 'document.delete': wider.
+  newly allowed:
+    {"action": "document.delete", ..., "subject": {..., "roles": ["lead"]}}
+For every request, the new policies allow requests the old ones deny, and deny none the old ones allow (1 of 2 action(s) are decided alike for certain, counting every action no policy names as one).
+```
+
+A rewrite that decides the same is reported as equivalent, with no cases
+written. The comparison is of allow and deny, not of which policy decided.
+It rests on the same analysis as [`prove`](policy-proofs.md): where the
+policies hold something that is not worked out for every request (a custom
+operator, an attribute read as a collection), the action is reported
+"as far as it was checked" with the reason, and never as equivalent for
+certain. A difference that is printed is always real. An `assuming:` line
+states what "alike" takes for granted, as it does for `prove`.
+`--max-requests N` bounds the work for one action.
+
+**For your cases**, with `--cases`. It decides every case with the old
+policies and with the new ones and prints the cases whose decision changed
+(add `--exact` to compare every request as well):
 
 ```console
 $ git show main:policies.json > old.json
@@ -194,18 +223,23 @@ is the one `accessgate test` reads. What a case expects is not looked at here:
 changed since the old ones.
 
 The exit status is `0` whatever differs. `--fail-on widened` exits with `1`
-when a case is newly allowed, and `--fail-on changed` when a case is newly
-allowed or newly denied, so CI can stop a change that widens access until the
-cases were reviewed. `--json` prints the same report with both decision traces
-of every changed case; it holds names and reasons, never attribute values.
+when a request is newly allowed, and `--fail-on changed` when one is newly
+allowed or newly denied, so CI can stop a change that widens access until it
+was reviewed. In the comparison of every request, `--fail-on` also fails when
+such a difference could not be ruled out; `--allow-unknown` passes that.
+`--json` prints the same report with both decision traces of every changed
+case, which hold names and reasons and never attribute values, and under
+`every_request` the comparison of every request with its example requests.
 
 Cases that are decided alike show only that. They do not show that the two
 sets are equivalent: a request you did not write a case for can still be
-decided differently. For real traffic, run the new set in shadow
+decided differently, which is what the comparison of every request is for.
+For real traffic, run the new set in shadow
 ([shadow evaluation](abac.md#shadow-evaluation)).
 
-The command runs `access_gate.testing.compare_policy_sets`, which also
-compares engines that hold policies written in code.
+The command runs `access_gate.testing.compare_policy_sets` and
+`access_gate.proofs.compare_exactly`, which also compare engines that hold
+policies written in code.
 
 ## Explain
 
@@ -308,9 +342,11 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 # For a CI system that shows test reports and code-scanning results:
 - run: accessgate test --policies policies/*.json --cases policies/cases.json --junit > policy-tests.xml
 - run: accessgate lint policies/*.json --sarif > policy-lint.sarif
-# On a pull request: what the change does to the requests you test with.
+# On a pull request: what the change does to the requests you test with,
+# and whether it widens access for any request at all.
 - run: git show origin/main:policies/policies.json > /tmp/old.json
 - run: accessgate diff --old /tmp/old.json --new policies/policies.json --cases policies/cases.json
+- run: accessgate diff --old /tmp/old.json --new policies/policies.json --fail-on widened
 ```
 
 ## Editor support

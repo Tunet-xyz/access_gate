@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown invariant; `--allow-unknown`, `--strict`, `--max-requests` and
   `--json` adjust that. The MCP tool `prove_invariants` does the same for an
   agent. See `docs/policy-proofs.md`.
+- `accessgate diff --old FILE... --new FILE...` without `--cases` compares
+  the two policy sets for every request: for each action, whether the new
+  policies are equivalent, wider, narrower or incomparable, with a real
+  request for each difference, so a rewrite can be shown to decide the same
+  and a change that widens access is found without a case for it. `--exact`
+  adds this to a comparison by cases, `--max-requests` bounds it, and `--json`
+  reports it under `every_request`. With `--fail-on`, a difference that could
+  not be ruled out fails the check as well unless `--allow-unknown` is given.
+  `access_gate.proofs.compare_exactly(before, after)` is the Python form and
+  returns an `ExactComparison`.
 - `accessgate diff --old FILE... --new FILE... --cases CASES.json` shows what
   a change to the policies does to the requests you test with: the cases that
   are newly allowed (the change widens access), newly denied, or decided by

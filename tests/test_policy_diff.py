@@ -15,6 +15,7 @@ from access_gate import (
     Effect,
     MissEffect,
     Resource,
+    ResourceAttribute,
     RolePolicy,
     Subject,
     SubjectAttribute,
@@ -243,17 +244,105 @@ def test_diff_as_json(files: tuple[Path, Path, Path]) -> None:
     assert data["changes"][0]["case"] == "sales"
 
 
-def test_diff_without_cases_compares_the_policies_only(files: tuple[Path, Path, Path]) -> None:
+def test_diff_without_cases_compares_every_request(files: tuple[Path, Path, Path]) -> None:
     old, new, _ = files
 
-    result = run("diff", "--old", old, "--new", new, "--fail-on", "changed")
+    result = run("diff", "--old", old, "--new", new)
 
     assert result.status == 0
-    assert result.out.splitlines() == [
+    lines = result.out.splitlines()
+    assert lines[:4] == [
         "Changed: staff.",
         "0 case(s): 0 newly allowed, 0 newly denied, 0 decided by another policy.",
-        "Give --cases to see which requests are decided differently.",
+        "Action 'report.read': wider.",
+        "  newly allowed:",
     ]
+    request = json.loads(lines[4])
+    assert request["subject"]["attributes"] == {"department": "sales"}
+    assert request["context"] == {} and request["action"] == READ
+    assert lines[5] == (
+        "For every request, the new policies allow requests the old ones deny, and deny none "
+        "the old ones allow (1 of 2 action(s) are decided alike for certain, counting every "
+        "action no policy names as one)."
+    )
+    # What --fail-on names is found without a single case.
+    assert run("diff", "--old", old, "--new", new, "--fail-on", "widened").status == 1
+    assert run("diff", "--old", old, "--new", new, "--fail-on", "changed").status == 1
+    assert run("diff", "--old", new, "--new", old, "--fail-on", "widened").status == 0
+    assert run("diff", "--old", new, "--new", old, "--fail-on", "changed").status == 1
+    same = run("diff", "--old", old, "--new", old, "--fail-on", "changed")
+    assert same.status == 0
+    assert same.out.splitlines()[-1].startswith(
+        "For every request, the new policies decide as the old ones do (2 of 2 action(s)"
+    )
+
+
+def test_diff_with_cases_compares_every_request_only_when_asked(
+    files: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    old, new, _ = files
+    # The one case is decided alike; the change shows only for every request.
+    cases = write(tmp_path / "few.json", {"cases": [case("finance", "finance", "allow")]})
+    arguments = ("diff", "--old", old, "--new", new, "--cases", cases, "--fail-on", "widened")
+
+    by_cases = run(*arguments)
+    exact = run(*arguments, "--exact")
+    as_json = json.loads(run(*arguments, "--exact", "--json").out)
+
+    assert by_cases.status == 0 and "For every request" not in by_cases.out
+    assert exact.status == 1 and "Action 'report.read': wider." in exact.out
+    assert as_json["ok"] is False and as_json["newly_allowed"] == 0
+    every = as_json["every_request"]
+    assert (every["relation"], every["exact"]) == ("wider", True)
+    first, other = every["actions"]
+    assert (first["action"], first["relation"], other["action"], other["relation"]) == (
+        READ,
+        "wider",
+        None,
+        "equivalent",
+    )
+    assert first["newly_allowed"]["subject"]["attributes"] == {"department": "sales"}
+    assert "every_request" not in json.loads(run(*arguments, "--json").out)
+
+
+def test_diff_says_what_its_answer_assumes(tmp_path: Path) -> None:
+    same_tenant = AttributePolicy(
+        SubjectAttribute("tenant").equals(ResourceAttribute("tenant")),
+        actions={READ, EXPORT},
+        name="same tenant",
+    )
+    policies = set_file(tmp_path, same_tenant, name="tenants.json")
+
+    result = run("diff", "--old", policies, "--new", policies, "--fail-on", "changed")
+    plain = run("diff", "--old", set_file(tmp_path), "--new", set_file(tmp_path))
+
+    assert result.status == 0
+    # Once, not once for each action.
+    assert result.out.count("  assuming: Attributes that are compared with each other") == 1
+    assert "assuming" not in plain.out
+
+
+def test_diff_does_not_pass_what_it_could_not_compare(tmp_path: Path) -> None:
+    groups = AttributePolicy(
+        SubjectAttribute("groups").contains("staff"), actions={READ}, name="groups"
+    )
+    old = set_file(tmp_path, groups, name="old.json")
+    new = set_file(tmp_path, groups, staff("finance", actions=(EXPORT,)), name="new.json")
+    same = ("diff", "--old", old, "--new", old)
+
+    unsure = run(*same, "--fail-on", "changed")
+    assert unsure.status == 1
+    assert "Action 'report.read': equivalent, as far as it was checked." in unsure.out
+    assert "  not compared for every request: Policy 'groups'" in unsure.out
+    assert unsure.out.splitlines()[-1].endswith("A difference that was not found may still exist.")
+    assert run(*same, "--fail-on", "changed", "--allow-unknown").status == 0
+    assert run(*same).status == 0
+    # A difference that is found is real whatever else could not be compared.
+    found = run("diff", "--old", old, "--new", new, "--fail-on", "widened", "--allow-unknown")
+    assert found.status == 1 and "Action 'report.export': wider." in found.out
+
+    small = run("diff", "--old", new, "--new", new, "--max-requests", "2", "--fail-on", "changed")
+    assert small.status == 1 and "more than the limit of 2" in small.out
 
 
 def test_diff_reports_unreadable_input_on_both_sides(

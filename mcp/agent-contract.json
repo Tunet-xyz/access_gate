@@ -69,6 +69,9 @@
       "access_gate.proofs.ProofReport",
       "access_gate.proofs.ProofResult",
       "access_gate.proofs.InvariantError",
+      "access_gate.proofs.compare_exactly",
+      "access_gate.proofs.ExactComparison",
+      "access_gate.proofs.ActionComparison",
       "session_challenge",
       "SessionChallenge",
       "challenge_response",
@@ -127,7 +130,7 @@
       "accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...",
       "accessgate prove --invariants INVARIANTS.json [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...",
       "accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]",
-      "accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--fail-on widened|changed] [--json]",
+      "accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]",
       "accessgate explain --policies FILE... --request REQUEST.json [--json]",
       "accessgate fingerprint [--json] FILE...",
       "accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N [--expires-in SECONDS] [--audience NAME]] FILE...  (needs AccessGate[signing])",
@@ -396,8 +399,8 @@
         },
         {
           "id": "review_policy_change",
-          "goal": "Before a change to the policies is merged, show which of the test cases it decides differently: accessgate diff --old OLD --new NEW --cases CASES.json, or access_gate.testing.compare_policy_sets(). Read every newly allowed case as widened access.",
-          "approval": "none to run; a person reviews each newly allowed and newly denied case before the change is enforced. Cases decided alike do not prove the sets equivalent"
+          "goal": "Before a change to the policies is merged, show what it decides differently. For every request: accessgate diff --old OLD --new NEW, or access_gate.proofs.compare_exactly(), says for each action whether the new policies are equivalent, wider, narrower or incomparable, with a real request for each difference. For the test cases: add --cases CASES.json, or use access_gate.testing.compare_policy_sets(). Read everything newly allowed as widened access.",
+          "approval": "none to run; a person reviews each newly allowed and newly denied request before the change is enforced. Cases decided alike do not prove the sets equivalent, and an action reported 'as far as it was checked' is not proved equivalent either"
         },
         {
           "id": "prove_invariants",
