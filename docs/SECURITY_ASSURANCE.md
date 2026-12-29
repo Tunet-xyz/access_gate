@@ -59,7 +59,7 @@ for the assessed commit.
 
 | Workflow | What it runs |
 | --- | --- |
-| `tests.yaml` | Ruff, mypy, and pytest with coverage on Python 3.10–3.13, the benchmark, and the Django adapter tests on Django 4.2 in the `minimum-dependencies` job |
+| `tests.yaml` | Ruff, mypy, and pytest with coverage on Python 3.10–3.14 and the free-threaded 3.14, the benchmark, and in the `minimum-dependencies` job the whole suite on Python 3.10 with the oldest framework versions the extras allow |
 | `security.yaml` | Bandit and a strict dependency audit |
 | `assurance.yaml` | Property, integrity, release, and benchmark suites, the reproducible-build check, and mutation testing |
 | `fuzz.yaml` | Native fuzzing of the policy-JSON and MCP-JSON parsers |

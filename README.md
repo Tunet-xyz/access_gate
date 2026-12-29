@@ -1,7 +1,7 @@
 # AccessGate
 
 [![PyPI](https://img.shields.io/pypi/v/AccessGate)](https://pypi.org/project/AccessGate/)
-[![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](https://pypi.org/project/AccessGate/)
+[![Python 3.10–3.14](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)](https://pypi.org/project/AccessGate/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/Tunet-xyz/access_gate/blob/main/LICENSE)
 
 **Composable, default-deny RBAC, ABAC, and relationship-aware authorization for
@@ -53,8 +53,9 @@ for JSON-friendly snapshots of their otherwise immutable data.
 The documented authorization engine, request/decision types, built-in policies,
 ABAC policy format, extension protocols, explicit Django adapter, and
 `accessgate-mcp` entry point form the stable 1.x API. The core supports Python
-3.10–3.13 with no runtime dependencies. Install `[django]` for Django 4.2–6.x
-(`Django<7`), using a framework version still receiving upstream security updates.
+3.10–3.14, the free-threaded build of 3.14 included, with no runtime
+dependencies. Install `[django]` for Django 4.2–6.x (`Django<7`), using a
+framework version still receiving upstream security updates.
 
 Version 1.2 adds signed policy sets with rollback, expiry and audience
 protection, hybrid classical and post-quantum policy signatures, shadow
