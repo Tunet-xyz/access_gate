@@ -13,6 +13,7 @@ from access_gate import (
     Effect,
     ErrorMode,
     FunctionPolicy,
+    RolePolicy,
     Subject,
 )
 
@@ -365,6 +366,37 @@ def test_action_targeted_policies_are_indexed_without_reordering() -> None:
 
     assert decision.allowed
     assert called == ["global-first", "target", "global-last"]
+
+
+def test_the_policies_of_an_action_are_selected_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Action(str):
+        """Equal to anything with its hash."""
+
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    def named(name: str, *actions: str) -> RolePolicy:
+        return RolePolicy({"reader"}, actions=actions, name=name)
+
+    every = FunctionPolicy("every", lambda value: None)
+    read, edit, last = named("read", "read"), named("edit", "edit", "read"), named("last", "last")
+    engine = AuthorizationEngine([read, every, edit, last])
+    monkeypatch.setattr("access_gate.engine._MAX_KEPT_ACTIONS", 2)
+
+    first = engine._policies_for_action("read")
+    assert first == (read, every, edit)
+    assert engine._policies_for_action("read") is first
+    # What a caller makes up is not kept, nor is a key that is not plain text.
+    assert engine._policies_for_action("other") == (every,)
+    assert engine._policies_for_action(Action("edit")) == (every, edit)
+    assert engine._kept.keys() == {"read"}
+    assert engine._policies_for_action("edit") == (every, edit)
+    # There is an end to what is kept, and the answer is the same without it.
+    assert engine._policies_for_action("last") == (every, last)
+    assert engine._kept.keys() == {"read", "edit"}
+    assert engine._policies_for_action("last") == (every, last)
 
 
 def test_decide_many_preserves_order_and_audits_each_request() -> None:

@@ -76,12 +76,17 @@ _ANSI_ESCAPE_SEQUENCE = re.compile(
 )
 # C0 and C1 controls, DEL, and the two Unicode line separators.
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# ASCII-only JSON: whatever is left in a value is escaped, never raw.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
 
 
 def _loggable(value: str) -> str:
     """Return ``value`` without control characters, bounded in length."""
 
     examined = value[:_MAX_EXAMINED_CHARS]
+    if examined.isprintable():
+        # Neither a control character nor the escape that starts a sequence is.
+        return examined[:MAX_LOGGED_STRING_CHARS]
     without_sequences = _ANSI_ESCAPE_SEQUENCE.sub("", examined)
     return _CONTROL_CHARACTER.sub("", without_sequences)[:MAX_LOGGED_STRING_CHARS]
 
@@ -169,9 +174,7 @@ class LoggingAuditSink:
         policy_set_id = decision.metadata.get("policy_set_id")
         if isinstance(policy_set_id, str):
             event["policy_set_id"] = _loggable(policy_set_id)
-        # ASCII-only JSON: whatever is left in a value is escaped, never raw.
-        rendered = json.dumps(event, sort_keys=True, separators=(",", ":"))
-        self._logger.log(level, "%s%s", LOG_PREFIX, rendered)
+        self._logger.log(level, "%s%s", LOG_PREFIX, _ENCODER.encode(event))
 
 
 class CompositeAuditSink:

@@ -28,10 +28,12 @@ def test_assurance_benchmark_produces_enforceable_metrics() -> None:
         "engine_build_seconds",
         "indexed_decisions_seconds",
         "peak_memory_mib",
+        "colliding_collection_seconds",
+        "attribute_decisions_seconds",
     }
     assert enforce_budgets(
         metrics,
-        BenchmarkBudgets(10.0, 10.0, 10.0, 256.0),
+        BenchmarkBudgets(10.0, 10.0, 10.0, 256.0, 10.0, 10.0),
     ) == []
 
 
@@ -41,9 +43,11 @@ def test_assurance_benchmark_reports_budget_failures() -> None:
         "engine_build_seconds": 1.0,
         "indexed_decisions_seconds": 1.0,
         "peak_memory_mib": 1.0,
+        "colliding_collection_seconds": 1.0,
+        "attribute_decisions_seconds": 1.0,
     }
 
-    assert len(enforce_budgets(metrics, BenchmarkBudgets(0.0, 0.0, 0.0, 0.0))) == 4
+    assert len(enforce_budgets(metrics, BenchmarkBudgets(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))) == 6
 
 
 def test_assurance_benchmark_times_a_matching_comparison_at_the_size_limit() -> None:
@@ -74,6 +78,12 @@ def test_assurance_benchmark_rejects_a_comparison_that_does_not_allow(
     monkeypatch.setattr(abac, "_BUILTIN_OPERATORS", MappingProxyType(operators))
 
     with pytest.raises(RuntimeError, match="expected an allow from 'collection'"):
+        run_benchmarks(
+            BenchmarkConfig(collection_items=100, indexed_policies=10, decisions=1, repeats=1)
+        )
+
+    monkeypatch.setitem(operators, "intersects", lambda left, right: True)
+    with pytest.raises(RuntimeError, match="expected a denial from 'collection'"):
         run_benchmarks(
             BenchmarkConfig(collection_items=100, indexed_policies=10, decisions=1, repeats=1)
         )

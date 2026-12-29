@@ -13,6 +13,7 @@ from collections.abc import (
     MutableSet,
     ValuesView,
 )
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import MappingProxyType
 from uuid import UUID
@@ -195,6 +196,7 @@ LEAVES = (
     | st.floats(allow_nan=False).map(_Ratio)
     | st.sampled_from([_TextEnum.A, _NumberEnum.ONE, _Flag.READ, _TextMapping("ab")])
     | st.sampled_from([Decimal("1.5"), UUID(int=7), _SHARED_OBJECT, bytearray(b"x"), 1j])
+    | st.sampled_from([date(2026, 1, 1), datetime(2026, 1, 1, tzinfo=timezone.utc)])
 )
 HASHABLE_LEAVES = (
     st.none() | st.booleans() | st.integers() | st.text(max_size=4) | st.just(_TextEnum.A)
@@ -281,6 +283,28 @@ def test_cycles_and_item_limits_still_raise() -> None:
     looped.append(looped)
     for value in (cyclic, looped, ["x"] * (_MAX_VALUE_ITEMS + 1), {"k": ["x"] * _MAX_VALUE_ITEMS}):
         _assert_equivalent(value)
+    # What the containers in one value hold is counted together.
+    half = range(_MAX_VALUE_ITEMS // 2 - 1)
+    for many in (list(half), tuple(half), set(half), frozenset(half), dict.fromkeys(half)):
+        _assert_equivalent([many, many])
+        _assert_equivalent([many, many, "x"])
+        with pytest.raises(ValueError, match="too many values"):
+            _freeze_value([many, many, "x"], field_name="value")
+
+
+def test_what_is_added_to_a_container_later_does_not_reach_its_snapshot() -> None:
+    values = {"list": ["a"], "tuple": ("a",), "set": {"a"}, "dict": {"a": 1}, "flat": "x"}
+    for value in (values, *values.values()):
+        frozen = _freeze_value(value, field_name="value")
+        before = repr(frozen)
+        for container in (value, *(value.values() if isinstance(value, dict) else ())):
+            if isinstance(container, list):
+                container.append([])
+            elif isinstance(container, set):
+                container.add("b")
+            elif isinstance(container, dict):
+                container["b"] = []
+        assert repr(frozen) == before
 
 
 def test_exact_scalars_and_dicts_skip_abc_instance_checks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +315,7 @@ def test_exact_scalars_and_dicts_skip_abc_instance_checks(monkeypatch: pytest.Mo
         calls.append(cls)
         return original(cls, instance)
 
-    value = {"text": "x", "number": 1, "ratio": 1.5, "missing": None, "raw": b"x"}
+    value = {"text": "x", "number": 1, "ratio": 1.5, "missing": None, "raw": b"x", "flag": True}
     monkeypatch.setattr(abc.ABCMeta, "__instancecheck__", counting)
     frozen = _freeze_value(value, field_name="value")
     monkeypatch.undo()
@@ -299,9 +323,10 @@ def test_exact_scalars_and_dicts_skip_abc_instance_checks(monkeypatch: pytest.Mo
     assert calls == []
     assert dict(frozen) == value  # type: ignore[call-overload]
 
-    # bool is an int subclass and, like other subclasses, keeps the general path.
+    # A subclass can be anything else as well, and keeps the general path.
+    number = _Number(1)
     monkeypatch.setattr(abc.ABCMeta, "__instancecheck__", counting)
-    flag = _freeze_value(True, field_name="value")
+    same = _freeze_value(number, field_name="value")
     monkeypatch.undo()
 
-    assert flag is True and calls
+    assert same is number and calls

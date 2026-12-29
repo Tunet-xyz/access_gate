@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from cmath import isnan as _complex_isnan
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -12,11 +13,12 @@ from enum import Enum
 from importlib.resources import files
 from inspect import isawaitable
 from math import isfinite, isnan
+from operator import attrgetter
 from types import MappingProxyType
 from typing import Final, Protocol, cast, runtime_checkable
 
 from .policies import MissEffect
-from .types import AuthorizationRequest, Decision, Effect, _freeze_value
+from .types import AuthorizationRequest, Decision, Effect, _freeze_value, _FrozenMapping
 
 POLICY_SCHEMA_VERSION = "access_gate.policy.v1"
 _OPERATOR_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -146,7 +148,17 @@ def _reject_nested_nan(*members: Iterable[object]) -> None:
             _reject_nan(value)
 
 
+# Exact types that answer for their members only. Python's own ``in`` and set
+# operations ask a member's ``==``, which is what ``_equal`` answers for two
+# values of one type in _NAN_FREE_SCALAR_TYPES. The functions below take that way
+# for collections of one such type, as lists of roles, scopes, tags and ids are.
+_PLAIN_COLLECTION_TYPES = frozenset({tuple, frozenset, list, set})
+
+
 def _equals(left: object, right: object) -> bool:
+    left_type, right_type = type(left), type(right)
+    if left_type in _NAN_FREE_SCALAR_TYPES and right_type in _NAN_FREE_SCALAR_TYPES:
+        return left_type is right_type and left == right
     _reject_nested_nan((left, right))
     return _equal(left, right)
 
@@ -338,7 +350,37 @@ def _same_members(
     return all(any(_equal(item, other, budget) for other in right) for item in left)
 
 
+def _plain_sets(
+    left: object, right: object
+) -> tuple[frozenset[object], frozenset[object]] | None:
+    """Two collections as sets, if Python compares their members as ``_equal`` does.
+
+    Only for members whose hashes a caller cannot choose to be the same: see
+    :func:`_count_collisions`. The hash of a smaller integer is its own value.
+    """
+
+    if type(left) not in _PLAIN_COLLECTION_TYPES or type(right) not in _PLAIN_COLLECTION_TYPES:
+        return None
+    both = (cast(Collection[object], left), cast(Collection[object], right))
+    if max(map(len, both)) > MAX_COLLECTION_ITEMS:
+        return None
+    member_types = {*map(type, both[0]), *map(type, both[1])}
+    if member_types == {int}:
+        limit = sys.hash_info.modulus
+        for values in cast(tuple[Collection[int], Collection[int]], both):
+            if values and not (-limit < min(values) and max(values) < limit):
+                return None
+    elif member_types and member_types != {str}:
+        return None
+    return frozenset(both[0]), frozenset(both[1])
+
+
 def _contains(container: object, member: object) -> bool:
+    member_type = type(member)
+    if member_type in _NAN_FREE_SCALAR_TYPES and type(container) in _PLAIN_COLLECTION_TYPES:
+        members = cast(Collection[object], container)
+        if len(members) <= MAX_COLLECTION_ITEMS and {member_type}.issuperset(map(type, members)):
+            return member in members
     values = _required_collection(container, operand="collection")
     _reject_nested_nan(values, (member,))
     budget = _ComparisonBudget()
@@ -346,6 +388,9 @@ def _contains(container: object, member: object) -> bool:
 
 
 def _intersects(left: object, right: object) -> bool:
+    plain = _plain_sets(left, right)
+    if plain is not None:
+        return not plain[0].isdisjoint(plain[1])
     left_values = _required_collection(left, operand="left")
     right_values = _required_collection(right, operand="right")
     _reject_nested_nan(left_values, right_values)
@@ -359,6 +404,9 @@ def _intersects(left: object, right: object) -> bool:
 
 
 def _subset_of(left: object, right: object) -> bool:
+    plain = _plain_sets(left, right)
+    if plain is not None:
+        return plain[0] <= plain[1]
     left_values = _required_collection(left, operand="left")
     right_values = _required_collection(right, operand="right")
     _reject_nested_nan(left_values, right_values)
@@ -374,10 +422,11 @@ def _subset_of(left: object, right: object) -> bool:
 
 
 def _ordered(left: object, right: object, operation: str) -> bool:
-    if not (_is_number(left) and _is_number(right)):
-        raise TypeError("Ordered comparisons require int or float operands.")
-    _reject_nan(left)
-    _reject_nan(right)
+    if type(left) is not int or type(right) is not int:
+        if not (_is_number(left) and _is_number(right)):
+            raise TypeError("Ordered comparisons require int or float operands.")
+        _reject_nan(left)
+        _reject_nan(right)
     left_number = cast(float, left)
     right_number = cast(float, right)
     if operation == "gt":
@@ -472,14 +521,14 @@ class OperatorRegistry:
         except KeyError as error:
             raise KeyError(f"Unknown ABAC operator: {name}") from error
         result = evaluator(left, right)
+        if type(result) is bool:
+            return result
         if isawaitable(result):
             close = getattr(result, "close", None)
             if callable(close):
                 close()
             raise TypeError("ABAC operators must be synchronous.")
-        if not isinstance(result, bool):
-            raise TypeError("ABAC operators must return a boolean.")
-        return result
+        raise TypeError("ABAC operators must return a boolean.")
 
     def copy(self, *, frozen: bool = False) -> OperatorRegistry:
         return OperatorRegistry(self._operators, include_builtins=False, frozen=frozen)
@@ -568,6 +617,24 @@ class Literal:
         return "literal"
 
 
+# What the first segment of a path reads, where that is not the context itself.
+_SUBJECT_PARTS: Final = {
+    "id": attrgetter("identifier"),
+    "authenticated": attrgetter("authenticated"),
+    "roles": attrgetter("roles"),
+    "attributes": attrgetter("attributes"),
+}
+_RESOURCE_PARTS: Final = {
+    "id": attrgetter("identifier"),
+    "kind": attrgetter("kind"),
+    "attributes": attrgetter("attributes"),
+}
+_ACTION_PARTS: Final = {
+    "name": attrgetter("action"),
+    "attributes": attrgetter("action_attributes"),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class AttributeRef:
     """A mapping-only attribute reference; object attribute access is never used."""
@@ -581,38 +648,36 @@ class AttributeRef:
 
     @property
     def label(self) -> str:
-        return f"{self.source.value}.{self.path}"
+        return f"{self.source._value_}.{self.path}"
 
     def to_dict(self) -> dict[str, object]:
         return {"source": self.source.value, "path": self.path}
 
     def resolve(self, request: AuthorizationRequest) -> ResolvedValue:
-        root: object
-        if self.source is AttributeSource.SUBJECT:
-            root = {
-                "id": request.subject.identifier,
-                "authenticated": request.subject.authenticated,
-                "roles": request.subject.roles,
-                "attributes": request.subject.attributes,
-            }
-        elif self.source is AttributeSource.RESOURCE:
-            if request.resource is None:
-                return MISSING
-            root = {
-                "id": request.resource.identifier,
-                "kind": request.resource.kind,
-                "attributes": request.resource.attributes,
-            }
-        elif self.source is AttributeSource.ACTION:
-            root = {"name": request.action, "attributes": request.action_attributes}
+        segments = self.path.split(".")
+        source = self.source
+        current: object
+        if source is AttributeSource.CONTEXT:
+            current = request.context
         else:
-            root = request.context
-
-        current: object = root
-        for segment in self.path.split("."):
-            if not isinstance(current, Mapping) or segment not in current:
+            holder: object
+            if source is AttributeSource.SUBJECT:
+                holder, parts = request.subject, _SUBJECT_PARTS
+            elif source is AttributeSource.RESOURCE:
+                holder, parts = request.resource, _RESOURCE_PARTS
+            else:
+                holder, parts = request, _ACTION_PARTS
+            part = parts.get(segments.pop(0))
+            if part is None or holder is None:
                 return MISSING
-            current = cast(Mapping[str, object], current)[segment]
+            current = part(holder)
+        for segment in segments:
+            if type(current) is _FrozenMapping:
+                current = current.get(segment, MISSING)
+            elif not isinstance(current, Mapping) or segment not in current:
+                return MISSING
+            else:
+                current = cast(Mapping[str, object], current)[segment]
         return current
 
     def compare(self, operator: str, other: Operand | object = _UNSET_OPERAND) -> Comparison:
@@ -819,7 +884,9 @@ class Comparison:
                 **metadata,
             )
         state = ConditionState.MATCH if matched else ConditionState.NO_MATCH
-        return _result(state, "Attribute comparison was evaluated.", **metadata)
+        return ConditionResult(
+            state, "Attribute comparison was evaluated.", MappingProxyType(metadata)
+        )
 
     def to_dict(self) -> dict[str, object]:
         document: dict[str, object] = {
@@ -850,7 +917,7 @@ class AllOf:
         indeterminate = False
         for condition in self.conditions:
             result = condition.evaluate(request, operators)
-            states.append(result.state.value)
+            states.append(result.state._value_)
             if result.state is ConditionState.NO_MATCH:
                 return _result(
                     ConditionState.NO_MATCH,
@@ -893,7 +960,7 @@ class AnyOf:
         indeterminate = False
         for condition in self.conditions:
             result = condition.evaluate(request, operators)
-            states.append(result.state.value)
+            states.append(result.state._value_)
             if result.state is ConditionState.MATCH:
                 return _result(
                     ConditionState.MATCH,
@@ -1029,30 +1096,39 @@ class AttributePolicy:
         if self.actions is not None and request.action not in self.actions:
             return None
         result = self.condition.evaluate(request, self.operators)
-        if isawaitable(result):
-            close = getattr(result, "close", None)
-            if callable(close):
-                close()
-            raise TypeError("ABAC conditions must be synchronous.")
-        if not isinstance(result, ConditionResult):
-            raise TypeError("ABAC conditions must return a ConditionResult.")
+        if type(result) is not ConditionResult:
+            if isawaitable(result):
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                raise TypeError("ABAC conditions must be synchronous.")
+            if not isinstance(result, ConditionResult):
+                raise TypeError("ABAC conditions must return a ConditionResult.")
+        state, evaluation = result.state, result.metadata
+        if type(evaluation) is not MappingProxyType:
+            # From a condition of the application's own: anything else than a
+            # mapping is a failure, whatever the state.
+            evaluation = dict(evaluation)
+        if (
+            state is ConditionState.INDETERMINATE
+            and self.on_indeterminate is MissEffect.ABSTAIN
+            or state is ConditionState.NO_MATCH
+            and self.on_no_match is MissEffect.ABSTAIN
+        ):
+            return None
         metadata: dict[str, object] = {
-            "condition_state": result.state.value,
-            "evaluation": dict(result.metadata),
+            "condition_state": state._value_,
+            "evaluation": dict(evaluation),
         }
         if self.include_policy_document_in_metadata:
             metadata["condition"] = self._condition_document
-        if result.state is ConditionState.INDETERMINATE:
-            if self.on_indeterminate is MissEffect.ABSTAIN:
-                return None
+        if state is ConditionState.INDETERMINATE:
             return Decision.deny(
                 "The attribute condition could not be safely evaluated.",
                 policy=self.name,
                 metadata=metadata,
             )
-        if result.state is ConditionState.NO_MATCH:
-            if self.on_no_match is MissEffect.ABSTAIN:
-                return None
+        if state is ConditionState.NO_MATCH:
             return Decision.deny(
                 "The attribute condition did not match.",
                 policy=self.name,

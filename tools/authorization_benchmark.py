@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 import tracemalloc
 from dataclasses import asdict, dataclass
 
 from access_gate import (
+    AllOf,
     AttributePolicy,
     AuthorizationEngine,
     AuthorizationRequest,
     ContextAttribute,
     Decision,
+    Effect,
     FunctionPolicy,
+    MissEffect,
+    Resource,
+    ResourceAttribute,
     Subject,
+    SubjectAttribute,
+    TenantBoundaryPolicy,
 )
-from access_gate.abac import MAX_COLLECTION_ITEMS
+from access_gate.abac import MAX_COLLECTION_ITEMS, AttributeRef, AttributeSource
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,8 @@ class BenchmarkBudgets:
     engine_build_seconds: float = 5.0
     indexed_decisions_seconds: float = 1.0
     peak_memory_mib: float = 128.0
+    colliding_collection_seconds: float = 0.5
+    attribute_decisions_seconds: float = 0.5
 
 
 def _best_seconds(operation: object, repeats: int) -> float:
@@ -52,8 +62,53 @@ def _require_allow(decision: Decision | None, policy: str) -> None:
         raise RuntimeError(f"benchmark expected an allow from {policy!r}, got {decision!r}.")
 
 
+def _document_engine() -> tuple[AuthorizationEngine, AuthorizationRequest]:
+    """Four policies with six comparisons, about what an application has for one action."""
+
+    subject, resource = SubjectAttribute, ResourceAttribute
+    engine = AuthorizationEngine(
+        [
+            TenantBoundaryPolicy(),
+            AttributePolicy(
+                AllOf(
+                    AttributeRef(AttributeSource.SUBJECT, "roles").contains("editor"),
+                    subject("department").equals(resource("department")),
+                    resource("status").is_in(["draft", "published"]),
+                    subject("level").greater_than_or_equal(2),
+                ),
+                actions={"document.edit"},
+                on_no_match=MissEffect.ABSTAIN,
+                name="editors",
+            ),
+            AttributePolicy(
+                resource("legal_hold").equals(True),
+                actions={"document.edit"},
+                match_effect=Effect.DENY,
+                name="legal hold",
+            ),
+            AttributePolicy(
+                ContextAttribute("device.trusted").not_equals(True),
+                match_effect=Effect.DENY,
+                name="device",
+            ),
+        ]
+    )
+    attributes = {"tenant_id": "t-1", "department": "finance"}
+    request = AuthorizationRequest(
+        Subject(
+            "benchmark-subject",
+            roles=frozenset({"editor", "reader"}),
+            attributes={**attributes, "level": 3},
+        ),
+        "document.edit",
+        Resource("document", "d-1", {**attributes, "status": "draft", "legal_hold": False}),
+        context={"method": "POST", "device": {"trusted": True}},
+    )
+    return engine, request
+
+
 def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
-    """Measure bounded collection matching and action-indexed evaluation."""
+    """Measure bounded collection matching and the evaluation of requests."""
 
     config = config or BenchmarkConfig()
     if min(
@@ -85,6 +140,25 @@ def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
         config.repeats,
     )
 
+    # The worst a caller can send: all of these integers have the same hash, so
+    # that Python compares each of them with all the others to make a set.
+    modulus = sys.hash_info.modulus
+    colliding = AuthorizationRequest(
+        Subject("benchmark-subject"),
+        "records.read",
+        context={
+            "left": [modulus * number for number in range(1, config.collection_items + 1)],
+            "right": [-1],
+        },
+    )
+    decision = collection_policy.evaluate(colliding)
+    if decision is None or decision.allowed:
+        raise RuntimeError(f"benchmark expected a denial from 'collection', got {decision!r}.")
+    colliding_seconds = _best_seconds(
+        lambda: collection_policy.evaluate(colliding),
+        config.repeats,
+    )
+
     tracemalloc.start()
     build_started = time.perf_counter()
     policies = [
@@ -113,11 +187,20 @@ def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
         lambda: [engine.decide(decision_request) for _ in range(config.decisions)],
         config.repeats,
     )
+
+    documents, document_request = _document_engine()
+    _require_allow(documents.decide(document_request), "editors")
+    attribute_decisions_seconds = _best_seconds(
+        lambda: [documents.decide(document_request) for _ in range(config.decisions)],
+        config.repeats,
+    )
     return {
         "collection_seconds": collection_seconds,
         "engine_build_seconds": engine_build_seconds,
         "indexed_decisions_seconds": indexed_decisions_seconds,
         "peak_memory_mib": peak_bytes / (1024 * 1024),
+        "colliding_collection_seconds": colliding_seconds,
+        "attribute_decisions_seconds": attribute_decisions_seconds,
     }
 
 

@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from enum import Enum
 from inspect import isawaitable
+from operator import itemgetter
 from typing import TYPE_CHECKING, cast
 
 from .exceptions import AuthorizationDenied
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 #: The most actions one ``permitted_actions()`` call evaluates.
 MAX_PERMITTED_ACTIONS = 256
+#: The most actions whose policies an engine keeps at hand.
+_MAX_KEPT_ACTIONS = 1_024
 
 
 def action_names(actions: object) -> tuple[str, ...]:
@@ -103,6 +106,8 @@ class AuthorizationEngine:
         self._policies_by_action = {
             action: tuple(indexed) for action, indexed in policies_by_action.items()
         }
+        self._policies_for_any_action = tuple(policy for _, policy in global_policies)
+        self._kept: dict[str, tuple[Policy, ...]] = {}
         self._strategy = strategy or DenyOverrides()
         self._audit_sink = audit_sink
         self._policy_error_mode = policy_error_mode
@@ -385,21 +390,17 @@ class AuthorizationEngine:
             close()
 
     def _policies_for_action(self, action: str) -> tuple[Policy, ...]:
-        targeted = self._policies_by_action.get(action, ())
-        if not targeted:
-            return tuple(policy for _, policy in self._global_policies)
-        selected: list[Policy] = []
-        global_index = 0
-        targeted_index = 0
-        while global_index < len(self._global_policies) and targeted_index < len(targeted):
-            global_item = self._global_policies[global_index]
-            targeted_item = targeted[targeted_index]
-            if global_item[0] < targeted_item[0]:
-                selected.append(global_item[1])
-                global_index += 1
-            else:
-                selected.append(targeted_item[1])
-                targeted_index += 1
-        selected.extend(policy for _, policy in self._global_policies[global_index:])
-        selected.extend(policy for _, policy in targeted[targeted_index:])
-        return tuple(selected)
+        """The policies to ask about an action, in the order they were given."""
+
+        kept = self._kept.get(action)
+        if kept is not None:
+            return kept
+        targeted = self._policies_by_action.get(action)
+        if targeted is None:
+            # A caller can ask for any name, so nothing is kept for this one.
+            return self._policies_for_any_action
+        ordered = sorted((*self._global_policies, *targeted), key=itemgetter(0))
+        selected = tuple(policy for _, policy in ordered)
+        if type(action) is str and len(self._kept) < _MAX_KEPT_ACTIONS:
+            self._kept[action] = selected
+        return selected

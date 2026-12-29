@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import (
+    Collection,
     ItemsView,
     Iterator,
     KeysView,
@@ -13,15 +14,21 @@ from collections.abc import (
     ValuesView,
 )
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from enum import Enum
 from typing import cast
+from uuid import UUID
 
 _MAX_VALUE_DEPTH = 64
 _MAX_VALUE_ITEMS = 100_000
 _MAX_SUBJECT_ROLES = 10_000
-# Exact built-in immutable scalars. Subclasses (bool, str enums, custom ints) are
-# not listed and keep the general isinstance path below.
-_IMMUTABLE_SCALAR_TYPES = frozenset({str, int, float, bytes, type(None)})
+# Exact built-in immutable types that hold nothing else. Subclasses (str enums,
+# custom ints) are not listed and keep the general isinstance path below.
+_IMMUTABLE_SCALAR_TYPES = frozenset(
+    {str, int, float, bool, bytes, type(None), Decimal, UUID, date, datetime}
+)
+_TEXT = frozenset({str})
 
 
 class _FrozenMapping(Mapping[object, object]):
@@ -40,6 +47,14 @@ class _FrozenMapping(Mapping[object, object]):
 
     def __len__(self) -> int:
         return len(self.__values)
+
+    # Mapping has both already, as an attempt to read the key: every comparison
+    # reads attributes, so they ask the dictionary.
+    def __contains__(self, key: object) -> bool:
+        return key in self.__values
+
+    def get(self, key: object, default: object = None) -> object:
+        return self.__values.get(key, default)
 
     def __repr__(self) -> str:
         return f"_FrozenMapping({self.__values!r})"
@@ -68,8 +83,29 @@ def _freeze_value(
     if item_count is None:
         item_count = [0]
 
-    if value_type is not dict and isinstance(value, _FrozenMapping):
+    # A plain container of scalars, as most are, is copied whole. The copy is
+    # what is looked at: nothing else can change it in the meantime.
+    snapshot: object = None
+    members: Collection[object] = ()
+    if value_type is dict:
+        items = dict(cast(dict[object, object], value))
+        snapshot, members = _FrozenMapping(items), items.values()
+    elif value_type is list or value_type is tuple:
+        snapshot = members = tuple(cast(Collection[object], value))
+    elif value_type is frozenset or value_type is set:
+        snapshot = members = frozenset(cast(Collection[object], value))
+    elif isinstance(value, _FrozenMapping):
         return value
+    if (
+        snapshot is not None
+        and depth < max_depth
+        and item_count[0] + len(members) <= _MAX_VALUE_ITEMS
+        and _IMMUTABLE_SCALAR_TYPES.issuperset(map(type, members))
+    ):
+        item_count[0] += len(members)
+        return snapshot
+    # What one level down is no container needs no call of its own.
+    scalars = _IMMUTABLE_SCALAR_TYPES if depth < max_depth else frozenset()
 
     if isinstance(value, dict) or isinstance(value, Mapping):
         identity = id(value)
@@ -82,13 +118,17 @@ def _freeze_value(
                 item_count[0] += 1
                 if item_count[0] > _MAX_VALUE_ITEMS:
                     raise ValueError(f"{field_name} contains too many values.")
-                frozen[key] = _freeze_value(
-                    child,
-                    field_name=field_name,
-                    depth=depth + 1,
-                    seen=seen,
-                    item_count=item_count,
-                    max_depth=max_depth,
+                frozen[key] = (
+                    child
+                    if type(child) in scalars
+                    else _freeze_value(
+                        child,
+                        field_name=field_name,
+                        depth=depth + 1,
+                        seen=seen,
+                        item_count=item_count,
+                        max_depth=max_depth,
+                    )
                 )
             return _FrozenMapping(frozen)
         finally:
@@ -106,7 +146,9 @@ def _freeze_value(
                 if item_count[0] > _MAX_VALUE_ITEMS:
                     raise ValueError(f"{field_name} contains too many values.")
                 frozen_items.append(
-                    _freeze_value(
+                    child
+                    if type(child) in scalars
+                    else _freeze_value(
                         child,
                         field_name=field_name,
                         depth=depth + 1,
@@ -174,9 +216,9 @@ def _freeze_value(
 
 
 def _freeze_mapping(value: Mapping[str, object], *, field_name: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
+    if type(value) is not dict and not isinstance(value, Mapping):
         raise TypeError(f"{field_name} must be a mapping.")
-    if not all(isinstance(key, str) for key in value):
+    if not _TEXT.issuperset(map(type, value)) and not all(isinstance(key, str) for key in value):
         raise TypeError(f"{field_name} keys must be strings.")
     frozen = _freeze_value(value, field_name=field_name)
     if not isinstance(frozen, Mapping):  # pragma: no cover - guarded above

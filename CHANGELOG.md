@@ -270,6 +270,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Guides: framework adapters, the `accessgate` command and editor support, and
   logs and metrics.
 
+### Changed
+
+- Decisions of attribute policies are about twice as fast, with the same
+  results: four policies with six comparisons took 27 instead of 63
+  microseconds on the machine it was measured on. How many roles a subject has
+  no longer matters much: with 51 of them, asking whether one is among them
+  took 10 instead of 28 microseconds. The engine selects the policies for an
+  action once, requests with plain values are copied faster, and so is a line
+  of the audit log written. `python -m tools.authorization_benchmark`
+  measures these too and enforces a limit for them.
+
 ### Fixed
 
 - The linter, which is new after 1.2: `accessgate lint`, the `lint_policies`

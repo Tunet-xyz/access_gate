@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from access_gate import (
     AuditSink,
@@ -263,6 +265,33 @@ def test_a_hostile_identifier_cannot_forge_or_break_a_log_line(
     assert event["effect"] == "deny"
 
 
+def _cleaned(value: str) -> str:
+    """What a logged string is by definition, the equivalence oracle."""
+
+    examined = value[: observability._MAX_EXAMINED_CHARS]
+    examined = observability._ANSI_ESCAPE_SEQUENCE.sub("", examined)
+    examined = observability._CONTROL_CHARACTER.sub("", examined)
+    return examined[: observability.MAX_LOGGED_STRING_CHARS]
+
+
+def test_every_character_that_must_not_be_logged_is_removed() -> None:
+    # Text that is all printable is taken as it is, so no such character may be.
+    for character in map(chr, range(sys.maxunicode + 1)):
+        assert observability._loggable(character) == _cleaned(character), ascii(character)
+
+
+@settings(max_examples=500, deadline=None)
+@given(
+    st.lists(
+        st.text(max_size=5)
+        | st.sampled_from(["\x1b[31m", "\x9b", "\x1b]0;x\x07", "m", "\n", "a" * 450]),
+        max_size=12,
+    ).map("".join)
+)
+def test_logged_text_matches_its_definition(value: str) -> None:
+    assert observability._loggable(value) == _cleaned(value)
+
+
 def test_every_logged_string_is_cut_to_500_characters(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="access_gate.audit")
     subject = Subject("s" * 100_000)
@@ -295,7 +324,7 @@ def test_nothing_is_rendered_when_the_logger_is_not_enabled_for_the_level(
         raise AssertionError("the decision was rendered")
 
     caplog.set_level(logging.WARNING, logger="access_gate.audit")
-    monkeypatch.setattr(json, "dumps", fail)
+    monkeypatch.setattr(observability._ENCODER, "encode", fail)
     sink = LoggingAuditSink()
 
     sink.record(request(), ALLOW)
