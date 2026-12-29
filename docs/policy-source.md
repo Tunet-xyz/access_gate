@@ -49,6 +49,7 @@ does not start without policies.
 | The document does not verify, is older than the stored or configured sequence, is for another audience, is not valid yet, or has expired | `PolicyIntegrityError` |
 | `engine_factory` raises | That exception |
 | `engine_factory` returns something that is not an `AuthorizationEngine` | `TypeError` |
+| The policy set breaks one of the `invariants`, or is not proved to keep it | `PolicyInvariantError` |
 | The sequence store cannot be read or written, or holds something that is not a sequence | `SequenceStoreError` |
 
 `algorithms` and `key_ids` have no default. They pin what the deployment signs
@@ -91,13 +92,15 @@ and `fingerprint` of the release in use after the refresh, and a `reason`.
 | The current sequence with different policies | `REJECTED` | The release in use keeps serving. A sequence names exactly one release |
 | A lower sequence than the release in use, the stored sequence or `minimum_sequence` | `REJECTED` | The release in use keeps serving |
 | A bad signature, an unpinned algorithm or key, another audience, a release that has expired or is not valid yet, or anything that is not a signed policy set | `REJECTED` | The release in use keeps serving |
+| A release that breaks [a rule every release must keep](#rules-every-release-must-keep), or is not proved to keep it | `REJECTED` | The release in use keeps serving |
 | Nothing: the source cannot be read | `REJECTED` | The release in use keeps serving |
 
-A newer release is taken into use in three steps: `engine_factory(release)`
-builds the new engine, then the sequence store saves the new sequence, then
-the engine is swapped in one assignment. If the factory raises or returns
-something else, or the sequence cannot be saved, the result is `REJECTED` and
-the old engine keeps serving. A sequence is never recorded for a release that
+A newer release is taken into use in four steps: `engine_factory(release)`
+builds the new engine, the `invariants` are checked against it, the sequence
+store saves the new sequence, and the engine is swapped in one assignment. If
+the factory raises or returns something else, an invariant refuses the
+release, or the sequence cannot be saved, the result is `REJECTED` and the old
+engine keeps serving. A sequence is never recorded for a release that
 is not serving.
 
 The minimum sequence for every load is the largest of `minimum_sequence`, the
@@ -107,11 +110,93 @@ The `reason` is fixed text, such as `The policy signature is invalid.` or
 `The policy source could not be read.` It never holds document content, file
 content, or the message of an exception from the source, the verifier or the
 factory. `sequence` and `fingerprint` never describe a document that was
-refused.
+refused. `proof` is what is known of each invariant for the release that was
+read, when the refresh got as far as checking them.
 
 To renew a release that is about to expire, sign the policies again with a
 higher sequence. The same sequence with a later expiry is `UNCHANGED`: the
 release in use keeps the expiry it was loaded with.
+
+## Rules every release must keep
+
+A signature shows who published a release, not that its policies are right.
+`invariants` are rules that the application states in its own code and that no
+release may break for any request, whoever signed it:
+
+```python
+from access_gate import (
+    AllOf,
+    AttributeRef,
+    AttributeSource,
+    Not,
+    ResourceAttribute,
+    SubjectAttribute,
+)
+from access_gate.proofs import Invariant
+
+ROLES = AttributeRef(AttributeSource.SUBJECT, "roles")
+TENANT, OWNING_TENANT = SubjectAttribute("tenant_id"), ResourceAttribute("tenant_id")
+
+managed = ManagedPolicySet(
+    FilePolicySource("/etc/myapp/policies.signed.json"),
+    verifier,
+    engine_factory=build_engine,
+    algorithms={"ed25519"},
+    key_ids={"release-2027"},
+    invariants=[
+        Invariant(
+            "only admins delete",
+            expect="deny",
+            actions={"document.delete"},
+            when=Not(ROLES.contains("admin")),
+        ),
+        Invariant(
+            "another tenant's data is out of reach",
+            expect="deny",
+            when=TENANT.not_equals(OWNING_TENANT),
+        ),
+        Invariant(
+            "admins are never locked out of their own tenant",
+            expect="allow",
+            actions={"user.manage"},
+            when=AllOf(ROLES.contains("admin"), TENANT.equals(OWNING_TENANT)),
+        ),
+    ],
+)
+```
+
+[Proving a rule for every request](policy-proofs.md) explains how to write an
+invariant and what a proof rests on. `invariants_from_dict()` reads them from
+the file that `accessgate prove` uses. Here:
+
+- They are checked against the engine that `engine_factory` returned, so
+  policies added in code count too.
+- A release that breaks one is refused with the reason `The new release
+  breaks an invariant.` The result's `proof.violated` holds a request that
+  breaks it and the decision that request would have got.
+- A release for which an invariant is `unknown` is refused as well, with the
+  reason `An invariant could not be proved for the new release.`
+  `allow_unknown_invariants=True` accepts it and logs which rules are not
+  guaranteed. It never accepts a violation.
+- An invariant that applies to no request protects nothing. That is logged as
+  a warning when a release is taken into use.
+- `managed.proof` is what is known of each invariant for the release in use.
+
+A release that is refused stays in the source, where a process that starts
+reads it and raises `PolicyInvariantError`. So run `accessgate prove` with the
+same rules before a release is published, and treat this check as the last
+line. Publish the correction with a higher sequence.
+
+**Time.** The check runs in the thread that refreshes, once for each new
+release in each process. It takes about 30 microseconds a case: for four
+invariants, about 0.3 seconds with 12 policies, 1 second with 40, and 3 seconds
+with 160, where one of them reached the limit, on one server core. `accessgate prove` prints the number of cases,
+and `invariant_max_requests` (50,000) bounds them for each invariant: one that
+needs more is `unknown`. A document that was refused is not checked again until
+it changes or `refresh()` is called. Where a request must not wait that long,
+and in an application that decides on an event loop, set
+`refresh_interval=None` and refresh from a job of your own, for example with
+`await asyncio.to_thread(managed.refresh)`.
 
 ## Triggering a refresh
 
@@ -284,7 +369,8 @@ The logger is `access_gate.policy_source`.
 | Level | When | Fields |
 | --- | --- | --- |
 | `INFO` | A release is loaded at start, or a newer one is accepted | `sequence`, `fingerprint`, `key_id` |
-| `WARNING` | A refresh is rejected | The fixed reason |
+| `WARNING` | A refresh is rejected | The fixed reason, and the names of the invariants that refused the release |
+| `WARNING` | A release is taken into use with invariants that are unknown, or that apply to no request | `sequence` and their names |
 | `WARNING` | `on_refresh` raised | The exception's type |
 | `ERROR` | The release in use has expired and decisions are denied | `sequence` |
 
@@ -308,6 +394,9 @@ source, the verifier or the factory are never logged.
 | `operators` | `None` | The `OperatorRegistry` for policies that use custom operators |
 | `clock`, `monotonic` | `time.time`, `time.monotonic` | Replace them in tests |
 | `on_refresh` | `None` | Called with every `RefreshResult` |
+| `invariants` | None | Rules every release must keep for every request, as `Invariant` objects |
+| `allow_unknown_invariants` | `False` | Accept a release for which an invariant could not be proved |
+| `invariant_max_requests` | `50000` | The most cases to check for one invariant |
 
 ## What it does not do
 
@@ -324,3 +413,6 @@ source, the verifier or the factory are never logged.
   code belong in `engine_factory`.
 - It does not protect the sequence store. Who can write it is a deployment
   decision.
+- It does not judge what your code puts in a request. An invariant holds for
+  every request the engine could be given, so it is as good as the roles and
+  attributes your resolvers supply.

@@ -15,7 +15,7 @@ Django adapter. These documents go further.
 | [Role inheritance](roles.md) | `RoleHierarchy` and `RolePolicy(hierarchy=...)`: which roles include which others, the limits, and what inheritance does not do |
 | [Filtering lists by policy](filtering.md) | `engine.resource_filter()`: the rows a subject may see as a condition for a Django or SQLAlchemy query, the schema, what cannot be filtered, nulls, and collations |
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |
-| [Reloading a signed policy set](policy-source.md) | `ManagedPolicySet`: load a signed policy set from a file or a callable, refresh it safely while running, the sequence store, and expiry |
+| [Reloading a signed policy set](policy-source.md) | `ManagedPolicySet`: load a signed policy set from a file or a callable, refresh it safely while running, refuse a release that breaks a rule of yours, the sequence store, and expiry |
 | [Django REST Framework, FastAPI, Starlette and Flask](frameworks.md) | The framework adapters: a permission class, a dependency and a decorator, and what each one does not cover |
 | [Finding routes that nothing guards](route-audit.md) | `access_gate.routes`: list every route of a Django, Flask, FastAPI or Starlette application with the decision in front of it, fail a test or a build for one that has none, exemptions with reasons, and what the audit cannot see |
 | [MCP servers (FastMCP)](fastmcp.md) | Decide every tool call, resource read, prompt and list of a FastMCP server, map a tool to the object a call touches, and hide what a caller may not use |

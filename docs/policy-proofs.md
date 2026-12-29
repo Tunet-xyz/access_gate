@@ -228,6 +228,14 @@ policy, or for another reason, is not a difference here.
 `--fail-on widened` stops a change that allows any request the current
 policies deny, and one where that could not be ruled out.
 
+## Refusing a release that breaks a rule
+
+`ManagedPolicySet(..., invariants=INVARIANTS)` checks the same rules in the
+running application, each time a new signed release arrives and before it is
+used. A release that breaks one is refused, whoever signed it, and the release
+in use keeps serving. See
+[rules every release must keep](policy-source.md#rules-every-release-must-keep).
+
 ## What a proof does not cover
 
 - **The request.** A proof is about every request the engine could be given.

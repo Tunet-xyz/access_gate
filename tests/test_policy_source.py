@@ -17,7 +17,11 @@ from typing import Any
 import pytest
 
 from access_gate import (
+    AllOf,
+    AnyOf,
     AttributePolicy,
+    AttributeRef,
+    AttributeSource,
     AuthorizationDenied,
     AuthorizationEngine,
     AuthorizationRequest,
@@ -28,19 +32,25 @@ from access_gate import (
     FileSequenceStore,
     ManagedPolicySet,
     MemorySequenceStore,
+    MissEffect,
+    Not,
     OperatorRegistry,
     PolicyIntegrityError,
+    PolicyInvariantError,
     PolicySetRelease,
     PolicySourceError,
     RefreshResult,
     RefreshStatus,
+    RolePolicy,
     SequenceStoreError,
     StepOutcome,
     Subject,
+    SubjectAttribute,
     dumps_signed_policy_set,
 )
 from access_gate import integrity as integrity_module
 from access_gate import policy_source as module
+from access_gate.proofs import Invariant, ProofReport
 
 SECRET = b"release-secret"
 ISSUED = 1_800_000_000
@@ -2032,3 +2042,257 @@ def test_the_lock_is_released_when_a_refresh_is_interrupted(harness: Harness) ->
 
     assert managed.decide(REQUEST).policy == "v1"
     assert managed.refresh().status is RefreshStatus.UPDATED
+
+
+# --- invariants --------------------------------------------------------------
+
+TRUSTED = ContextAttribute("device.trusted").equals(True)
+KNOWN_DEVICES = Invariant(
+    "only trusted devices read",
+    expect="deny",
+    actions={READ},
+    when=ContextAttribute("device.trusted").equals(False),
+)
+OWNERS_READ = Invariant(
+    "a trusted device is never locked out", expect="allow", actions={READ}, when=TRUSTED
+)
+VIP_ANYWHERE = AnyOf(TRUSTED, SubjectAttribute("vip").equals(True))
+TAGGED = AllOf(TRUSTED, ContextAttribute("tags").contains(MARKER))
+
+
+def ruled(sequence: int, condition: Any) -> str:
+    """A signed release with one policy, which allows reading when ``condition`` matches."""
+
+    return dumps_signed_policy_set(
+        [AttributePolicy(condition, actions={READ}, name=f"v{sequence} {MARKER}")],
+        HmacSigner(),
+        sequence=sequence,
+        issued_at=ISSUED,
+    )
+
+
+def test_a_release_that_breaks_an_invariant_is_not_taken_into_use(
+    harness: Harness, log: pytest.LogCaptureFixture
+) -> None:
+    store = MemorySequenceStore()
+    managed = harness.managed(invariants=[KNOWN_DEVICES], sequence_store=store)
+    before = managed.engine
+    assert managed.proof is not None and managed.proof.ok
+    log.clear()
+
+    harness.source.document = ruled(2, VIP_ANYWHERE)
+    result = managed.refresh()
+
+    assert result.status is RefreshStatus.REJECTED and result.sequence == 1
+    assert result.reason == "The new release breaks an invariant."
+    assert managed.engine is before and store.load() == 1
+    # The proof is of the release that was refused, with a request it really allows.
+    assert result.proof is not None and result.proof is not managed.proof
+    (broken,) = result.proof.violated
+    assert broken.invariant is KNOWN_DEVICES and broken.counterexample is not None
+    refused = AuthorizationEngine([AttributePolicy(VIP_ANYWHERE, actions={READ})])
+    assert refused.decide(broken.counterexample).allowed
+    assert not managed.decide(broken.counterexample).allowed
+    assert harness.results == [result]
+    assert levels(log) == [
+        (
+            logging.WARNING,
+            "Policy set refresh rejected: The new release breaks an invariant. "
+            "Invariants: 'only trusted devices read'",
+        )
+    ]
+
+    # A correction with a higher sequence is taken into use.
+    harness.source.document = ruled(3, TRUSTED)
+    corrected = managed.refresh()
+    assert corrected.status is RefreshStatus.UPDATED and store.load() == 3
+    assert corrected.proof is managed.proof and managed.proof is not None and managed.proof.ok
+
+
+def test_a_release_that_locks_someone_out_is_refused_alike(harness: Harness) -> None:
+    managed = harness.managed(invariants=[KNOWN_DEVICES, OWNERS_READ])
+
+    harness.source.document = ruled(2, AllOf(TRUSTED, SubjectAttribute("vip").equals(True)))
+    result = managed.refresh()
+
+    assert result.status is RefreshStatus.REJECTED and result.proof is not None
+    assert [item.invariant for item in result.proof.violated] == [OWNERS_READ]
+    assert managed.decide(REQUEST).allowed
+
+
+def test_the_first_release_must_keep_the_invariants(harness: Harness) -> None:
+    store = FailingStore()
+    harness.source.document = ruled(1, VIP_ANYWHERE)
+    with pytest.raises(PolicyInvariantError) as caught:
+        harness.managed(invariants=[KNOWN_DEVICES, OWNERS_READ], sequence_store=store)
+
+    error = caught.value
+    assert str(error) == "The policy set breaks 1 invariant(s): 'only trusted devices read'."
+    assert isinstance(error, ValueError) and MARKER not in str(error)
+    assert [item.invariant for item in error.report.violated] == [KNOWN_DEVICES]
+    assert store.saved == []
+
+    harness.source.document = ruled(1, TAGGED)
+    with pytest.raises(PolicyInvariantError) as caught:
+        harness.managed(invariants=[KNOWN_DEVICES], sequence_store=store)
+    assert str(caught.value) == (
+        "The policy set is not proved to keep 1 invariant(s): 'only trusted devices read'."
+    )
+    assert store.saved == []
+
+
+def test_an_invariant_that_is_unknown_refuses_a_release_unless_allowed(
+    harness: Harness, log: pytest.LogCaptureFixture
+) -> None:
+    strict = harness.managed(invariants=[KNOWN_DEVICES])
+    lenient = harness.managed(invariants=[KNOWN_DEVICES], allow_unknown_invariants=True)
+    log.clear()
+    harness.source.document = ruled(2, TAGGED)
+
+    refused = strict.refresh()
+    assert refused.status is RefreshStatus.REJECTED and strict.release.sequence == 1
+    assert refused.reason == "An invariant could not be proved for the new release."
+    assert refused.proof is not None and refused.proof.unknown and not refused.proof.violated
+
+    accepted = lenient.refresh()
+    assert accepted.status is RefreshStatus.UPDATED and lenient.release.sequence == 2
+    assert accepted.proof is lenient.proof and accepted.proof is not None
+    assert [item.invariant for item in accepted.proof.unknown] == [KNOWN_DEVICES]
+    messages = [message for level, message in levels(log) if level == logging.WARNING]
+    assert messages == [
+        "Policy set refresh rejected: An invariant could not be proved for the new release. "
+        "Invariants: 'only trusted devices read'",
+        "Policy set sequence=2: invariants that could not be proved and are not guaranteed: "
+        "'only trusted devices read'",
+    ]
+    assert MARKER not in log.text
+
+    # Allowing the unknown never allows a violation.
+    harness.source.document = ruled(3, AnyOf(TAGGED, SubjectAttribute("vip").equals(True)))
+    assert lenient.refresh().reason == "The new release breaks an invariant."
+
+
+def test_policies_added_by_the_factory_are_covered(harness: Harness) -> None:
+    def with_support(verified: PolicySetRelease) -> AuthorizationEngine:
+        support = RolePolicy({"support"}, actions={READ}, name="support")
+        return AuthorizationEngine([*verified.policies, support])
+
+    signed = AttributePolicy(TRUSTED, actions={READ}, on_no_match=MissEffect.ABSTAIN)
+    harness.source.document = dumps_signed_policy_set(
+        [signed], HmacSigner(), sequence=1, issued_at=ISSUED
+    )
+    assert harness.managed(invariants=[KNOWN_DEVICES]).proof
+    with pytest.raises(PolicyInvariantError):
+        harness.managed(engine_factory=with_support, invariants=[KNOWN_DEVICES])
+    support_too = Invariant(
+        "only trusted devices and support read",
+        expect="deny",
+        actions={READ},
+        when=AllOf(
+            ContextAttribute("device.trusted").equals(False),
+            Not(AttributeRef(AttributeSource.SUBJECT, "roles").contains("support")),
+        ),
+    )
+    assert harness.managed(engine_factory=with_support, invariants=[support_too]).proof
+
+
+def test_a_refused_document_is_checked_again_only_when_asked(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked: list[AuthorizationEngine] = []
+    real = module.prove
+
+    def counted(engine: AuthorizationEngine, *arguments: Any, **options: Any) -> ProofReport:
+        checked.append(engine)
+        return real(engine, *arguments, **options)
+
+    monkeypatch.setattr(module, "prove", counted)
+    managed = harness.managed(invariants=[KNOWN_DEVICES], refresh_interval=60.0)
+    harness.source.document = ruled(2, VIP_ANYWHERE)
+    assert len(checked) == 1
+
+    for _ in range(3):
+        harness.monotonic.now += 60
+        assert not managed.decide(UNTRUSTED).allowed
+    assert len(checked) == 2 and len(harness.results) == 3
+    # The same result, proof included. A result has a hash, whatever its proof holds.
+    assert harness.results[0] == harness.results[1] == harness.results[2]
+    assert len(set(harness.results)) == 1 and harness.results[0].proof is not None
+
+    assert managed.refresh() == harness.results[0] and len(checked) == 3
+    # The verdict is about that document only.
+    harness.source.document = ruled(3, VIP_ANYWHERE)
+    harness.monotonic.now += 60
+    managed.decide(REQUEST)
+    assert len(checked) == 4 and managed.release.sequence == 1
+    harness.source.document = ruled(4, TRUSTED)
+    harness.monotonic.now += 60
+    managed.decide(REQUEST)
+    assert len(checked) == 5 and managed.release.sequence == 4
+
+
+def test_invariants_that_cannot_be_checked_refuse_the_release(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, log: pytest.LogCaptureFixture
+) -> None:
+    managed = harness.managed(invariants=[KNOWN_DEVICES])
+
+    def failing(*arguments: Any, **options: Any) -> ProofReport:
+        raise RuntimeError(MARKER)
+
+    monkeypatch.setattr(module, "prove", failing)
+    harness.source.document = ruled(2, TRUSTED)
+    result = managed.refresh()
+
+    assert result.status is RefreshStatus.REJECTED and result.proof is None
+    assert result.reason == "The invariants could not be checked for the new release."
+    assert managed.release.sequence == 1 and MARKER not in log.text
+    with pytest.raises(RuntimeError, match=MARKER):
+        harness.managed(invariants=[KNOWN_DEVICES])
+
+
+def test_an_invariant_that_applies_to_nothing_is_reported(
+    harness: Harness, log: pytest.LogCaptureFixture
+) -> None:
+    contradiction = AllOf(TRUSTED, ContextAttribute("device.trusted").equals(False))
+    empty = [
+        Invariant(f"never\napplies {number}", expect="deny", when=contradiction)
+        for number in range(7)
+    ]
+
+    managed = harness.managed(invariants=[*empty, KNOWN_DEVICES])
+
+    assert managed.proof is not None and managed.proof.ok
+    (warning,) = [message for level, message in levels(log) if level == logging.WARNING]
+    assert warning == (
+        "Policy set sequence=1: invariants that apply to no request and protect nothing: "
+        + ", ".join(rf"'never\napplies {number}'" for number in range(5))
+        + " and 2 more"
+    )
+
+
+def test_the_most_requests_for_an_invariant_can_be_set(harness: Harness) -> None:
+    with pytest.raises(PolicyInvariantError) as caught:
+        harness.managed(invariants=[KNOWN_DEVICES], invariant_max_requests=1)
+    (unsettled,) = caught.value.report.unknown
+    assert unsettled.requests_checked == 1
+
+    for arguments in (
+        {"invariants": [KNOWN_DEVICES, "only admins delete"]},
+        {"invariants": 1},
+        {"allow_unknown_invariants": "yes"},
+    ):
+        with pytest.raises(TypeError):
+            harness.managed(**arguments)
+    for limit in (0, True, 1.5):
+        with pytest.raises(ValueError, match="invariant_max_requests"):
+            harness.managed(invariant_max_requests=limit)
+
+
+def test_without_invariants_nothing_is_proved(harness: Harness) -> None:
+    managed = harness.managed()
+    harness.source.document = ruled(2, VIP_ANYWHERE)
+
+    result = managed.refresh()
+
+    assert result.status is RefreshStatus.UPDATED and result.proof is None
+    assert managed.proof is None

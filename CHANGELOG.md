@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown invariant; `--allow-unknown`, `--strict`, `--max-requests` and
   `--json` adjust that. The MCP tool `prove_invariants` does the same for an
   agent. See `docs/policy-proofs.md`.
+- `ManagedPolicySet(invariants=...)`: rules stated in the application's code
+  that every signed release must keep for every request. They are proved
+  against the engine a release would produce, code policies included, before
+  the release is used. One that breaks a rule is refused, at start with
+  `PolicyInvariantError` and on a refresh with `REJECTED`, and
+  `RefreshResult.proof` holds a request that breaks it. So is one for which a
+  rule is `unknown`, unless `allow_unknown_invariants=True`.
+  `ManagedPolicySet.proof` is the state of the release in use. See
+  `docs/policy-source.md`.
 - `accessgate diff --old FILE... --new FILE...` without `--cases` compares
   the two policy sets for every request: for each action, whether the new
   policies are equivalent, wider, narrower or incomparable, with a real

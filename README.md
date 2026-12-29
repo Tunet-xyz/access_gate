@@ -432,6 +432,8 @@ without policy evaluation through the same audit path.
   allowed document.delete" or "a tenant mismatch is always denied", and
   `accessgate prove` answers proved, violated with a real request that
   breaks it, or unknown. Unknown is never counted as proved.
+  `ManagedPolicySet(invariants=...)` holds every signed release to the same
+  rules while the application runs, and refuses one that breaks them.
 - [Logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md): a structured log line for every
   decision, and counters for Prometheus, OpenTelemetry or any metrics client.
 - [Finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md) (new after 1.2):

@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from inspect import isawaitable
 from pathlib import Path
@@ -41,6 +41,7 @@ from .integrity import (
     _validated_clock_skew,
     loads_signed_policy_set,
 )
+from .proofs import DEFAULT_MAX_REQUESTS, Invariant, ProofReport, ProofResult, prove
 from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Resource, Subject
 
@@ -57,6 +58,7 @@ MAX_RETRY_INTERVAL = 3_600.0
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _READ_CHUNK_BYTES = 1_048_576
+_MAX_NAMED = 5
 # The largest sequence has 16 digits; a trailing newline is allowed.
 _MAX_SEQUENCE_FILE_BYTES = 17
 _SEQUENCE_TEXT = re.compile(rb"(0|[1-9][0-9]{0,15})\n?")
@@ -70,6 +72,9 @@ _REASON_STORE_READ = "The sequence store could not be read."
 _REASON_STORE_WRITE = "The new sequence could not be stored."
 _REASON_SEQUENCE_REUSED = "The release reuses the current sequence for different policies."
 _REASON_ENGINE = "The engine could not be built for the new release."
+_REASON_INVARIANT = "The new release breaks an invariant."
+_REASON_UNPROVED = "An invariant could not be proved for the new release."
+_REASON_UNCHECKED = "The invariants could not be checked for the new release."
 _REASON_EXPIRED = "The policy set has expired and the source holds no newer release."
 _REASON_INVALID = "The signed policy set is invalid."
 _REASON_TOO_LARGE = "The signed policy document exceeds the size limit."
@@ -120,6 +125,21 @@ class PolicySourceError(ValueError):
 
 class SequenceStoreError(PolicySourceError):
     """Raised when the last accepted sequence cannot be read or stored."""
+
+
+class PolicyInvariantError(ValueError):
+    """Raised at start when the policy set breaks, or is not proved to keep, an invariant.
+
+    The message names the invariants. ``report`` holds the rest, a request
+    that breaks one included.
+    """
+
+    def __init__(self, message: str, report: ProofReport) -> None:
+        super().__init__(message, report)
+        self.report = report
+
+    def __str__(self) -> str:
+        return str(self.args[0])
 
 
 class PolicySource(Protocol):
@@ -372,13 +392,17 @@ class RefreshResult:
 
     ``sequence`` and ``fingerprint`` describe the release in use after the
     refresh, never a document that was refused. ``reason`` is fixed text: it
-    holds no document content and no exception message.
+    holds no document content and no exception message. ``proof`` is what is
+    known of each invariant for the release that was read, when the refresh
+    got as far as checking them.
     """
 
     status: RefreshStatus
     sequence: int
     fingerprint: str
     reason: str
+    # A request that breaks an invariant holds mappings, which have no hash.
+    proof: ProofReport | None = field(default=None, hash=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +412,7 @@ class _Serving:
     engine: AuthorizationEngine
     release: PolicySetRelease
     digest: bytes
+    proof: ProofReport | None
 
 
 def _digest(document: str) -> bytes:
@@ -426,6 +451,14 @@ def _pinned(values: Collection[str], *, field_name: str, max_length: int) -> fro
     return accepted
 
 
+def _named(results: Collection[ProofResult]) -> str:
+    """The invariants' names for a message: the application's own words, escaped."""
+
+    names = [repr(result.invariant.name) for result in results]
+    shown = ", ".join(names[:_MAX_NAMED])
+    return shown if len(names) <= _MAX_NAMED else f"{shown} and {len(names) - _MAX_NAMED} more"
+
+
 def _loader_reason(error: Exception) -> str:
     message = str(error) if isinstance(error, PolicyIntegrityError) else ""
     return message if message in _LOADER_REASONS else _REASON_INVALID
@@ -452,6 +485,15 @@ class ManagedPolicySet:
     ``engine_factory`` that fails, or a sequence that cannot be stored. The new
     engine is built first, then the sequence is stored, then the engine is
     swapped in one assignment.
+
+    ``invariants`` are rules every release must obey for every request (see
+    :mod:`access_gate.proofs`), whoever signed it. They are checked against
+    the engine ``engine_factory`` built, policies added in code included. A
+    release that breaks one is refused like any other that is not valid, and
+    so is one for which an invariant is ``unknown``, unless
+    ``allow_unknown_invariants`` is true. The constructor raises
+    :class:`PolicyInvariantError` for them. The thread that refreshes does the
+    checking.
 
     When the release in use passes ``expires_at`` (plus ``clock_skew``) and no
     newer one has been accepted, every decision is a denial by
@@ -483,6 +525,9 @@ class ManagedPolicySet:
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         on_refresh: Callable[[RefreshResult], None] | None = None,
+        invariants: Iterable[Invariant] = (),
+        allow_unknown_invariants: bool = False,
+        invariant_max_requests: int = DEFAULT_MAX_REQUESTS,
     ) -> None:
         if not callable(getattr(source, "read", None)):
             raise TypeError("source must have a read() method.")
@@ -501,6 +546,17 @@ class ManagedPolicySet:
             raise TypeError("clock and monotonic must be callable.")
         if on_refresh is not None and not callable(on_refresh):
             raise TypeError("on_refresh must be callable.")
+        self._invariants = tuple(invariants)
+        if not all(isinstance(invariant, Invariant) for invariant in self._invariants):
+            raise TypeError("invariants must be Invariant objects.")
+        if not isinstance(allow_unknown_invariants, bool):
+            raise TypeError("allow_unknown_invariants must be a boolean.")
+        if type(invariant_max_requests) is not int or invariant_max_requests < 1:
+            raise ValueError("invariant_max_requests must be a positive integer.")
+        self._allow_unknown_invariants = allow_unknown_invariants
+        self._invariant_max_requests = invariant_max_requests
+        #: The last document an invariant refused, with the reason and the proof.
+        self._refused: tuple[bytes, str, ProofReport] | None = None
         self._source = source
         self._verifier = verifier
         self._engine_factory = engine_factory
@@ -540,14 +596,22 @@ class ManagedPolicySet:
         document = _read_text(source.read)
         release = self._verify(document, now, max(self._minimum_sequence, stored or 0))
         engine = self._build_engine(release)
+        proof = self._prove(engine)
+        if proof is not None and self._refusal(proof) is not None:
+            broken = proof.violated or proof.unknown
+            verb = "breaks" if proof.violated else "is not proved to keep"
+            raise PolicyInvariantError(
+                f"The policy set {verb} {len(broken)} invariant(s): {_named(broken)}.", proof
+            )
         self._store_sequence(release.sequence)
-        self._serving = _Serving(engine, release, _digest(document))
+        self._serving = _Serving(engine, release, _digest(document), proof)
         logger.info(
             "Policy set loaded: sequence=%d fingerprint=%s key_id=%s",
             release.sequence,
             release.fingerprint,
             release.key_id,
         )
+        self._report_proof(release, proof)
 
     @property
     def engine(self) -> AuthorizationEngine:
@@ -564,6 +628,12 @@ class ManagedPolicySet:
         """The release in use now."""
 
         return self._serving.release
+
+    @property
+    def proof(self) -> ProofReport | None:
+        """What is known of each invariant for the release in use, if there are any."""
+
+        return self._serving.proof
 
     def is_expired(self) -> bool:
         """Whether decisions are being denied because the release has expired.
@@ -760,7 +830,7 @@ class ManagedPolicySet:
                 if spacing is not None and not self._is_due(spacing):
                     # Another thread refreshed between the check and the lock.
                     return None
-                result = self._refresh_locked()
+                result = self._refresh_locked(forced=spacing is None)
             finally:
                 self._lock.release()
         finally:
@@ -768,7 +838,7 @@ class ManagedPolicySet:
         self._notify(result)
         return result
 
-    def _refresh_locked(self) -> RefreshResult:
+    def _refresh_locked(self, *, forced: bool) -> RefreshResult:
         tick = _clock_reading(self._monotonic, allow_negative=True)
         if tick is not None:
             self._last_attempt = tick
@@ -782,6 +852,9 @@ class ManagedPolicySet:
         digest = _digest(document)
         if digest == serving.digest:
             return self._unchanged(serving)
+        if self._refused is not None and self._refused[0] == digest and not forced:
+            # Only a refresh that was asked for checks the same document again.
+            return self._rejected(*self._refused[1:])
         now = _clock_reading(self._clock, allow_negative=False)
         if now is None:
             return self._rejected(_REASON_CLOCK)
@@ -804,18 +877,29 @@ class ManagedPolicySet:
         except Exception:
             return self._rejected(_REASON_ENGINE)
         try:
+            proof = self._prove(engine)
+        except Exception:
+            return self._rejected(_REASON_UNCHECKED)
+        if proof is not None:
+            refusal = self._refusal(proof)
+            if refusal is not None:
+                self._refused = (digest, refusal, proof)
+                return self._rejected(refusal, proof)
+        try:
             self._store_sequence(release.sequence)
         except SequenceStoreError:
             return self._rejected(_REASON_STORE_WRITE)
-        self._serving = _Serving(engine, release, digest)
+        self._serving = _Serving(engine, release, digest, proof)
+        self._refused = None
         logger.info(
             "Policy set updated: sequence=%d fingerprint=%s key_id=%s",
             release.sequence,
             release.fingerprint,
             release.key_id,
         )
+        self._report_proof(release, proof)
         return RefreshResult(
-            RefreshStatus.UPDATED, release.sequence, release.fingerprint, _REASON_UPDATED
+            RefreshStatus.UPDATED, release.sequence, release.fingerprint, _REASON_UPDATED, proof
         )
 
     def _unchanged(self, serving: _Serving) -> RefreshResult:
@@ -828,10 +912,53 @@ class ManagedPolicySet:
             _REASON_UNCHANGED,
         )
 
-    def _rejected(self, reason: str) -> RefreshResult:
+    def _rejected(self, reason: str, proof: ProofReport | None = None) -> RefreshResult:
         release = self._serving.release
-        logger.warning("Policy set refresh rejected: %s", reason)
-        return RefreshResult(RefreshStatus.REJECTED, release.sequence, release.fingerprint, reason)
+        if proof is None:
+            logger.warning("Policy set refresh rejected: %s", reason)
+        else:
+            logger.warning(
+                "Policy set refresh rejected: %s Invariants: %s",
+                reason,
+                _named(proof.violated or proof.unknown),
+            )
+        return RefreshResult(
+            RefreshStatus.REJECTED, release.sequence, release.fingerprint, reason, proof
+        )
+
+    def _prove(self, engine: AuthorizationEngine) -> ProofReport | None:
+        if not self._invariants:
+            return None
+        return prove(engine, self._invariants, max_requests=self._invariant_max_requests)
+
+    def _refusal(self, proof: ProofReport) -> str | None:
+        """Why the invariants refuse a release, or ``None`` when they do not."""
+
+        if proof.violated:
+            return _REASON_INVARIANT
+        if proof.unknown and not self._allow_unknown_invariants:
+            return _REASON_UNPROVED
+        return None
+
+    def _report_proof(self, release: PolicySetRelease, proof: ProofReport | None) -> None:
+        """Log what the invariants do not say about a release that was accepted."""
+
+        if proof is None:
+            return
+        for results, meaning in (
+            (proof.unknown, "could not be proved and are not guaranteed"),
+            (
+                tuple(result for result in proof.results if result.vacuous),
+                "apply to no request and protect nothing",
+            ),
+        ):
+            if results:
+                logger.warning(
+                    "Policy set sequence=%d: invariants that %s: %s",
+                    release.sequence,
+                    meaning,
+                    _named(results),
+                )
 
     def _notify(self, result: RefreshResult) -> None:
         if self._on_refresh is None:
