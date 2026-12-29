@@ -122,7 +122,6 @@ def test_a_path_that_can_never_resolve_is_reported_with_what_was_meant(
     "reference",
     [
         AttributeRef(AttributeSource.SUBJECT, "id"),
-        AttributeRef(AttributeSource.SUBJECT, "roles"),
         AttributeRef(AttributeSource.SUBJECT, "attributes.team.name"),
         AttributeRef(AttributeSource.RESOURCE, "id"),
         AttributeRef(AttributeSource.RESOURCE, "kind"),
@@ -311,6 +310,10 @@ def test_a_policy_whose_every_outcome_denies() -> None:
     policy = deny(STATUS.equals("x"), on_no_match=DENY)
 
     assert codes(policy) == [("always-denies", "deny")]
+    assert only("always-denies", policy)[0].message == (
+        "A match, a miss and a condition that cannot be evaluated all deny, "
+        "so the policy denies every request for 'doc:read'."
+    )
     assert codes(deny(STATUS.equals("x"))) == []
 
 

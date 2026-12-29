@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hmac
 import importlib
 import json
@@ -19,6 +20,7 @@ from access_gate import (
     AttributePolicy,
     ContextAttribute,
     HybridPolicySigner,
+    Not,
     dumps_policy,
     dumps_signed_policy,
     dumps_signed_policy_set,
@@ -521,11 +523,32 @@ def test_every_recipe_imports_only_public_names_and_states_its_requirements() ->
                 assert imported in access_gate.__all__, (name, imported)
 
 
-def test_every_session_assurance_failure_code_is_documented() -> None:
+def denial_reasons() -> set[str]:
+    """The text of every denial in the package that is written out where it is made."""
+
+    found = set()
+    for path in Path(access_gate.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in {"deny", "_record", "_record_refusal"}:
+                    found |= {
+                        argument.value
+                        for argument in node.args
+                        if isinstance(argument, ast.Constant)
+                        and isinstance(argument.value, str)
+                        and argument.value.endswith(".")
+                    }
+    return found
+
+
+def test_every_denial_reason_and_failure_code_is_documented() -> None:
     source = Path(policies_module.__file__).read_text(encoding="utf-8")
     codes = set(re.findall(r'self\._deny\(\s*"([a-z_]+)"', source))
-    reasons = set(re.findall(r'Decision\.deny\(\s*"([^"]+)"', source))
-    reasons.discard("Trusted session assurance is required.")
+    reasons = denial_reasons()
+    # It comes with a code, and the code says more.
+    reasons.remove("Trusted session assurance is required.")
+    # Held in a variable before it is used.
+    reasons.add("The server has nothing by that name.")
 
     assert codes and reasons
     assert codes | reasons == set(REFERENCE["denial-reasons"])
@@ -594,7 +617,7 @@ def test_computing_tools_are_marked_local_read_and_read_only() -> None:
 
 
 def test_proving_invariants_answers_each_one_and_claims_nothing_it_cannot_show() -> None:
-    from access_gate import AttributeRef, AttributeSource, Effect, Not
+    from access_gate import AttributeRef, AttributeSource, Effect
 
     roles = AttributeRef(AttributeSource.SUBJECT, "roles")
     tenants = (
@@ -663,3 +686,111 @@ def test_proving_reports_unusable_input(arguments: Any) -> None:
 
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith("Proof failed: ")
+
+
+# --- with a request schema ------------------------------------------------------------------
+
+REQUEST_SCHEMA = {
+    "schema_version": "access_gate.request_schema.v1",
+    "context": {"attributes": {"device": {"type": "object", "attributes": {"trusted": "boolean"}}}},
+    "actions": {"document.read": {}},
+}
+
+
+@pytest.mark.parametrize("form", [dict, json.dumps])
+def test_lint_uses_the_request_schema(form: Any) -> None:
+    misspelled = AttributePolicy(
+        ContextAttribute("device.trustd").equals(True),
+        actions={"document.read"},
+        name="trusted_device",
+    )
+    policies = [misspelled.to_dict()]
+
+    without = call_tool(CONTRACT, "lint_policies", {"policies": policies})
+    result = call_tool(
+        CONTRACT, "lint_policies", {"policies": policies, "request_schema": form(REQUEST_SCHEMA)}
+    )
+
+    assert without["structuredContent"]["ok"] is True
+    assert "Without request_schema, a misspelled" in without["content"][0]["text"]
+    assert result["structuredContent"]["ok"] is False
+    assert "Did you mean context.device.trusted?" in result["content"][0]["text"]
+    assert "Without request_schema" not in result["content"][0]["text"]
+
+
+def test_evaluation_says_which_requests_are_not_as_declared() -> None:
+    good, bad = request(), request(trusted=None, context={"device": {"trustd": True}})
+    arguments = {"policies": [policy().to_dict()], "requests": [good, bad]}
+
+    without = call_tool(CONTRACT, "evaluate_policy", arguments)
+    result = call_tool(
+        CONTRACT, "evaluate_policy", {**arguments, "request_schema": REQUEST_SCHEMA}
+    )
+
+    first, second = result["structuredContent"]["results"]
+    assert first["requestSchemaViolations"] == []
+    assert [item["problem"] for item in second["requestSchemaViolations"]] == ["missing", "unknown"]
+    text = result["content"][0]["text"]
+    assert "as the request schema declares them: requests[1] (see requestSchemaViolations)" in text
+    assert "requestSchemaViolations" not in json.dumps(without)
+    assert [item["effect"] for item in without["structuredContent"]["results"]] == [
+        item["effect"] for item in result["structuredContent"]["results"]
+    ]
+
+
+def test_proving_leaves_out_requests_that_do_not_conform() -> None:
+    invariant = {
+        "name": "always a device",
+        "actions": ["document.read"],
+        "when": Not(ContextAttribute("device.trusted").exists()).to_dict(),
+        "expect": "allow",
+    }
+    arguments = {"policies": [policy().to_dict()], "invariants": [invariant]}
+
+    without = call_tool(CONTRACT, "prove_invariants", arguments)
+    result = call_tool(
+        CONTRACT, "prove_invariants", {**arguments, "request_schema": REQUEST_SCHEMA}
+    )
+
+    assert without["structuredContent"]["ok"] is False
+    assert result["structuredContent"]["ok"] is True
+    assert result["structuredContent"]["results"][0]["vacuous"] is True
+    assert "only if a RequestSchemaPolicy denies them" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "extra", "start"),
+    [
+        ("lint_policies", {}, "Lint failed: "),
+        (
+            "evaluate_policy",
+            {"requests": [{"subject": {"identifier": "u"}, "action": "a"}]},
+            "Policy evaluation was not run: ",
+        ),
+        (
+            "prove_invariants",
+            {"invariants": [{"name": "a", "expect": "deny"}]},
+            "Proof failed: ",
+        ),
+    ],
+)
+def test_a_request_schema_that_cannot_be_used_is_reported(
+    tool: str, extra: dict[str, Any], start: str
+) -> None:
+    for value, message in (
+        ({}, "request_schema: schema_version must be 'access_gate.request_schema.v1'."),
+        ("{", "request_schema: the request schema is not valid JSON"),
+    ):
+        arguments = {"policies": [policy().to_dict()], "request_schema": value, **extra}
+        result = call_tool(CONTRACT, tool, arguments)
+        assert result["isError"] is True
+        assert result["content"][0]["text"].startswith(start + message)
+    with pytest.raises(TypeError, match="must match exactly one schema in oneOf"):
+        call_tool(CONTRACT, tool, {**arguments, "request_schema": 5})
+
+
+def test_the_readme_names_every_tool_and_recipe() -> None:
+    readme = (ROOT / "mcp" / "README.md").read_text(encoding="utf-8")
+    rows = set(re.findall(r"^\| `([a-z_]+)` \|", readme, re.MULTILINE))
+
+    assert rows == {tool["name"] for tool in CONTRACT["tools"]} | set(REFERENCE["recipes"])

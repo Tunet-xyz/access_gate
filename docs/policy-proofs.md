@@ -119,6 +119,7 @@ unknown, so the command is a CI check as it stands.
 | `--max-requests N` | The most cases to check for one invariant (default 50,000). An invariant that needs more is `unknown` |
 | `--allow-unknown` | Do not fail for an invariant that is `unknown` |
 | `--strict` | Also fail for an invariant that is proved only because it applies to no request |
+| `--request-schema FILE` | Look only at requests that conform to this [schema](#with-a-request-schema) |
 | `--json` | Print the report as JSON, with every counterexample |
 
 Values named `other-1`, `other-2` and so on in a counterexample stand for
@@ -161,6 +162,7 @@ set, and in the invariant's `when`, is one of these:
 | Any built-in operator on `subject.roles` | Against a constant |
 | `RolePolicy` | Without a hierarchy |
 | `AuthenticatedPolicy` | |
+| `RequestSchemaPolicy` | |
 | The engine | An `AuthorizationEngine` with the default deny-overrides strategy |
 
 Anything else makes the answer `unknown`, with the reason in `limits`:
@@ -189,6 +191,32 @@ When two attributes are compared with each other, a proof assumes they hold
 text, numbers, booleans or null, and says so in `assumptions`: equality
 between two large nested values can fail to evaluate in ways no small
 request shows.
+
+## With a request schema
+
+New after 1.2. By default "every request" is every request the engine accepts:
+one without a `tenant_id`, or with a status your application does not have, is
+one of them. That is the safe reading, and it breaks invariants that hold in
+practice. With a [request schema](request-schema.md) only requests that conform
+to it are looked at:
+
+```console
+$ accessgate prove --invariants invariants.json --request-schema requests.schema.json policies.json
+'held documents stay as they are': proved for every request (4 of 8 case(s) apply).
+  assuming: Requests that do not conform to the request schema are left out: a RequestSchemaPolicy in the engine denies them.
+1 invariant(s) over 2 policy(ies): 1 proved, 0 violated, 0 unknown
+```
+
+The assumption is yours to keep. Put
+[`RequestSchemaPolicy(schema)`](request-schema.md#denying-a-request-that-is-not-as-declared)
+in the engine that decides, and it is true: `prove(engine, ...)` then takes the
+schema from it, and an invariant that expects a denial needs no assumption,
+because every other request is denied. With `enforce=False` it is not true,
+and that policy's schema is not used.
+
+A counterexample is a complete request: it has every attribute the schema
+requires. An attribute is given each value of its `enum`, or the cases below
+that its type allows.
 
 ## Comparing two policy sets
 

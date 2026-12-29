@@ -12,6 +12,7 @@ Django adapter. These documents go further.
 | [Customization](customization.md) | Identity and resource mapping, policies, decision strategies, audit sinks, and adapters |
 | [Testing and explaining policies](testing-policies.md) | `engine.explain()`, decision traces, table-driven policy tests, policies no test reached, and `lint_policies()`: mistakes that hold for every request |
 | [Proving a rule for every request](policy-proofs.md) | `accessgate prove` and `access_gate.proofs.prove()`: invariants such as "only admins delete" answered proved, violated with a real request, or unknown; what a proof rests on and what it does not cover |
+| [Declaring what a request holds](request-schema.md) | `RequestSchema`: the roles, attributes, resource kinds and actions of your application, so that misspelled names and comparisons that are never true are found in the policies, and `RequestSchemaPolicy`, which denies or logs a request that is not as declared |
 | [Role inheritance](roles.md) | `RoleHierarchy` and `RolePolicy(hierarchy=...)`: which roles include which others, the limits, and what inheritance does not do |
 | [Filtering lists by policy](filtering.md) | `engine.resource_filter()`: the rows a subject may see as a condition for a Django or SQLAlchemy query, the schema, what cannot be filtered, nulls, and collations |
 | [Policy format](policy-format.md) | The `access_gate.policy.v1` format, signed envelopes, and migration |

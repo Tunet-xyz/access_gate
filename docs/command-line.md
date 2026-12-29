@@ -6,15 +6,15 @@ package.
 
 ```text
 accessgate validate FILE...
-accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...
-accessgate prove --invariants INVARIANTS.json [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...
-accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]
-accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]
-accessgate explain --policies FILE... --request REQUEST.json [--json]
+accessgate lint [--request-schema SCHEMA.json] [--ignore CODE]... [--strict] [--json | --sarif] FILE...
+accessgate prove --invariants INVARIANTS.json [--request-schema SCHEMA.json] [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...
+accessgate test --policies FILE... --cases CASES.json [--request-schema SCHEMA.json] [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]
+accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--request-schema SCHEMA.json] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]
+accessgate explain --policies FILE... --request REQUEST.json [--request-schema SCHEMA.json] [--json]
 accessgate fingerprint [--json] FILE...
 accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N ...] FILE...
 accessgate verify --public-key PUB.pem --key-id ID [--minimum-sequence N] [--audience NAME] FILE
-accessgate schema [policy|policy-file|cases]
+accessgate schema [policy|policy-file|cases|request-schema]
 ```
 
 A policy `FILE` holds one `access_gate.policy.v1` object or a JSON array of
@@ -30,6 +30,13 @@ accepts exactly what your application accepts.
 
 Error messages name the file and the field. They never print a file's contents
 or any key material.
+
+`--request-schema SCHEMA.json` (*new after 1.2*) names a file that declares the
+roles, attributes, resource kinds and actions of your application
+([declaring what a request holds](request-schema.md)). `lint` then finds
+misspelled names and comparisons that are never true, `test` fails a case whose
+request does not conform, `prove` and `diff` leave such requests out, and
+`explain` lists how the request differs.
 
 ## Validate
 
@@ -68,6 +75,15 @@ points at the file. The codes, and what the analysis can and cannot see, are in
 
 No finding does not mean the policies are right. Lint finds what is true of
 every request; whether the right people are allowed is what test cases show.
+
+A name is only checked when the command knows which names there are:
+
+```console
+$ accessgate lint --request-schema requests.schema.json policies.json
+policies.json: 'legal_hold' at condition.left: warning: undeclared-attribute: The request schema declares no resource.attributes.legl_hold. Did you mean resource.attributes.legal_hold?
+policies.json: 'legal_hold': warning: condition-never-matches: The condition can never match, so the policy has no effect.
+2 policy(ies) checked: 2 warning(s), 0 note(s)
+```
 
 ## Prove
 
@@ -196,7 +212,8 @@ operator, an attribute read as a collection), the action is reported
 "as far as it was checked" with the reason, and never as equivalent for
 certain. A difference that is printed is always real. An `assuming:` line
 states what "alike" takes for granted, as it does for `prove`.
-`--max-requests N` bounds the work for one action.
+`--max-requests N` bounds the work for one action, and `--request-schema`
+compares the two sets only for requests that conform to the schema.
 
 **For your cases**, with `--cases`. It decides every case with the old
 policies and with the new ones and prints the cases whose decision changed
@@ -336,16 +353,16 @@ hybrid post-quantum signature, implement `PolicySigner` in Python instead
 ```yaml
 - run: pip install AccessGate
 - run: accessgate validate policies/*.json
-- run: accessgate lint policies/*.json
-- run: accessgate prove --invariants policies/invariants.json policies/*.json
-- run: accessgate test --policies policies/*.json --cases policies/cases.json --require-exercised --min-coverage 90
+- run: accessgate lint --request-schema requests.schema.json policies/*.json
+- run: accessgate prove --invariants invariants.json --request-schema requests.schema.json policies/*.json
+- run: accessgate test --policies policies/*.json --cases cases.json --request-schema requests.schema.json --require-exercised --min-coverage 90
 # For a CI system that shows test reports and code-scanning results:
-- run: accessgate test --policies policies/*.json --cases policies/cases.json --junit > policy-tests.xml
+- run: accessgate test --policies policies/*.json --cases cases.json --junit > policy-tests.xml
 - run: accessgate lint policies/*.json --sarif > policy-lint.sarif
 # On a pull request: what the change does to the requests you test with,
 # and whether it widens access for any request at all.
 - run: git show origin/main:policies/policies.json > /tmp/old.json
-- run: accessgate diff --old /tmp/old.json --new policies/policies.json --cases policies/cases.json
+- run: accessgate diff --old /tmp/old.json --new policies/policies.json --cases cases.json
 - run: accessgate diff --old /tmp/old.json --new policies/policies.json --fail-on widened
 ```
 
@@ -359,6 +376,7 @@ allowed values, and underline mistakes while you type.
 | `policy` | One policy object | `accessgate schema` |
 | `policy-file` | What the command reads: one policy, or an array | `accessgate schema policy-file` |
 | `cases` | A cases file for `accessgate test` | `accessgate schema cases` |
+| `request-schema` | The file for `--request-schema` and `RequestSchema` (new after 1.2) | `accessgate schema request-schema` |
 
 Each schema is one file with no references to other files, so it also works
 offline. Write them next to your policies:
@@ -367,6 +385,7 @@ offline. Write them next to your policies:
 mkdir -p .schemas
 accessgate schema policy-file > .schemas/accessgate-policy-file.json
 accessgate schema cases > .schemas/accessgate-cases.json
+accessgate schema request-schema > .schemas/accessgate-request-schema.json
 ```
 
 **Visual Studio Code.** In `.vscode/settings.json`:
@@ -374,8 +393,9 @@ accessgate schema cases > .schemas/accessgate-cases.json
 ```json
 {
   "json.schemas": [
-    {"fileMatch": ["policies/*.json", "!policies/cases.json"], "url": "./.schemas/accessgate-policy-file.json"},
-    {"fileMatch": ["policies/cases.json"], "url": "./.schemas/accessgate-cases.json"}
+    {"fileMatch": ["policies/*.json"], "url": "./.schemas/accessgate-policy-file.json"},
+    {"fileMatch": ["cases.json"], "url": "./.schemas/accessgate-cases.json"},
+    {"fileMatch": ["requests.schema.json"], "url": "./.schemas/accessgate-request-schema.json"}
   ]
 }
 ```
@@ -383,8 +403,8 @@ accessgate schema cases > .schemas/accessgate-cases.json
 **JetBrains IDEs.** Settings, Languages & Frameworks, Schemas and DTDs, JSON
 Schema Mappings: add each schema file and the file pattern it applies to.
 
-**Any editor that reads `$schema`.** A cases file may name its schema; the
-command ignores the key:
+**Any editor that reads `$schema`.** A cases file and a request schema may name
+their schema; the command ignores the key:
 
 ```json
 {"$schema": "./.schemas/accessgate-cases.json", "cases": []}

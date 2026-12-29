@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Python 3.14 is supported, the free-threaded build included: the test suite
   passes there with the GIL off.
+- Request schemas. A policy that reads `legl_hold`, asks for the role
+  `editors` where there is only `editor`, or compares a number with `"5"` is
+  valid, and does nothing. `RequestSchema` declares what an application puts
+  into its requests: the roles, resource kinds and actions there are, and the
+  name, the type and, where they are known, the values of each attribute.
+  What it leaves out is not checked.
+  - `RequestSchemaPolicy(schema)` denies a request that is not as declared,
+    with the differences in the decision's metadata, and logs each different
+    one once to `access_gate.request_schema`. It never allows, and no message
+    has the value of an attribute in it. `enforce=False` only logs, to begin
+    with. `RequestSchema.violations(request)` is the same check for a test.
+  - `lint_policies(policies, schema=...)` and `accessgate lint
+    --request-schema FILE` report `undeclared-attribute`, `undeclared-value`,
+    `undeclared-action` and `type-mismatch`, with the name that was probably
+    meant, and conditions that can never match because of them.
+  - `prove()`, `compare_exactly()`, `accessgate prove` and `accessgate diff`
+    look only at requests that conform, and say so where that is an
+    assumption. Counterexamples are then complete requests.
+  - `run_policy_cases()`, `assert_policy_cases()` and `accessgate test` fail a
+    case whose request does not conform. `accessgate explain` lists how a
+    request differs.
+  - `engine.resource_filter()` makes the policy part of the filter.
+  - An editor schema (`accessgate schema request-schema`), and an argument
+    `request_schema` for the MCP tools `lint_policies`, `evaluate_policy` and
+    `prove_invariants`. `get_policy_schema` returns the schema of each
+    document the command reads, by `kind`.
+
+  See `docs/request-schema.md`.
 - Policy proofs. `accessgate prove --invariants INVARIANTS.json FILE...` and
   `access_gate.proofs.prove(engine, invariants)` check rules that must hold
   for every request, not for a list of cases: "nobody without the role admin
@@ -258,10 +286,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `grants-every-action`. Custom operators, custom conditions and other kinds
   of policy are never called and never judged. The MCP server gains the
   `lint_policies` tool.
+- The MCP reference `denial-reasons` has every reason the package gives, those
+  of the engine, of `AttributePolicy`, `ManagedPolicySet`, the adapters and the
+  decision point included.
 - MCP recipes `role_inheritance`, `managed_policy_set`,
-  `filter_list_by_policy`, `filter_sqlalchemy_query` and `lint_policy_set`,
-  and the workflows `inherit_roles`, `reload_policy_set`, `filter_lists` and
-  `lint_policy_set`.
+  `filter_list_by_policy`, `filter_sqlalchemy_query`, `lint_policy_set` and
+  `declare_request_schema`, and the workflows `inherit_roles`,
+  `reload_policy_set`, `filter_lists`, `lint_policy_set` and
+  `declare_request_schema`.
 - Guides: role inheritance, reloading a signed policy set, and filtering lists
   by policy.
 - MCP recipes `drf_permission`, `fastapi_authorizer`, `flask_authorizer`,

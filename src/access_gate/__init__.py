@@ -89,6 +89,13 @@ from .protocols import (
     ResourceResolver,
     SubjectResolver,
 )
+from .request_schema import (
+    REQUEST_SCHEMA_VERSION,
+    RequestSchema,
+    RequestSchemaError,
+    RequestSchemaPolicy,
+    SchemaViolation,
+)
 from .roles import RoleHierarchy
 from .shadow import (
     ShadowAuthorizationEngine,
@@ -152,8 +159,12 @@ __all__ = [
     "PolicyStep",
     "POLICY_SCHEMA_VERSION",
     "PolicySchemaError",
+    "REQUEST_SCHEMA_VERSION",
     "RefreshResult",
     "RefreshStatus",
+    "RequestSchema",
+    "RequestSchemaError",
+    "RequestSchemaPolicy",
     "Resource",
     "ResourceAttribute",
     "ResourceField",
@@ -164,6 +175,7 @@ __all__ = [
     "RolePolicy",
     "SESSION_ASSURANCE_CONTEXT_KEY",
     "SESSION_ASSURANCE_SCHEMA",
+    "SchemaViolation",
     "SequenceStore",
     "SequenceStoreError",
     "SessionAssurancePolicy",

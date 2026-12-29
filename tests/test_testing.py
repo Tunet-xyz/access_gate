@@ -8,6 +8,8 @@ from access_gate import (
     AuthorizationEngine,
     AuthorizationRequest,
     Decision,
+    RequestSchema,
+    RequestSchemaPolicy,
     Resource,
     RolePolicy,
     Subject,
@@ -165,3 +167,67 @@ def test_inputs_are_validated() -> None:
             PolicyCase(request, True, policy)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="name must be a string"):
         PolicyCase(request, True, None, 5)  # type: ignore[arg-type]
+
+
+# --- with a request schema ------------------------------------------------------------------
+
+SCHEMA = RequestSchema(
+    {
+        "schema_version": "access_gate.request_schema.v1",
+        "resources": {"report": {"attributes": {"tenant_id": "string"}}},
+    }
+)
+# Denied, but not because its tenant is another one.
+TYPO = PolicyCase.deny(ADMIN, READ, Resource("report", "r3", {"tennant_id": "t2"}), name="typo")
+
+
+def test_a_case_whose_request_does_not_conform_fails() -> None:
+    cases = [PolicyCase.allow(ADMIN, READ, OWN), TYPO]
+
+    assert run_policy_cases(engine(), cases).ok
+    report = run_policy_cases(engine(), cases, schema=SCHEMA)
+
+    (failure,) = report.failures
+    assert failure.index == 2 and failure.message == (
+        "the request does not conform to the request schema: "
+        "resource.attributes.tenant_id is missing. The schema declares no "
+        "resource.attributes.tennant_id. Did you mean resource.attributes.tenant_id?"
+    )
+    with pytest.raises(AssertionError, match=r"Case 2 \(typo\): the request does not conform"):
+        assert_policy_cases(engine(), cases, schema=SCHEMA)
+    with pytest.raises(TypeError, match="schema must be a RequestSchema"):
+        run_policy_cases(engine(), cases, schema=SCHEMA.to_dict())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_the_schema_of_the_engine_is_used(enforce: bool) -> None:
+    checked = AuthorizationEngine(
+        [RequestSchemaPolicy(SCHEMA, enforce=enforce), *engine().policies]
+    )
+
+    report = run_policy_cases(checked, [PolicyCase.allow(ADMIN, READ, OWN), TYPO])
+
+    assert [item.index for item in report.failures] == [2]
+    assert "does not conform to the request schema" in report.failures[0].message
+    # A policy that only logs cannot decide a case, so none has to reach it.
+    exercised = "request_schema" not in run_policy_cases(checked, []).unexercised
+    assert exercised is not enforce
+
+
+def test_a_case_can_expect_that_its_request_does_not_conform() -> None:
+    checked = AuthorizationEngine([RequestSchemaPolicy(SCHEMA), *engine().policies])
+    refused = PolicyCase.deny(ADMIN, READ, TYPO.request.resource, policy="request_schema")
+    conforms = PolicyCase.deny(ADMIN, READ, FOREIGN, policy="request_schema")
+
+    report = run_policy_cases(checked, [refused, conforms])
+
+    assert [item.index for item in report.failures] == [2]
+    assert "expected request_schema to decide, but tenant_boundary did" in (
+        report.failures[0].message
+    )
+    assert "request_schema" not in report.unexercised
+    # Named or not, a policy that only logs denies nothing.
+    logging_only = AuthorizationEngine(
+        [RequestSchemaPolicy(SCHEMA, enforce=False), *engine().policies]
+    )
+    assert not run_policy_cases(logging_only, [refused]).ok

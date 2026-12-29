@@ -57,6 +57,7 @@ from .proofs import (
     invariants_from_dict,
     prove,
 )
+from .request_schema import RequestSchema, RequestSchemaError
 from .testing import PolicyCase, compare_policy_sets, policy_coverage, run_policy_cases
 from .types import AuthorizationRequest, Resource, Subject
 
@@ -459,6 +460,18 @@ def _load_request(name: str, streams: _Streams) -> AuthorizationRequest:
         raise _Exit(EXIT_USAGE, f"{shown}: {error}") from None
 
 
+def _load_request_schema(name: str | None, streams: _Streams) -> RequestSchema | None:
+    """The request schema given with ``--request-schema``, if one was."""
+
+    if name is None:
+        return None
+    value = _parse_json(name, _read_text(name, streams))
+    try:
+        return RequestSchema(cast("Mapping[str, object]", value))
+    except RequestSchemaError as error:
+        raise _Exit(EXIT_USAGE, f"{_display(name)}: {error}") from None
+
+
 # --- Ed25519 keys ------------------------------------------------------------------------
 
 
@@ -558,6 +571,7 @@ def _validate(args: argparse.Namespace, streams: _Streams) -> int:
 
 def _lint(args: argparse.Namespace, streams: _Streams) -> int:
     ignored = frozenset(args.ignore)
+    schema = _load_request_schema(args.request_schema, streams)
     loaded, problems = _load_policy_files(args.files, streams)
     if problems:
         # A set with a file missing would be judged as if those policies did
@@ -565,7 +579,9 @@ def _lint(args: argparse.Namespace, streams: _Streams) -> int:
         raise _combined(problems)
     defined_in = {policy.name: shown for shown, policies in loaded for policy in policies}
     policies = [policy for _, group in loaded for policy in group]
-    findings = [finding for finding in lint_policies(policies) if finding.code not in ignored]
+    findings = [
+        finding for finding in lint_policies(policies, schema=schema) if finding.code not in ignored
+    ]
     warnings = sum(finding.severity == "warning" for finding in findings)
     failed = bool(warnings) or (args.strict and bool(findings))
     if args.sarif:
@@ -657,12 +673,15 @@ def _prove(args: argparse.Namespace, streams: _Streams) -> int:
         invariants = invariants_from_dict(document)
     except InvariantError as error:
         raise _Exit(EXIT_USAGE, f"{shown}: {error}") from None
+    schema = _load_request_schema(args.request_schema, streams)
     loaded, problems = _load_policy_files(args.files, streams)
     if problems:
         # Proving something of part of a policy set proves nothing of the set.
         raise _combined(problems)
     policies = [policy for _, group in loaded for policy in group]
-    report = prove(AuthorizationEngine(policies), invariants, max_requests=args.max_requests)
+    report = prove(
+        AuthorizationEngine(policies), invariants, max_requests=args.max_requests, schema=schema
+    )
     failed = bool(report.violated) or any(
         (result.status == UNKNOWN and not args.allow_unknown) or (result.vacuous and args.strict)
         for result in report.results
@@ -690,7 +709,8 @@ def _prove(args: argparse.Namespace, streams: _Streams) -> int:
                 streams.out(f"  {limit}")
         elif result.vacuous:
             streams.out(
-                f"{name}: proved, but it applies to no request at all: check its "
+                f"{name}: proved, but it applies to no request at all"
+                f"{'' if schema is None else ' that conforms to the request schema'}: check its "
                 "actions and its condition."
             )
         else:
@@ -739,8 +759,9 @@ def _fingerprint(args: argparse.Namespace, streams: _Streams) -> int:
 def _test(args: argparse.Namespace, streams: _Streams) -> int:
     policies = _policies(args.policies, streams)
     cases = _load_cases(args.cases, streams)
+    schema = _load_request_schema(args.request_schema, streams)
     engine = AuthorizationEngine(policies)
-    report = run_policy_cases(engine, cases)
+    report = run_policy_cases(engine, cases, schema=schema)
     failed = bool(report.failures) or (args.require_exercised and bool(report.unexercised))
     coverage = None
     if args.coverage or args.min_coverage is not None:
@@ -805,6 +826,13 @@ def _test(args: argparse.Namespace, streams: _Streams) -> int:
 
 
 def _diff(args: argparse.Namespace, streams: _Streams) -> int:
+    if args.request_schema is not None and args.cases is not None and not args.exact:
+        raise _Exit(
+            EXIT_USAGE,
+            "accessgate diff: --request-schema is for the comparison of every request. With "
+            "--cases, add --exact.",
+        )
+    schema = _load_request_schema(args.request_schema, streams)
     # Each side is loaded by itself: the same policy name is expected in both.
     problems: list[_Exit] = []
     sides: list[tuple[AttributePolicy, ...]] = []
@@ -820,7 +848,7 @@ def _diff(args: argparse.Namespace, streams: _Streams) -> int:
     comparison = compare_policy_sets(old, new, cases)
     # Without cases there is nothing else to compare, so every request is.
     exact = (
-        compare_exactly(old, new, max_requests=args.max_requests)
+        compare_exactly(old, new, max_requests=args.max_requests, schema=schema)
         if args.exact or args.cases is None
         else None
     )
@@ -883,11 +911,20 @@ def _describe_exact(exact: ExactComparison, streams: _Streams) -> None:
 def _explain(args: argparse.Namespace, streams: _Streams) -> int:
     policies = _policies(args.policies, streams)
     request = _load_request(args.request, streams)
+    schema = _load_request_schema(args.request_schema, streams)
     trace = AuthorizationEngine(policies).explain(request)
+    violations = () if schema is None else schema.violations(request)
     if args.json:
-        streams.out_json(trace.to_dict())
-    else:
-        streams.out_lines(trace.describe())
+        document = trace.to_dict()
+        if schema is not None:
+            document["request_schema_violations"] = [item.to_dict() for item in violations]
+        streams.out_json(document)
+        return EXIT_OK
+    streams.out_lines(trace.describe())
+    if violations:
+        streams.out("The request does not conform to the request schema:")
+        for item in violations:
+            streams.out(f"  {item.message}")
     return EXIT_OK
 
 
@@ -1067,6 +1104,7 @@ _SCHEMA_FILES = {
     "policy": "abac-policy-v1.json",
     "policy-file": "abac-policy-file-v1.json",
     "cases": "policy-cases-v1.json",
+    "request-schema": "request-schema-v1.json",
 }
 
 
@@ -1153,6 +1191,9 @@ def _build_parser() -> argparse.ArgumentParser:
         sub.set_defaults(handler=handler)
         return sub
 
+    def request_schema(sub: argparse.ArgumentParser, use: str) -> None:
+        sub.add_argument("--request-schema", metavar="FILE", help=use)
+
     validate = command(
         "validate",
         _validate,
@@ -1172,6 +1213,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "A warning is something that cannot do what it was written to do, and makes\n"
         "the exit status 1. A note is a choice to review, and does so only with\n"
         "--strict. No finding does not mean the policies are right: test them too.\n\n"
+        "Any attribute name is valid in a policy, so a misspelled one is found only\n"
+        "with --request-schema. The same file finds roles, actions and values that\n"
+        "do not exist, and comparisons between values that are never equal.\n\n"
         "codes:\n"
         + "\n".join(
             f"  {code}{' (note)' if code in LINT_NOTES else ''}\n      {text}"
@@ -1189,6 +1233,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     lint.add_argument(
         "--strict", action="store_true", help="exit with 1 for a note as well as a warning"
+    )
+    request_schema(
+        lint, "the roles, attributes, resource kinds and actions there are, to check names against"
     )
     lint_format = lint.add_mutually_exclusive_group()
     lint_format.add_argument("--json", action="store_true", help="print a JSON object")
@@ -1238,6 +1285,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also fail for an invariant that is proved only because it applies to no request",
     )
+    request_schema(
+        proving,
+        "prove only for requests that conform to this schema; true of your application only if "
+        "a RequestSchemaPolicy denies the others",
+    )
     proving.add_argument("--json", action="store_true", help="print a JSON object")
 
     fingerprint = command(
@@ -1283,6 +1335,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PERCENT",
         help="report coverage, and fail when it is below PERCENT (0 to 100)",
     )
+    request_schema(test, "also fail a case whose request does not conform to this schema")
     test_format = test.add_mutually_exclusive_group()
     test_format.add_argument("--json", action="store_true", help="print a JSON object")
     test_format.add_argument(
@@ -1345,6 +1398,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --fail-on, do not fail for a difference that could not be ruled out",
     )
+    request_schema(diff, "compare the two sets only for requests that conform to this schema")
     diff.add_argument("--json", action="store_true", help="print a JSON object")
 
     explain = command(
@@ -1359,6 +1413,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--policies", nargs="+", required=True, metavar="FILE", help="the policy files"
     )
     explain.add_argument("--request", required=True, metavar="REQUEST.json", help="the request")
+    request_schema(explain, "also list how the request differs from this schema")
     explain.add_argument("--json", action="store_true", help="print a JSON object")
 
     sign = command(
@@ -1426,7 +1481,8 @@ def _build_parser() -> argparse.ArgumentParser:
         _schema,
         "Print a JSON Schema, for an editor to complete and check your files.",
         "policy is one policy object. policy-file is what the other commands read: one\n"
-        "policy or an array of them. cases is the file for `accessgate test --cases`.",
+        "policy or an array of them. cases is the file for `accessgate test --cases`.\n"
+        "request-schema is the file for --request-schema.",
     )
     schema.add_argument(
         "kind",

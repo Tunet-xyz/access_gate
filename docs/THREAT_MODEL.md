@@ -29,6 +29,7 @@ extension failures, abstention, and ambiguous results must not create access.
 | Threat | Package control | Residual responsibility |
 | --- | --- | --- |
 | Missing, null, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
+| A misspelled or mistyped name makes a deny rule that never denies, or a resolver stops supplying what a rule reads | A `RequestSchema` declares what a request holds: `lint_policies(schema=...)` reports every name, value and type in the policies that no request has, and `RequestSchemaPolicy` denies a request that lacks an attribute, holds another type or a value that is not listed. The logged messages hold names and types, never the value of an attribute, and stop after 1,000 | Write the schema from the code that builds the requests, not from the policies, and enforce it. It says nothing about whether a value is true |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
 | Role inheritance grants more than intended, or changes policies that were not written for it | `RoleHierarchy` is immutable, bounded and refuses cycles; inherited roles exist only inside a `RolePolicy` that was given the hierarchy, never in the subject, the engine, a deny policy or an ABAC condition | Review a hierarchy like a policy and keep it in trusted configuration; check every policy before expanding roles in a resolver |
 | Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, approval and distribution |
@@ -97,8 +98,13 @@ a key-management or cryptography policy.
 - `lint_policies()` and `accessgate lint` report only what holds for every
   request and can be shown from `AttributePolicy` documents. They never call
   custom operators, custom conditions or other kinds of policy, and so cannot
-  see mistakes in or behind them. A clean lint is not evidence that a policy
-  set allows the right people.
+  see mistakes in or behind them. Without a request schema they take every
+  attribute, role and action name as it is. A clean lint is not evidence that a
+  policy set allows the right people.
+- A request schema is trusted configuration. One that declares a typo, or
+  leaves a part out, hides the mistake it could have shown. A proof with a
+  schema given beside the engine holds only for requests that conform, and
+  says so ([declaring what a request holds](request-schema.md)).
 - A resource filter agrees with `decide()` only for resources that fit the
   schema it was built with. A schema that misstates a column's type or
   nullability, a view that builds resources in another form, a policy wrongly

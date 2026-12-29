@@ -28,6 +28,7 @@ from ..integrity import (
     policy_set_fingerprint,
 )
 from ..proofs import INVARIANT_SCHEMA_VERSION, InvariantError, invariants_from_dict, prove
+from ..request_schema import RequestSchema, RequestSchemaError
 from ..types import AuthorizationRequest, Resource, Subject
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -322,6 +323,20 @@ def _tool_policies(arguments: Mapping[str, Any]) -> tuple[AttributePolicy, ...]:
     return tuple(policies)
 
 
+def _tool_request_schema(arguments: Mapping[str, Any]) -> RequestSchema | None:
+    """Parse the optional ``request_schema`` argument: an object or a JSON string."""
+
+    value = arguments.get("request_schema")
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            return RequestSchema.loads(value)
+        return RequestSchema(cast(Mapping[str, object], value))
+    except RequestSchemaError as error:
+        raise RequestSchemaError(f"request_schema: {error}") from error
+
+
 def _optional_mapping(value: object, where: str) -> Mapping[str, object]:
     if value is None:
         return {}
@@ -388,10 +403,11 @@ def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
         prepared = [
             _tool_request(value, f"requests[{index}]") for index, value in enumerate(requests)
         ]
+        schema = _tool_request_schema(arguments)
         engine = AuthorizationEngine(policies, policy_set_id=policy_set_fingerprint(policies))
     except (PolicySchemaError, TypeError, ValueError) as error:
         return _tool_error(f"Policy evaluation was not run: {_shorten(error)}")
-    results = []
+    results: list[dict[str, Any]] = []
     for request, expect in prepared:
         trace = engine.explain(request)
         decision = trace.decision
@@ -411,7 +427,12 @@ def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
                 "matchesExpectation": None if expect is None else expect == effect,
             }
         )
+        if schema is not None:
+            results[-1]["requestSchemaViolations"] = [
+                violation.to_dict() for violation in schema.violations(request)
+            ]
     mismatches = sum(1 for item in results if item["matchesExpectation"] is False)
+    unlike = [index for index, item in enumerate(results) if item.get("requestSchemaViolations")]
     allowed = sum(1 for item in results if item["effect"] == "allow")
     text = (
         f"Evaluated {len(results)} synthetic request(s) against {len(policies)} policy(ies): "
@@ -419,6 +440,13 @@ def _evaluation_result(arguments: dict[str, Any]) -> dict[str, Any]:
         + (f", {mismatches} not as expected." if mismatches else ".")
         + " Default deny applies. This shows what the policies decide for these inputs; it "
         "does not show that the application supplies such inputs."
+        + (
+            " Not requests as the request schema declares them: "
+            + ", ".join(f"requests[{index}]" for index in unlike)
+            + " (see requestSchemaViolations)."
+            if unlike
+            else ""
+        )
     )
     return {
         "content": [{"type": "text", "text": text}],
@@ -460,15 +488,21 @@ def _fingerprint_result(arguments: dict[str, Any]) -> dict[str, Any]:
 def _lint_result(arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         policies = _tool_policies(arguments)
-    except PolicySchemaError as error:
+        schema = _tool_request_schema(arguments)
+    except (PolicySchemaError, RequestSchemaError) as error:
         return _tool_error(f"Lint failed: {_shorten(error)}")
-    findings = [finding.to_dict() for finding in lint_policies(policies)]
+    findings = [finding.to_dict() for finding in lint_policies(policies, schema=schema)]
     warnings = sum(finding["severity"] == "warning" for finding in findings)
     lines = [
         f"{len(policies)} policy(ies) checked: {warnings} warning(s), "
         f"{len(findings) - warnings} note(s). A warning cannot do what it was written "
         "to do; a note is a choice to review. No finding does not mean the policies "
         "are right: test them too."
+        + (
+            " Without request_schema, a misspelled attribute, role or action is not found."
+            if schema is None
+            else ""
+        )
     ]
     lines.extend(
         f"- {_shorten(finding['policy'])}: {finding['severity']}: {finding['code']}: "
@@ -491,7 +525,8 @@ MAX_TOOL_PROOF_REQUESTS = 10_000
 def _prove_result(arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         policies = _tool_policies(arguments)
-    except PolicySchemaError as error:
+        schema = _tool_request_schema(arguments)
+    except (PolicySchemaError, RequestSchemaError) as error:
         return _tool_error(f"Proof failed: {_shorten(error)}")
     items = arguments.get("invariants")
     if not isinstance(items, list) or not 0 < len(items) <= MAX_TOOL_INVARIANTS:
@@ -505,7 +540,10 @@ def _prove_result(arguments: dict[str, Any]) -> dict[str, Any]:
     except InvariantError as error:
         return _tool_error(f"Proof failed: {_shorten(error)}")
     report = prove(
-        AuthorizationEngine(policies), invariants, max_requests=MAX_TOOL_PROOF_REQUESTS
+        AuthorizationEngine(policies),
+        invariants,
+        max_requests=MAX_TOOL_PROOF_REQUESTS,
+        schema=schema,
     )
     lines = [
         f"{len(invariants)} invariant(s) over {len(policies)} policy(ies): "
@@ -513,6 +551,12 @@ def _prove_result(arguments: dict[str, Any]) -> dict[str, Any]:
         f"{len(report.violated)} violated, {len(report.unknown)} unknown. Proved means no "
         "request can break it; violated comes with a request that does; unknown means "
         "none was found but nothing is claimed."
+        + (
+            ""
+            if schema is None
+            else " Requests that do not conform to request_schema are left out: that is true of "
+            "an application only if a RequestSchemaPolicy denies them."
+        )
     ]
     for result in report.results:
         note = " (it applies to no request at all)" if result.vacuous else ""
@@ -521,6 +565,25 @@ def _prove_result(arguments: dict[str, Any]) -> dict[str, Any]:
     return {
         "content": [{"type": "text", "text": "\n".join(lines)}],
         "structuredContent": {**report.to_dict(), "errors": []},
+        "isError": False,
+    }
+
+
+#: The schemas get_policy_schema returns, by the names `accessgate schema` has for them.
+SCHEMA_FILES = {
+    "policy": "abac-policy-v1.json",
+    "policy-file": "abac-policy-file-v1.json",
+    "cases": "policy-cases-v1.json",
+    "request-schema": "request-schema-v1.json",
+}
+
+
+def _schema_result(arguments: dict[str, Any]) -> dict[str, Any]:
+    path = CONTRACT_PATH.parents[1] / "schema" / SCHEMA_FILES[arguments.get("kind", "policy")]
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "content": [{"type": "text", "text": f"JSON Schema: {schema['title']}."}],
+        "structuredContent": {"schema": schema},
         "isError": False,
     }
 
@@ -688,11 +751,7 @@ def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) ->
             "isError": False,
         }
     if name == "get_policy_schema":
-        return {
-            "content": [{"type": "text", "text": "AccessGate ABAC policy JSON Schema."}],
-            "structuredContent": {"schema": load_policy_schema()},
-            "isError": False,
-        }
+        return _schema_result(arguments)
 
     structured = {
         "offering": contract["offering"],

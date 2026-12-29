@@ -78,6 +78,11 @@ def test_report_access():
   the full trace.
 - Cases run through `explain()`, so a test run writes nothing to your audit
   sink.
+- With a [request schema](request-schema.md) (new after 1.2), as `schema=` or
+  from a `RequestSchemaPolicy` in the engine, a case whose request does not
+  conform fails. A case that expects a denial and misspells an attribute would
+  pass otherwise, for the wrong reason. To test that such a request is denied,
+  name the policy: `policy="request_schema"`.
 
 ### Policies no test reached
 
@@ -219,6 +224,10 @@ literal value from a policy.
 | `action-never-allowed` | warning | Only deny rules apply to an action, so nothing can allow it. |
 | `deny-rule-skips-unknown` | note | A deny rule with `on_indeterminate` set to abstain: a request with a missing or malformed attribute passes it. |
 | `grants-every-action` | note | A policy that can allow and names no actions, so it also allows actions added later. |
+| `type-mismatch` | warning | *New after 1.2.* A comparison between types that are never equal, or an operator that cannot be applied to the type, such as `subject.roles eq "admin"`. What a request always has (`subject.id`, `subject.roles`, `resource.kind` and so on) is checked without a schema, and the attributes with one. |
+| `undeclared-attribute` | warning | *New after 1.2, with a [request schema](request-schema.md).* A path that no request of the policy's actions has: a misspelled attribute. |
+| `undeclared-value` | warning | *New after 1.2, with a request schema.* A role, a resource kind, an action or a value that does not exist. |
+| `undeclared-action` | warning | *New after 1.2, with a request schema.* A policy for an action that does not exist. |
 | `grant-by-exclusion` | note | *New after 1.2.* A grant whose condition asks only that values differ or are absent (`neq`, `not_in`, `not_contains`, `not_exists`, or a negation of their opposites), such as `status neq "archived"`. Every other value is allowed, and so is a null: `null` is not `"archived"`. Require what the request must be and exclude with a deny rule. A grant that also requires something (`all_of` with a role) is not reported. |
 
 A warning is something that cannot do what it was written to do. A note is a
@@ -233,10 +242,17 @@ What the analysis is, so that its silence is not over-read:
 - It reads `AttributePolicy` objects with built-in operators. A custom
   operator, a custom condition and any other kind of policy (`RolePolicy`,
   `FunctionPolicy`, your own) are never called and are taken to be able to do
-  anything. They cause no finding, and they can hide one.
+  anything. They cause no finding, and they can hide one. With a request
+  schema, the names that `RolePolicy`, `OwnerPolicy`, `TenantBoundaryPolicy`
+  and `SessionAssurancePolicy` read are checked too.
 - Findings that compare policies (`grant-shadowed-by-deny`,
   `action-never-allowed`) assume the default deny-overrides strategy and that
   you passed the engine's whole list.
+- It takes any attribute name as it is, because only your application knows
+  which there are. Declare them in a [request schema](request-schema.md) and
+  pass it as `lint_policies(POLICIES, schema=schema)` or `--request-schema`:
+  a misspelled name is then found, and the other findings take into account
+  what a request always has.
 - It does not reason about values: `level gt 5` together with `level lt 3` is
   not reported. It finds contradictions between a comparison and its exact
   opposite, and between equalities with different literals.

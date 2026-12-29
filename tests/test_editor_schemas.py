@@ -46,7 +46,13 @@ def test_the_policy_file_schema_is_the_policy_schema_alone_or_in_an_array() -> N
 
 
 @pytest.mark.parametrize(
-    "name", ["abac-policy-v1.json", "abac-policy-file-v1.json", "policy-cases-v1.json"]
+    "name",
+    [
+        "abac-policy-v1.json",
+        "abac-policy-file-v1.json",
+        "policy-cases-v1.json",
+        "request-schema-v1.json",
+    ],
 )
 def test_every_schema_names_itself_and_refers_only_to_its_own_definitions(name: str) -> None:
     schema = packaged(name)
@@ -89,6 +95,7 @@ def test_the_cases_schema_has_exactly_the_fields_the_command_reads() -> None:
         ("policy", "abac-policy-v1.json"),
         ("policy-file", "abac-policy-file-v1.json"),
         ("cases", "policy-cases-v1.json"),
+        ("request-schema", "request-schema-v1.json"),
     ],
 )
 def test_the_schema_command_prints_each_packaged_schema(kind: str, name: str) -> None:

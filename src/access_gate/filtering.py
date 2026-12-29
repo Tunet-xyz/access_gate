@@ -54,6 +54,13 @@ from .policies import (
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
 )
+from .request_schema import (
+    _NOT_DESCRIBED,
+    RequestSchemaPolicy,
+    SchemaViolation,
+    _Check,
+    _Declared,
+)
 from .strategies import DenyOverrides
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
@@ -454,6 +461,23 @@ def _sort_key(value: object) -> tuple[str, object]:
     return (type(value).__name__, value.int if isinstance(value, uuid.UUID) else value)
 
 
+def _listed_rows(column_type: FieldType, values: Iterable[object], max_in_values: int) -> _Rows:
+    """The column values whose attribute form equals one of ``values``, as one test."""
+
+    targets = {_equal_target(column_type, value) for value in values}
+    targets.discard(_NOTHING)
+    if not targets:
+        return _NO_ROWS
+    if len(targets) == 1:
+        return ("eq", next(iter(targets)))
+    if len(targets) > max_in_values:
+        raise FilterNotSupported(
+            f"it compares a stored attribute with {len(targets)} values; "
+            f"the limit is {max_in_values}."
+        )
+    return ("in", tuple(sorted(targets, key=_sort_key)))
+
+
 # -- partial evaluation -------------------------------------------------------
 
 
@@ -668,19 +692,9 @@ class _Evaluator:
             target = _equal_target(column.type, known.value)
             return _NO_ROWS if target is _NOTHING else ("eq", target)
         if (operator == "in" and stored_on_left) or (operator == "contains" and not stored_on_left):
-            members = cast(Collection[object], known.value)
-            targets = {_equal_target(column.type, member) for member in members}
-            targets.discard(_NOTHING)
-            if not targets:
-                return _NO_ROWS
-            if len(targets) == 1:
-                return ("eq", next(iter(targets)))
-            if len(targets) > self.max_in_values:
-                raise FilterNotSupported(
-                    f"it compares a stored attribute with {len(targets)} values; "
-                    f"the limit is {self.max_in_values}."
-                )
-            return ("in", tuple(sorted(targets, key=_sort_key)))
+            return _listed_rows(
+                column.type, cast(Collection[object], known.value), self.max_in_values
+            )
         if operator in _FLIPPED and column.type is FieldType.INTEGER:
             direction = operator if stored_on_left else _FLIPPED[operator]
             return _order_rows(direction, cast("int | float", known.value))
@@ -832,6 +846,70 @@ def _tenant_policy(
     return _PolicyPart(NEVER, same)
 
 
+def _conforming(
+    attribute: str, column: ResourceField, declared: _Declared, max_in: int
+) -> Predicate:
+    """Where the stored value is one that the request schema declares."""
+
+    def conforms(value: object) -> bool:
+        check = _Check(False)
+        declared.check(value, attribute, check)
+        return not check.found
+
+    if declared.values is not None:
+        rows = _listed_rows(column.type, declared.values, max_in)
+    else:
+        # Without a list of values only the type counts, and a column has one.
+        rows = _ALL_ROWS if conforms(_sample_attribute(column.type, 0)) else _NO_ROWS
+    return _test(attribute, column, *rows, matches_null=conforms(None))
+
+
+def _request_schema_policy(
+    policy: RequestSchemaPolicy, schema: ResourceSchema, probe: AuthorizationRequest, max_in: int
+) -> _PolicyPart:
+    """Where the request conforms to the request schema."""
+
+    kinds = policy.schema._kinds
+    described = _NOT_DESCRIBED if kinds is None else kinds.get(schema.kind, _NOT_DESCRIBED)
+    unknown = described.declared.keys() - schema.attributes.keys() - schema.absent
+    if unknown and policy.enforce:
+        raise FilterNotSupported(
+            f"it checks resource.attributes.{min(unknown)}, which the schema does not declare. "
+            "Declare its column, or name it in absent if resources of this kind never carry it."
+        )
+    parts: list[Predicate] = []
+    # Attributes that conform in no resource, each with a value it can have.
+    wrong: dict[str, object] = {}
+    for name, column in schema.attributes.items():
+        declared = described.declared.get(name)
+        if declared is None:
+            part: Predicate = ALWAYS if described.open else NEVER
+        else:
+            part = _conforming(name, column, declared, max_in)
+        if part == NEVER:
+            wrong[name] = _sample_attribute(column.type, 0)
+        parts.append(part)
+
+    def violations(suggest: bool) -> list[SchemaViolation]:
+        """What is wrong whichever resource it is."""
+
+        check = _Check(suggest)
+        policy.schema._check_beside_resource(probe, check)
+        described.check(wrong, "resource.attributes", check, required=False)
+        for name, declared in described.declared.items():
+            if name in schema.absent and not declared.optional:
+                check.missing(f"resource.attributes.{name}")
+        return check.found
+
+    found = violations(False)
+    if found:
+        # Nothing else tells why a list is empty.
+        policy._log(probe.action, found, lambda: violations(True))
+    if not policy.enforce:
+        return _ABSTAINS
+    return _PolicyPart(NEVER, NEVER if found else _all(*parts))
+
+
 def _constant_policy(
     engine: AuthorizationEngine, policy: object, probe: AuthorizationRequest
 ) -> _PolicyPart:
@@ -958,7 +1036,8 @@ def resource_filter(
 
     Supported: the default deny-overrides strategy; ``AttributePolicy`` with
     built-in operators; ``RolePolicy``, ``AuthenticatedPolicy``,
-    ``SessionAssurancePolicy``, ``OwnerPolicy`` and ``TenantBoundaryPolicy``.
+    ``SessionAssurancePolicy``, ``OwnerPolicy``, ``TenantBoundaryPolicy`` and
+    ``RequestSchemaPolicy``.
     Any other policy raises :class:`FilterNotSupported`, unless its name is in
     ``resource_independent``: your statement that the policy never reads the
     resource, so one evaluation speaks for every row. If that statement is
@@ -1001,6 +1080,10 @@ def resource_filter(
             elif kind is AttributePolicy:
                 part = _attribute_policy(
                     cast(AttributePolicy, policy), schema, probe, max_in_values
+                )
+            elif kind is RequestSchemaPolicy:
+                part = _request_schema_policy(
+                    cast(RequestSchemaPolicy, policy), schema, probe, max_in_values
                 )
             elif kind is OwnerPolicy:
                 owner = cast(OwnerPolicy, policy)

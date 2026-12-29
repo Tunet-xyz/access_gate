@@ -427,6 +427,11 @@ without policy evaluation through the same audit path.
   `accessgate lint` (new after 1.2) reports mistakes that hold for every
   request: a path that can never resolve, a condition that can never match, a
   grant a deny rule always overrides.
+- [Declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md) (new after 1.2):
+  a policy that reads `legl_hold` or compares a number with `"5"` is valid and
+  does nothing. Declare your roles, attributes, resource kinds and actions
+  once, and `accessgate lint --request-schema` finds such mistakes, while
+  `RequestSchemaPolicy` denies a request that lacks what the policies read.
 - [Proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md) (new after 1.2):
   state what must always hold, such as "nobody without the role admin is
   allowed document.delete" or "a tenant mismatch is always denied", and

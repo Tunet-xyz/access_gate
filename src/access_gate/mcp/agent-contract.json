@@ -63,6 +63,10 @@
       "RoleHierarchy",
       "lint_policies",
       "PolicyFinding",
+      "RequestSchema",
+      "RequestSchemaPolicy",
+      "RequestSchemaError",
+      "SchemaViolation",
       "access_gate.proofs.prove",
       "access_gate.proofs.Invariant",
       "access_gate.proofs.invariants_from_dict",
@@ -132,15 +136,15 @@
     "cli": [
       "accessgate-mcp",
       "accessgate validate FILE...",
-      "accessgate lint [--ignore CODE]... [--strict] [--json | --sarif] FILE...",
-      "accessgate prove --invariants INVARIANTS.json [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...",
-      "accessgate test --policies FILE... --cases CASES.json [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]",
-      "accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]",
-      "accessgate explain --policies FILE... --request REQUEST.json [--json]",
+      "accessgate lint [--request-schema SCHEMA.json] [--ignore CODE]... [--strict] [--json | --sarif] FILE...",
+      "accessgate prove --invariants INVARIANTS.json [--request-schema SCHEMA.json] [--max-requests N] [--allow-unknown] [--strict] [--json] FILE...",
+      "accessgate test --policies FILE... --cases CASES.json [--request-schema SCHEMA.json] [--require-exercised] [--coverage] [--min-coverage PERCENT] [--json | --junit]",
+      "accessgate diff --old FILE... --new FILE... [--cases CASES.json] [--exact] [--request-schema SCHEMA.json] [--max-requests N] [--fail-on widened|changed] [--allow-unknown] [--json]",
+      "accessgate explain --policies FILE... --request REQUEST.json [--request-schema SCHEMA.json] [--json]",
       "accessgate fingerprint [--json] FILE...",
       "accessgate sign --private-key KEY.pem --key-id ID --output OUT [--set --sequence N [--expires-in SECONDS] [--audience NAME]] FILE...  (needs AccessGate[signing])",
       "accessgate verify --public-key PUB.pem --key-id ID [--minimum-sequence N] [--audience NAME] FILE  (needs AccessGate[signing])",
-      "accessgate schema [policy|policy-file|cases]"
+      "accessgate schema [policy|policy-file|cases|request-schema]"
     ],
     "docsUrl": "https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md",
     "pypiUrl": "https://pypi.org/project/AccessGate/",
@@ -178,7 +182,8 @@
     "jsonSchemas": {
       "policy": "access_gate/schema/abac-policy-v1.json (one policy; also load_policy_schema())",
       "policy-file": "access_gate/schema/abac-policy-file-v1.json (one policy or an array, as the accessgate command reads)",
-      "cases": "access_gate/schema/policy-cases-v1.json (the file for accessgate test --cases)"
+      "cases": "access_gate/schema/policy-cases-v1.json (the file for accessgate test --cases)",
+      "request-schema": "access_gate/schema/request-schema-v1.json (what an application's requests hold: the file for --request-schema and RequestSchema)"
     }
   },
   "resources": [
@@ -374,7 +379,7 @@
         },
         {
           "id": "lint_policy_set",
-          "goal": "Find mistakes in a policy set before it is deployed with the lint_policies tool, accessgate lint or lint_policies() in a test (recipe lint_policy_set): unresolvable paths, constant conditions, contradictions, deny rules that abstain on missing attributes, grants another policy always overrides, and actions that only deny rules apply to.",
+          "goal": "Find mistakes in a policy set before it is deployed with the lint_policies tool, accessgate lint or lint_policies() in a test (recipe lint_policy_set): unresolvable paths, constant conditions, contradictions, deny rules that abstain on missing attributes, grants another policy always overrides, and actions that only deny rules apply to. Give it a request schema (workflow declare_request_schema) to find misspelled names as well: without one, any attribute name is taken as it is.",
           "approval": "user decides whether each finding is a mistake or intended, and which codes to ignore; a clean lint is not a substitute for policy test cases"
         },
         {
@@ -416,6 +421,11 @@
           "id": "decisions_for_a_siem",
           "goal": "Write each decision as OCSF or ECS for a SIEM with a logging formatter on the logger access_gate.audit, and set up the first rules (recipe decisions_for_a_siem; docs/siem.md).",
           "approval": "user reviews who can read the SIEM: decisions hold subject and resource identifiers. The lines carry no client address and are not sealed"
+        },
+        {
+          "id": "declare_request_schema",
+          "goal": "Declare which roles, attributes, resource kinds, actions and context keys the application has in a request schema (recipe declare_request_schema; docs/request-schema.md; get_policy_schema with kind request-schema for the format). Then lint_policies finds misspelled names, values that do not exist and comparisons between types that are never equal, prove_invariants leaves out requests that cannot occur, and RequestSchemaPolicy denies a request that is not as declared.",
+          "approval": "user confirms the attributes, their types and which are optional: read them from the subject and resource resolvers and never guess them from the policies, because a schema copied from a misspelled policy declares the typo. Start with enforce=False where the application runs already, and enforce once access_gate.request_schema logs nothing"
         }
       ]
     },
@@ -572,6 +582,11 @@
             "requires": "AccessGate 1.3 or later",
             "code": "from access_gate import (\n    AllOf,\n    AttributePolicy,\n    AttributeRef,\n    AttributeSource,\n    Effect,\n    MissEffect,\n    ResourceAttribute,\n    SubjectAttribute,\n    lint_policies,\n)\n\nEDIT = \"document:edit\"\nstatus = ResourceAttribute(\"status\")\n\npolicies = [\n    # A typo: subject attributes live under subject.attributes.\n    AttributePolicy(\n        AttributeRef(AttributeSource.SUBJECT, \"department\").equals(\"finance\"),\n        actions={\"report:read\"},\n        name=\"finance-reads-reports\",\n    ),\n    # A deny rule that lets a document with no status through.\n    AttributePolicy(\n        status.equals(\"archived\"),\n        actions={EDIT},\n        match_effect=Effect.DENY,\n        on_indeterminate=MissEffect.ABSTAIN,\n        name=\"no-archived-edits\",\n    ),\n    # A grant the rule above always overrides.\n    AttributePolicy(\n        AllOf(SubjectAttribute(\"role\").equals(\"editor\"), status.equals(\"archived\")),\n        actions={EDIT},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"editors-restore-archived\",\n    ),\n]\n\nfindings = lint_policies(policies)\nassert [(finding.code, finding.policy) for finding in findings] == [\n    (\"unresolvable-path\", \"finance-reads-reports\"),\n    (\"condition-never-matches\", \"finance-reads-reports\"),\n    (\"deny-rule-skips-unknown\", \"no-archived-edits\"),\n    (\"grant-shadowed-by-deny\", \"editors-restore-archived\"),\n]\nassert findings[0].path == \"condition.left\"\n# A warning cannot do what it was written to do; a note is a choice to review.\nassert [finding.severity for finding in findings] == [\n    \"warning\", \"warning\", \"note\", \"warning\",\n]\nassert \"Did you mean subject.attributes.department?\" in findings[0].message\nassert findings[3].related == \"no-archived-edits\"\n\n# The corrected set is clean. Keep it that way with the same line in a test:\n#     assert lint_policies(POLICIES) == ()\n# A note you intend is filtered by its code, never by weakening a policy.\nfixed = [\n    AttributePolicy(\n        SubjectAttribute(\"department\").equals(\"finance\"),\n        actions={\"report:read\"},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"finance-reads-reports\",\n    ),\n    AttributePolicy(\n        status.equals(\"archived\"),\n        actions={EDIT},\n        match_effect=Effect.DENY,\n        name=\"no-archived-edits\",\n    ),\n    AttributePolicy(\n        SubjectAttribute(\"role\").equals(\"editor\"),\n        actions={EDIT},\n        on_no_match=MissEffect.ABSTAIN,\n        name=\"editors-edit\",\n    ),\n]\nassert lint_policies(fixed) == ()\n"
           },
+          "declare_request_schema": {
+            "summary": "Declare the roles, attributes, resource kinds and actions of an application with RequestSchema, so a misspelled or mistyped policy is found before it is deployed and a request that lacks an attribute is denied.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "from access_gate import (\n    AttributePolicy,\n    AttributeRef,\n    AttributeSource,\n    AuthorizationEngine,\n    AuthorizationRequest,\n    Effect,\n    MissEffect,\n    RequestSchema,\n    RequestSchemaPolicy,\n    Resource,\n    ResourceAttribute,\n    Subject,\n    lint_policies,\n)\n\nSCHEMA = RequestSchema(\n    {\n        \"schema_version\": \"access_gate.request_schema.v1\",\n        # Each part can be left out; what is left out is not checked.\n        \"subject\": {\"roles\": [\"editor\", \"admin\"], \"attributes\": {\"tenant_id\": \"string\"}},\n        \"resources\": {\n            \"document\": {\n                \"attributes\": {\n                    \"tenant_id\": \"string\",\n                    \"status\": {\"enum\": [\"draft\", \"published\", \"archived\"]},\n                }\n            }\n        },\n        \"actions\": {\"document.edit\": {\"resource\": \"document\"}},\n        # What AccessGate's own adapters put into the context is known already.\n        \"context\": {\"attributes\": {}},\n    }\n)\n\nEDITORS = AttributePolicy(\n    AttributeRef(AttributeSource.SUBJECT, \"roles\").contains(\"editor\"),\n    actions={\"document.edit\"},\n    on_no_match=MissEffect.ABSTAIN,\n    name=\"editors edit\",\n)\n\n\ndef frozen(attribute, value):\n    # Without a schema, a document that lacks the attribute is let through.\n    return AttributePolicy(\n        ResourceAttribute(attribute).equals(value),\n        actions={\"document.edit\"},\n        match_effect=Effect.DENY,\n        on_indeterminate=MissEffect.ABSTAIN,\n        name=\"frozen\",\n    )\n\n\n# Any name is valid in a policy. Only the schema tells a typo from an attribute.\n(name, *_) = lint_policies([EDITORS, frozen(\"staus\", \"archived\")], schema=SCHEMA)\nassert (name.code, name.severity) == (\"undeclared-attribute\", \"warning\")\nassert \"Did you mean resource.attributes.status?\" in name.message\n(value, *_) = lint_policies([EDITORS, frozen(\"status\", \"Archived\")], schema=SCHEMA)\nassert value.code == \"undeclared-value\"\n\n# First in the list: a request that is not as declared is denied by every rule at once.\nengine = AuthorizationEngine(\n    [RequestSchemaPolicy(SCHEMA), EDITORS, frozen(\"status\", \"archived\")]\n)\n\n\ndef decide(**attributes):\n    subject = Subject(\"u-1\", roles=frozenset({\"editor\"}), attributes={\"tenant_id\": \"t-1\"})\n    document = Resource(\"document\", \"d-1\", {\"tenant_id\": \"t-1\", **attributes})\n    return engine.decide(AuthorizationRequest(subject, \"document.edit\", document))\n\n\nassert decide(status=\"draft\").allowed\nassert decide(status=\"archived\").policy == \"frozen\"\nmissing = decide()\nassert (missing.allowed, missing.policy) == (False, \"request_schema\")\nassert missing.metadata[\"violations\"][0][\"path\"] == \"resource.attributes.status\"\n# To start with an application that runs already, use\n# RequestSchemaPolicy(SCHEMA, enforce=False): it logs each difference to\n# access_gate.request_schema and denies nothing.\n"
+          },
           "prove_policy_invariants": {
             "summary": "State rules that must hold for every request as invariants and prove them with access_gate.proofs.prove(); a rule that does not hold comes with the request that breaks it.",
             "requires": "AccessGate 1.3 or later",
@@ -623,6 +638,101 @@
             "policy": "AuthenticatedPolicy",
             "meaning": "Subject.authenticated is False.",
             "fix": "Build the Subject only from a verified identity."
+          },
+          "No policy allowed the request.": {
+            "policy": "access_gate.default_deny",
+            "meaning": "No policy denied and none allowed: every policy abstained or is for other actions. The FastMCP middleware also answers with it when a name the server does not have would have been allowed.",
+            "fix": "Call engine.explain(request), or accessgate explain, to see what each policy did. Often the action's name differs from the one in the policy, or a grant abstains because an attribute it reads is missing. A request schema finds both (recipe declare_request_schema)."
+          },
+          "The attribute condition did not match.": {
+            "policy": "AttributePolicy",
+            "meaning": "The condition is false for this request, and on_no_match is deny.",
+            "fix": "Compare the request with the condition. Text is compared exactly, and a number or a UUID never equals text. Where another policy may still grant, set on_no_match to abstain."
+          },
+          "The attribute condition could not be safely evaluated.": {
+            "policy": "AttributePolicy",
+            "meaning": "The condition is indeterminate: an attribute it reads is missing or has a type its operator cannot compare, or a null is all that the two attributes it compares have in common. on_indeterminate is deny.",
+            "fix": "Supply the attribute in the resolver; accessgate explain --request-schema lists what the request lacks. A null in a list of related ids comes from reading across an empty relation (Django's values_list('teams__id')): read the relation itself. Do not set on_indeterminate to abstain on a deny rule: a request without the attribute then passes it."
+          },
+          "The attribute condition matched a deny rule.": {
+            "policy": "AttributePolicy with match_effect deny",
+            "meaning": "A rule that forbids applies to this request. Deny-overrides makes this final whatever else allows.",
+            "fix": "Expected when the rule is meant for this request; otherwise narrow its condition or its actions."
+          },
+          "The request does not conform to the request schema.": {
+            "policy": "RequestSchemaPolicy",
+            "meaning": "The request lacks an attribute the schema requires, or has a name, a type or a value it does not declare. metadata violations lists each with its path.",
+            "fix": "Correct the resolver that builds the request, or the schema when it is the one that is wrong. RequestSchemaPolicy(schema, enforce=False) only logs, for the time in which both are being corrected."
+          },
+          "A policy failed during evaluation.": {
+            "policy": "the policy that raised",
+            "meaning": "The policy raised an exception or returned something that is not a Decision. metadata error_type names the exception.",
+            "fix": "Correct the policy. Do not switch to ErrorMode.IGNORE: a deny rule that fails then no longer denies."
+          },
+          "The decision strategy failed.": {
+            "policy": "access_gate.strategy",
+            "meaning": "The strategy given to the engine raised, or returned something that is not a decision its policies support.",
+            "fix": "Correct the custom strategy. The default, deny-overrides, does not fail."
+          },
+          "The authorization decision could not be audited.": {
+            "policy": "access_gate.audit",
+            "meaning": "The audit sink raised, and audit_error_mode is deny: nothing is allowed that is not on record.",
+            "fix": "Restore the audit sink. Setting audit_error_mode to ignore gives up the record."
+          },
+          "The authorization inputs could not be resolved.": {
+            "policy": "access_gate.resolver",
+            "meaning": "In a framework adapter with resolver_error_mode=ErrorMode.DENY, a resolver raised or returned something that makes no request.",
+            "fix": "Read the application's log for the exception and correct the subject, resource or context resolver."
+          },
+          "The policy set has expired.": {
+            "policy": "access_gate.policy_source",
+            "meaning": "The signed release a ManagedPolicySet holds is past its expires_at. Every decision is denied until a newer one is loaded.",
+            "fix": "Sign and publish a release with a higher sequence, and renew before the expiry the next time."
+          },
+          "The policy set's expiry could not be checked.": {
+            "policy": "access_gate.policy_source",
+            "meaning": "The clock given to ManagedPolicySet raised or returned no usable time.",
+            "fix": "Correct the clock."
+          },
+          "The caller could not be identified.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "subject_resolver or context_resolver of the FastMCP middleware raised, or returned something that is not a Subject.",
+            "fix": "Read the log of access_gate.fastmcp for the kind of error, and correct the resolver."
+          },
+          "The caller was not accepted.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "subject_resolver returned None: by default for a request without a verified token, and always over stdio.",
+            "fix": "Sign the caller in. Return a subject for a missing token only on a server that nobody can reach over a network."
+          },
+          "The object the call touches could not be worked out.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "The mapping for the tool in objects raised, or returned something that is not an action and a Resource.",
+            "fix": "Correct the mapping. It sees the arguments before FastMCP converts them."
+          },
+          "The server has nothing by that name.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "Audited only: the caller asked for a tool, resource or prompt that does not exist, and was answered like one who may not use it. metadata answered_with has that answer.",
+            "fix": "None is needed for the policies. Many of them from one caller mean that it is guessing names."
+          },
+          "The request names no method.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "An MCP request without a method was refused.",
+            "fix": "Correct the client."
+          },
+          "The decision could not be made.": {
+            "policy": "access_gate.fastmcp",
+            "meaning": "The engine raised, as it does with ErrorMode.RAISE, or returned something that is not a Decision.",
+            "fix": "Read the log of access_gate.fastmcp, and use ErrorMode.DENY where a failure should be a denial with a reason."
+          },
+          "The subject was not accepted.": {
+            "policy": "access_gate.authzen",
+            "meaning": "subject_resolver of the AuthZEN decision point returned None for the subject the caller named.",
+            "fix": "Decide in the resolver which subjects each caller may ask about."
+          },
+          "The request could not be evaluated.": {
+            "policy": "access_gate.authzen",
+            "meaning": "A resolver or the engine raised during an AuthZEN evaluation, so it was answered false.",
+            "fix": "Read the log of access_gate.authzen for the kind of error and where it was raised."
           },
           "unauthenticated_subject": {
             "policy": "SessionAssurancePolicy (metadata assurance_failure)",
@@ -812,12 +922,23 @@
     },
     {
       "name": "get_policy_schema",
-      "title": "Get ABAC Policy Schema",
-      "description": "Return the packaged access_gate.policy.v1 JSON Schema.",
+      "title": "Get The JSON Schema Of A Document",
+      "description": "Return the packaged JSON Schema of an AccessGate document: access_gate.policy.v1 (the default), a policy file, a file of test cases, or access_gate.request_schema.v1, which declares what an application's requests hold.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "policy",
+              "policy-file",
+              "cases",
+              "request-schema"
+            ],
+            "description": "Which document (default: policy)."
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -869,7 +990,7 @@
     {
       "name": "evaluate_policy",
       "title": "Evaluate Policies Against Synthetic Requests",
-      "description": "Decide up to 32 synthetic requests against up to 16 access_gate.policy.v1 documents with the real engine (default deny) and report each effect, reason, deciding policy, and every policy's step (allow, deny, abstain, error or not_applicable). Give each request an expect of allow or deny to use it as a test. Use invented identifiers and attributes only.",
+      "description": "Decide up to 32 synthetic requests against up to 16 access_gate.policy.v1 documents with the real engine (default deny) and report each effect, reason, deciding policy, and every policy's step (allow, deny, abstain, error or not_applicable). Give each request an expect of allow or deny to use it as a test. With request_schema, each result also lists how the request differs from it: a test request with a misspelled attribute proves nothing. Use invented identifiers and attributes only.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",
@@ -884,6 +1005,17 @@
               "type": "object"
             },
             "description": "Each: {subject: {identifier, authenticated?, roles?, attributes?}, action, resource?: {kind, identifier?, attributes?}, context?, action_attributes?, expect?: allow|deny}."
+          },
+          "request_schema": {
+            "description": "Optional access_gate.request_schema.v1 object or JSON string: what the application's requests hold.",
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [
@@ -921,7 +1053,7 @@
     {
       "name": "lint_policies",
       "title": "Lint A Policy Set",
-      "description": "Report mistakes in up to 16 access_gate.policy.v1 documents that hold for every request: a path that can never resolve, a comparison or condition with a constant result, a contradiction, a deny rule that abstains on missing attributes, a grant another policy always overrides, an action that only deny rules apply to. Give the whole set, in order; policies are compared assuming deny-overrides. Each finding is a warning (it cannot do what it was written to do) or a note (a choice to review); ok is false when there is a warning. Nothing is evaluated against a request, and no finding does not mean the policies are right.",
+      "description": "Report mistakes in up to 16 access_gate.policy.v1 documents that hold for every request: a path that can never resolve, a comparison or condition with a constant result, a contradiction, a deny rule that abstains on missing attributes, a grant another policy always overrides, an action that only deny rules apply to. Give the whole set, in order; policies are compared assuming deny-overrides. With request_schema, also names it does not declare (misspelled attributes, roles, resource kinds and actions), values that do not exist and comparisons between types that are never equal: without it any name is taken as it is. Each finding is a warning (it cannot do what it was written to do) or a note (a choice to review); ok is false when there is a warning. Nothing is evaluated against a request, and no finding does not mean the policies are right.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",
@@ -929,6 +1061,17 @@
           "policies": {
             "type": "array",
             "description": "Policy objects or JSON strings, in evaluation order."
+          },
+          "request_schema": {
+            "description": "Optional access_gate.request_schema.v1 object or JSON string: the roles, attributes, resource kinds and actions there are. Without it, a misspelled name is not found.",
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [
@@ -943,7 +1086,7 @@
     {
       "name": "prove_invariants",
       "title": "Prove Invariants Of A Policy Set",
-      "description": "Check invariants against up to 16 access_gate.policy.v1 documents for every request, not for a list of test cases. An invariant names the decision (expect: allow or deny) every request must get whose action is in actions (every action when null) and for which the condition in when matches (every such request when null). Each is answered proved (no request can break it), violated (with a request that breaks it and its decision) or unknown (none was found among up to 10,000 cases, but the policies hold something that is not worked out for every request, so nothing is claimed). A proved invariant that applies to no request is marked vacuous. Assumes the default deny-overrides strategy. Nothing is audited or enforced.",
+      "description": "Check invariants against up to 16 access_gate.policy.v1 documents for every request, not for a list of test cases. An invariant names the decision (expect: allow or deny) every request must get whose action is in actions (every action when null) and for which the condition in when matches (every such request when null). Each is answered proved (no request can break it), violated (with a request that breaks it and its decision) or unknown (none was found among up to 10,000 cases, but the policies hold something that is not worked out for every request, so nothing is claimed). A proved invariant that applies to no request is marked vacuous. With request_schema, requests that do not conform to it are left out, which is true of an application only if a RequestSchemaPolicy denies them. Assumes the default deny-overrides strategy. Nothing is audited or enforced.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",
@@ -955,6 +1098,17 @@
           "invariants": {
             "type": "array",
             "description": "1 to 16 objects: name, expect ('allow' or 'deny'), optional actions (array of names or null) and optional when (a condition object as in a policy, or null)."
+          },
+          "request_schema": {
+            "description": "Optional access_gate.request_schema.v1 object or JSON string: prove only for requests that conform to it.",
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [

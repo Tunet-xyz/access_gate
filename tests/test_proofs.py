@@ -51,6 +51,7 @@ from access_gate.proofs import (
     InvariantError,
     ProofResult,
     _gaps,
+    _plain,
     _strictly_between,
     compare_exactly,
     invariants_from_dict,
@@ -308,9 +309,13 @@ def test_two_attributes_compared_with_each_other() -> None:
         when=AttributeRef(S, "id").not_equals(ResourceAttribute("owner")),
     )
     result = one(owner, strangers)
-    assert (
-        result.proved and result.assumptions and "compared with each other" in result.assumptions[0]
+    # Whatever the owner is, only text can equal an identifier.
+    assert result.proved and result.assumptions == ()
+    free = one(
+        engine(AttributePolicy(TENANT[0].equals(TENANT[1]), name="same tenant")),
+        Invariant("another tenant", expect="deny", when=TENANT[0].not_equals(TENANT[1])),
     )
+    assert free.proved and "compared with each other" in free.assumptions[0]
 
     # An empty owner equals the empty identifier of a subject that is not signed in.
     anonymous = one(owner, Invariant("signed out", expect="deny", when=AUTHENTICATED.equals(False)))
@@ -469,6 +474,13 @@ def _unknown_cases() -> list[tuple[str, AuthorizationEngine, str]]:
         ),
         ("an owner policy", engine(OwnerPolicy()), "OwnerPolicy"),
         ("a tenant policy", engine(TenantBoundaryPolicy()), "TenantBoundaryPolicy"),
+        # A name with a dot in it, which is no path for a condition.
+        ("an owner.id", engine(OwnerPolicy(owner_attribute="owner.id")), "OwnerPolicy"),
+        (
+            "an org.id",
+            engine(TenantBoundaryPolicy(subject_attribute="org.id")),
+            "TenantBoundaryPolicy",
+        ),
         (
             "a collection attribute",
             engine(AttributePolicy(SubjectAttribute("groups").contains("staff"), name="g")),
@@ -1051,6 +1063,20 @@ def test_operands_and_literals_that_are_not_analysed_are_never_proved() -> None:
     assert any("condition that raised" in limit for limit in raising.limits)
 
 
+def test_a_condition_that_raises_for_one_request_is_asked_about_the_next() -> None:
+    class RaisesWithoutAStatus(_Raises):
+        def evaluate(self, request, operators):  # type: ignore[no-untyped-def]
+            if STATUS.exists().evaluate(request, operators).matched:
+                return STATUS.exists().evaluate(request, operators)
+            return super().evaluate(request, operators)
+
+    anyone = engine(AttributePolicy(STATUS.exists(), on_no_match=MissEffect.ABSTAIN, name="any"))
+    never = Invariant("never", expect="deny", when=RaisesWithoutAStatus())  # type: ignore[arg-type]
+    result = one(anyone, never)
+
+    assert result.status == VIOLATED and result.requests_checked > 1
+
+
 def test_role_names_are_found_at_any_depth_of_a_literal() -> None:
     # The subject's roles as a whole, looked for in a list of role sets.
     exact = engine(
@@ -1073,6 +1099,11 @@ def test_sets_in_a_counterexample_are_written_as_lists() -> None:
     assert result.status == VIOLATED
     document = result.to_dict()
     assert json.loads(json.dumps(document))["counterexample"]["subject"]["roles"] == []
+
+    # Every value a request can hold, in an order of its own for a set.
+    held = {"set": frozenset({"b", "a", 2}), "in": [{"x"}], "nan": math.nan, "up": math.inf}
+    assert _plain(held) == {"set": ["a", "b", 2], "in": [["x"]], "nan": "nan", "up": "inf"}
+    assert json.dumps(_plain([1.5, True, None, -math.inf]), allow_nan=False)
 
 
 # -- two policy sets, compared for every request ---------------------------------------------
@@ -1177,6 +1208,15 @@ def test_what_is_not_worked_out_for_every_request_is_not_called_equivalent() -> 
         ("equivalent", False),
         ("wider", True),
     ]
+    # What a proof takes for granted, a comparison does too, and only where it matters.
+    wall = AttributePolicy(TENANT[0].equals(TENANT[1]), actions=["read"], name="own tenant")
+    walls = compare_exactly(engine(wall, pay), engine(wall, pay))
+    assert [(item.exact, len(item.assumptions)) for item in walls.actions] == [
+        (True, 0),
+        (True, 1),
+        (True, 0),
+    ]
+    assert "compared with each other" in walls.actions[1].assumptions[0]
     # Both kinds found: nothing is left to rule out.
     opaque = FunctionPolicy("fn", lambda request: None, actions=["read"])
     both = compare_exactly(

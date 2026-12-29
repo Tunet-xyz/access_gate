@@ -41,6 +41,7 @@ from .abac import (
 )
 from .engine import AuthorizationEngine
 from .integrity import policy_fingerprint
+from .request_schema import RequestSchema, RequestSchemaPolicy
 from .trace import DecisionTrace, StepOutcome
 from .types import AuthorizationRequest, Resource, Subject
 
@@ -160,15 +161,32 @@ class PolicyTestReport:
         return "\n".join(lines)
 
 
-def run_policy_cases(engine: AuthorizationEngine, cases: Iterable[PolicyCase]) -> PolicyTestReport:
+def run_policy_cases(
+    engine: AuthorizationEngine,
+    cases: Iterable[PolicyCase],
+    *,
+    schema: RequestSchema | None = None,
+) -> PolicyTestReport:
     """Decide every case with ``engine.explain()`` and report the differences.
 
     Nothing is audited or enforced. A policy that raises counts as exercised
     only by the cases in which it allowed or denied.
+
+    With ``schema``, a case whose request does not conform to it fails as
+    well: a case that misspells an attribute is denied, and says nothing of
+    the rule it was written for. Without ``schema``, that of a
+    :class:`RequestSchemaPolicy` in the engine is used. A case may name that
+    policy, and then its request has to be one that the policy denies.
     """
 
     if not isinstance(engine, AuthorizationEngine):
         raise TypeError("run_policy_cases requires an AuthorizationEngine.")
+    if schema is not None and not isinstance(schema, RequestSchema):
+        raise TypeError("schema must be a RequestSchema.")
+    checking = [policy for policy in engine.policies if type(policy) is RequestSchemaPolicy]
+    if schema is None and checking:
+        schema = checking[0].schema
+    enforcing = {policy.name for policy in checking if policy.enforce}
     outcomes: dict[str, set[str]] = {str(policy.name): set() for policy in engine.policies}
     failures: list[PolicyCaseFailure] = []
     count = 0
@@ -181,7 +199,15 @@ def run_policy_cases(engine: AuthorizationEngine, cases: Iterable[PolicyCase]) -
             outcomes[step.policy].add(step.outcome.value)
         decision = trace.decision
         expected = "allow" if case.allowed else "deny"
-        if decision.allowed is not case.allowed:
+        violations = (
+            () if schema is None or case.policy in enforcing else schema.violations(case.request)
+        )
+        if violations:
+            # First, because it explains whatever else is not as expected.
+            message = "the request does not conform to the request schema: " + " ".join(
+                violation.message for violation in violations
+            )
+        elif decision.allowed is not case.allowed:
             found = "allowed" if decision.allowed else "denied"
             message = f"expected {expected}, but the request was {found}: {decision.reason}"
         elif case.policy is not None and decision.policy != case.policy:
@@ -193,10 +219,15 @@ def run_policy_cases(engine: AuthorizationEngine, cases: Iterable[PolicyCase]) -
             continue
         failures.append(PolicyCaseFailure(index, case, trace, message))
     decided = {StepOutcome.ALLOW.value, StepOutcome.DENY.value}
+    only_logging = {policy.name for policy in checking} - enforcing
     return PolicyTestReport(
         cases=count,
         failures=tuple(failures),
-        unexercised=tuple(name for name, seen in outcomes.items() if not seen & decided),
+        unexercised=tuple(
+            name
+            for name, seen in outcomes.items()
+            if not seen & decided and name not in only_logging
+        ),
         outcomes={name: frozenset(seen) for name, seen in outcomes.items()},
     )
 
@@ -207,19 +238,21 @@ def assert_policy_cases(
     *,
     require_exercised: bool = False,
     min_coverage: float | None = None,
+    schema: RequestSchema | None = None,
 ) -> PolicyTestReport:
     """Raise ``AssertionError`` with each failing case's trace; return the report.
 
     With ``require_exercised`` it also fails when a policy never allowed or
     denied in any case, so a rule cannot ship without a test that reaches it.
     With ``min_coverage`` (a percentage, 0 to 100) it also fails when
-    ``policy_coverage()`` of the same cases is lower.
+    ``policy_coverage()`` of the same cases is lower. ``schema`` is as for
+    :func:`run_policy_cases`.
     """
 
     if min_coverage is not None:
         _percentage(min_coverage)
         cases = tuple(cases)
-    report = run_policy_cases(engine, cases)
+    report = run_policy_cases(engine, cases, schema=schema)
     if report.failures or (require_exercised and report.unexercised):
         raise AssertionError(report.describe())
     if min_coverage is not None:

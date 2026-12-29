@@ -13,6 +13,7 @@ import pytest
 import access_gate.mcp.server as mcp_server
 from access_gate import __version__
 from access_gate.mcp.server import (
+    SCHEMA_FILES,
     call_tool,
     check_tool_arguments,
     get_prompt,
@@ -160,6 +161,24 @@ def test_operator_and_schema_tools_return_runtime_values() -> None:
         operators["structuredContent"]["operators"]
     )
     assert schema["structuredContent"]["schema"]["title"] == "AccessGate ABAC Policy v1"
+    assert schema == call_tool(contract, "get_policy_schema", {"kind": "policy"})
+
+
+def test_the_schema_tool_returns_what_the_command_prints() -> None:
+    from access_gate.cli import _SCHEMA_FILES
+
+    contract = load_contract()
+    tool = next(tool for tool in contract["tools"] if tool["name"] == "get_policy_schema")
+    kinds = tool["inputSchema"]["properties"]["kind"]["enum"]
+
+    assert set(kinds) == set(_SCHEMA_FILES) == set(SCHEMA_FILES)
+    for kind in kinds:
+        result = call_tool(contract, "get_policy_schema", {"kind": kind})
+        schema = result["structuredContent"]["schema"]
+        assert schema["$id"].endswith("/schema/" + _SCHEMA_FILES[kind])
+        assert result["content"][0]["text"] == f"JSON Schema: {schema['title']}."
+    with pytest.raises(ValueError, match="argument kind must be one of"):
+        call_tool(contract, "get_policy_schema", {"kind": "other"})
 
 
 def test_contract_tools_return_review_first_guidance() -> None:
@@ -218,6 +237,8 @@ def valid_arguments(tool: dict[str, Any]) -> dict[str, object]:
             arguments[name] = [{"subject": {"identifier": "user-1"}, "action": "document.read"}]
         elif name == "invariants":
             arguments[name] = [{"name": "nothing else", "actions": ["x"], "expect": "deny"}]
+        elif name == "request_schema":
+            arguments[name] = {"schema_version": "access_gate.request_schema.v1"}
         elif name == "document":
             arguments[name] = json.dumps(
                 {

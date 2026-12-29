@@ -1,11 +1,11 @@
 # AccessGate MCP server
 
 This directory holds AccessGate's public agent contract and a launcher for the
-packaged stdio MCP server. Agents can use it to read the
-`access_gate.policy.v1` JSON Schema and the built-in operators, validate policy
-documents, decide synthetic requests against drafted policies, fingerprint a
-policy set, inspect a signed envelope, look up denial reasons and runnable
-recipes, and get guidance for designing integrations and policies. The server
+packaged stdio MCP server. Agents can use it to read the JSON Schemas and the
+built-in operators, validate policy documents, decide synthetic requests
+against drafted policies, lint a policy set, prove a rule about it for every
+request, fingerprint it, inspect a signed envelope, look up denial reasons and
+runnable recipes, and get guidance for designing integrations and policies. The server
 runs locally under the caller's control, makes no network connections, and
 needs no credentials or account. There is no hosted AccessGate MCP service, and
 nothing here gives access to the owner's agents, accounts, or
@@ -40,23 +40,25 @@ The server implements `initialize`, `ping`, `resources/list`,
 `resources/read`, `tools/list`, `tools/call`, `prompts/list`, and
 `prompts/get`.
 
-Eight tools compute their results with the installed package:
+Nine tools compute their results with the installed package:
 `get_policy_schema`, `list_builtin_operators`, `validate_policy_document`,
 `evaluate_policy`, `fingerprint_policies`, `lint_policies`,
-`inspect_signed_policy`, and `get_reference`. The other tools return the contract's guidance for the task,
-with the arguments you passed and the contract's access and safety rules; the
-calling agent writes any design, for a person to review.
+`prove_invariants`, `inspect_signed_policy`, and `get_reference`. The other
+tools return the contract's guidance for the task, with the arguments you
+passed and the contract's access and safety rules; the calling agent writes any
+design, for a person to review.
 
 | Tool | Result |
 | --- | --- |
 | `describe_offering` | Guidance on the authorization models, trust boundary, extension points, and secure defaults. |
 | `list_authorization_models` | Guidance on the RBAC, ABAC, relationship, composition, and customization APIs. |
-| `get_policy_schema` | Returns the packaged `access_gate.policy.v1` JSON Schema. |
+| `get_policy_schema` | Returns a packaged JSON Schema: `access_gate.policy.v1`, or with `kind` a policy file, a cases file or a request schema. |
 | `list_builtin_operators` | Returns the exact built-in operator names. |
 | `validate_policy_document` | Parses and normalizes a policy document, or says why it is invalid. Nothing is evaluated against real identities or resources. |
 | `evaluate_policy` | Decides up to 32 synthetic requests against up to 16 policy documents with the real engine, default deny, and reports each effect, reason, and deciding policy. An `expect` of `allow` or `deny` on a request turns it into a test. |
 | `fingerprint_policies` | Returns each policy's fingerprint and the ordered set's fingerprint, the value for the engine's `policy_set_id`. |
-| `lint_policies` | Reports mistakes in up to 16 policy documents that hold for every request, each as a warning or a note: unresolvable paths, constant conditions, contradictions, grants another policy always overrides. No request is evaluated, and no finding does not mean the policies are right. |
+| `lint_policies` | Reports mistakes in up to 16 policy documents that hold for every request, each as a warning or a note: unresolvable paths, constant conditions, contradictions, grants another policy always overrides. With a `request_schema` also misspelled names and comparisons that are never true. No request is evaluated, and no finding does not mean the policies are right. |
+| `prove_invariants` | Answers up to 16 rules about every request ("nobody without the role admin deletes") for up to 16 policy documents: proved, violated with a request that breaks the rule, or unknown. With a `request_schema`, for the requests that conform to it. |
 | `inspect_signed_policy` | Describes a signed policy or signed policy set as declared: kind, algorithm, key identifier, hybrid components, sequence, dates, audience, and policy names. It verifies nothing and says so. |
 | `get_reference` | Returns a reference topic or one entry: `recipes`, `denial-reasons`, `error-modes`, `signed-policies`, `quantum-readiness`. |
 | `map_integration` | Guidance for mapping a framework, identity source, resources, actions, context, audit sink, and rollout. |
@@ -94,6 +96,15 @@ decide for those inputs. It does not show that the application's resolvers
 supply such inputs, and it covers declarative `access_gate.policy.v1` policies
 only, not application-defined policy classes.
 
+### Telling it what your requests hold
+
+`lint_policies`, `evaluate_policy` and `prove_invariants` take a
+`request_schema`: an `access_gate.request_schema.v1` object that declares the
+roles, attributes, resource kinds and actions of the application
+([declaring what a request holds](../docs/request-schema.md)). Without one, a
+policy that reads `legl_hold` is linted, tested and proved as it stands, and an
+agent has no way to know that the attribute does not exist.
+
 ### Recipes and reference
 
 `get_reference` with `{"topic": "recipes"}` lists the recipes; add
@@ -126,6 +137,8 @@ from working code:
 | `authzen_decision_point` | `AuthZENDecisionPoint`: answer OpenID AuthZEN evaluation requests with the engine, from an authenticated caller only |
 | `show_permitted_actions` | `engine.permitted_actions()`: which controls to show, unaudited, with the audited check at the attempt |
 | `lint_policy_set` | `lint_policies()`: mistakes that hold for every request, and keeping a set clean in a test |
+| `declare_request_schema` | `RequestSchema` and `RequestSchemaPolicy`: finding a misspelled attribute and a value that does not exist, and denying a request that lacks what the policies read |
+| `prove_policy_invariants` | `access_gate.proofs.prove()`: rules that hold for every request, and the request that breaks one that does not |
 | `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see as a filter that agrees with `decide()`, and what is refused |
 | `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query, checked against `authorize()` row by row |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
