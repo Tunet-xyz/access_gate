@@ -289,6 +289,7 @@ _STORED: dict[FieldType, list[object]] = {
     FieldType.BOOLEAN: [True, False],
     FieldType.INTEGER_TEXT: ["0", "1", "17"],
     FieldType.UUID_TEXT: [str(UUID(int=number)) for number in range(3)],
+    FieldType.OBJECT_ID_TEXT: [f"{number:024x}" for number in range(3)],
 }
 _READ = [
     AttributeRef(AttributeSource.RESOURCE, "id"),
@@ -302,7 +303,12 @@ _READ = [
 
 
 _FITTING = {
-    "string": [FieldType.STRING, FieldType.INTEGER_TEXT, FieldType.UUID_TEXT],
+    "string": [
+        FieldType.STRING,
+        FieldType.INTEGER_TEXT,
+        FieldType.UUID_TEXT,
+        FieldType.OBJECT_ID_TEXT,
+    ],
     "integer": [FieldType.INTEGER],
     "number": [FieldType.INTEGER],
     "boolean": [FieldType.BOOLEAN],

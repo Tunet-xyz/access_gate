@@ -31,5 +31,13 @@ tests/test_filtering_related.py tests/test_filtering_collations.py`. The tests
 make tables there and drop them. On MySQL or MariaDB leave the database its
 default collation, which is the one that compares text loosely.
 
+The filters for Qdrant, Chroma, MongoDB, Elasticsearch and OpenSearch are tested
+on models of these stores. After a change to one of them, or to its model in
+`tests/document_stores.py`, run `python -m pytest
+tests/test_filtering_documents.py` on the store itself: name its address in
+`ACCESS_GATE_TEST_STORES`, as that file shows. The tests make collections and
+indexes named `access_gate_tests` there, so use a store that holds nothing you
+need.
+
 See [VERSIONING.md](VERSIONING.md) for the common versioning and release policy
 and the README's development instructions for this package's local checks.

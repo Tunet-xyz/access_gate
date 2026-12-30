@@ -143,6 +143,7 @@ from working code:
 | `prove_policy_invariants` | `access_gate.proofs.prove()`: rules that hold for every request, and the request that breaks one that does not |
 | `filter_list_by_policy` | `engine.enforce_filter()`: the rows a subject may see, shared ones included, as a filter that agrees with `decide()`, who is refused the list, and what cannot be filtered |
 | `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query over documents and their shares, checked against `authorize()` row by row |
+| `filter_vector_search` | The filter inside a search of Qdrant, Chroma, MongoDB, Elasticsearch or OpenSearch, and a tool for an AI assistant that finds only what the person who asks may read |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
 
 `denial-reasons` maps every built-in denial reason and every

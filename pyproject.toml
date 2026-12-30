@@ -17,7 +17,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["abac", "access-control", "authorization", "django", "mcp", "policy", "rbac", "security"]
+keywords = ["abac", "access-control", "authorization", "django", "fastapi", "flask", "mcp", "policy", "rag", "rbac", "security"]
 authors = [
   { name = "Tunet Ltd", email = "alex@tunet.xyz" },
 ]
@@ -27,6 +27,8 @@ classifiers = [
   "Framework :: Django :: 4.2",
   "Framework :: Django :: 5.2",
   "Framework :: Django :: 6.1",
+  "Framework :: FastAPI",
+  "Framework :: Flask",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -67,6 +69,8 @@ dev = [
   "opentelemetry-api>=1.20,<2",
   "opentelemetry-sdk>=1.20,<2",
   "prometheus-client>=0.19,<1",
+  # For the ObjectId of access_gate.adapters.mongodb.
+  "pymongo>=4.6",
   "bandit>=1.7",
   "build>=1.2",
   "django-stubs>=4.2",

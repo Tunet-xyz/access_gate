@@ -839,7 +839,7 @@ def test_a_test_and_its_complement_cancel_only_when_no_row_escapes_both() -> Non
     assert agrees(by_status).is_always
 
     # level can be null, and a null is neither above nor at most 2: those rows
-    # are indeterminate, so the same shape must keep them out.
+    # are indeterminate, and stay out.
     by_level = AuthorizationEngine(
         [
             RolePolicy({"member"}),
@@ -852,7 +852,59 @@ def test_a_test_and_its_complement_cancel_only_when_no_row_escapes_both() -> Non
     )
     rows = agrees(by_level)
     assert matched(rows) == ["1", "2", "3", "4", "6", "7", "8"]
+    assert rows.describe() == "level is not null"
+
+    # The same two tests where a policy makes them.
+    level = ResourceAttribute("level")
+    rows = only(AnyOf(level.greater_than(2), Not(level.greater_than(2))))
+    assert matched(rows) == ["1", "2", "3", "4", "6", "7", "8"]
     assert rows.describe() == "(level gt ? or level lte ?)"
+
+
+def test_a_filter_has_no_clause_that_is_always_true() -> None:
+    """A condition of several tests, of which none can be indeterminate."""
+
+    status, public = ResourceAttribute("status"), ResourceAttribute("public")
+    several = [
+        AllOf(status.equals("draft"), public.equals(True)),
+        AnyOf(status.equals("draft"), Not(public.equals(True))),
+        Not(AllOf(AnyOf(status.equals("draft"), public.equals(True)), status.not_equals("x"))),
+    ]
+    for condition in several:
+        rows = agrees(
+            AuthorizationEngine(
+                [RolePolicy({"member"}), rule(condition, on_no_match=MissEffect.ABSTAIN)]
+            )
+        )
+        assert rows.is_always
+
+
+@pytest.mark.parametrize(
+    ("effect", "on_no_match", "on_indeterminate", "left"),
+    [
+        (Effect.ALLOW, MissEffect.ABSTAIN, MissEffect.ABSTAIN, "always"),
+        (Effect.ALLOW, MissEffect.ABSTAIN, MissEffect.DENY, "level is not null"),
+        (Effect.ALLOW, MissEffect.DENY, MissEffect.ABSTAIN, "(level gt ? or level is null)"),
+        (Effect.ALLOW, MissEffect.DENY, MissEffect.DENY, "level gt ?"),
+        (Effect.DENY, MissEffect.ABSTAIN, MissEffect.ABSTAIN, "(level lte ? or level is null)"),
+        (Effect.DENY, MissEffect.ABSTAIN, MissEffect.DENY, "level lte ?"),
+        (Effect.DENY, MissEffect.DENY, MissEffect.ABSTAIN, "level is null"),
+        (Effect.DENY, MissEffect.DENY, MissEffect.DENY, "never"),
+    ],
+)
+def test_what_is_left_are_the_outcomes_that_do_not_deny(
+    effect: Effect, on_no_match: MissEffect, on_indeterminate: MissEffect, left: str
+) -> None:
+    """level > 2 matches, does not match, and is indeterminate for a null."""
+
+    policy = rule(
+        ResourceAttribute("level").greater_than(2),
+        match_effect=effect,
+        on_no_match=on_no_match,
+        on_indeterminate=on_indeterminate,
+    )
+    rows = agrees(AuthorizationEngine([RolePolicy({"member"}), policy]))
+    assert rows.describe() == left
 
 
 def test_reading_the_identifier_needs_an_identifier_column() -> None:

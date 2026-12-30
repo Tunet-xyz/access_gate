@@ -6,6 +6,7 @@ import enum
 import itertools
 import uuid
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -401,8 +402,48 @@ def test_the_identifier_of_a_resource() -> None:
         assert SCHEMA.resource(values, identifier).identifier == expected
     assert SCHEMA.resource(values).identifier is None
     for unclear in (True, 3.0, b"3", object()):
-        with pytest.raises(ValueError, match="must be a string, an integer, a UUID or None"):
+        with pytest.raises(ValueError, match="string, an integer, a UUID, an ObjectId or None"):
             SCHEMA.resource(values, unclear)
+
+
+class Int64(int):
+    """The class that MongoDB's driver has for a large integer."""
+
+
+@dataclass(frozen=True)
+class ObjectId:
+    """What an ``ObjectId`` is known by: 12 bytes, and its text is their digits."""
+
+    binary: object = bytes(range(0xA0, 0xAC))
+
+
+HEXADECIMAL = "a0a1a2a3a4a5a6a7a8a9aaab"
+
+
+def test_the_values_of_a_driver_are_plain_values_to_the_policies() -> None:
+    resource = STORED.resource(stored(owner_id=Int64(7), level=Int64(2), readers=[Int64(8)]), 3)
+    assert dict(resource.attributes) == dict(STORED.resource(stored(readers=[8]), 3).attributes)
+    assert type(resource.attributes["level"]) is int
+    values: dict[str, object] = {"readers": [], "labels": [], "levels": []}
+    assert STORED.resource(stored(), Int64(3)).identifier == "3"
+    assert SCHEMA.resource(values, Int64(3)).identifier == "3"
+
+    key = FieldType.OBJECT_ID_TEXT
+    schema = ResourceSchema(
+        "document",
+        {"owner_id": ResourceField("owner", key), "readers": ResourceField("r", key, many=True)},
+        identifier=ResourceField("_id", key, nullable=False),
+    )
+    resource = schema.resource({"owner_id": ObjectId(), "readers": [ObjectId()]}, ObjectId())
+    assert dict(resource.attributes) == {"owner_id": HEXADECIMAL, "readers": (HEXADECIMAL,)}
+    assert resource.identifier == HEXADECIMAL
+    assert SCHEMA.resource(values, ObjectId()).identifier == HEXADECIMAL
+    for wrong in (HEXADECIMAL, ObjectId(bytes(11)), ObjectId(HEXADECIMAL), bytes(12)):
+        with pytest.raises(ValueError, match="'owner_id' is not one that its column stores"):
+            schema.resource({"owner_id": wrong, "readers": []})
+    for wrong in (ObjectId(bytes(13)), ObjectId(None), bytes(12)):
+        with pytest.raises(ValueError, match="string, an integer, a UUID, an ObjectId or None"):
+            SCHEMA.resource(values, wrong)
 
 
 def test_a_field_is_checked() -> None:

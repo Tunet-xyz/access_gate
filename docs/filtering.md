@@ -45,7 +45,9 @@ approximated, widened or narrowed.
 
 The adapters do this for a view: `require_filter()` for
 [Django, FastAPI and Flask](frameworks.md#lists), and `filtered_action()` for
-[Django REST Framework](frameworks.md#lists-and-objects).
+[Django REST Framework](frameworks.md#lists-and-objects). A search in a vector
+store or a search engine takes the same filter, so that an AI assistant finds
+only what the person who asks may read: [search and retrieval](retrieval.md).
 
 ## Who gets a list
 
@@ -122,10 +124,11 @@ cannot be filtered.
 | `BOOLEAN` | boolean | that `bool` |
 | `INTEGER_TEXT` | integer | `str(value)`, as in `str(user.pk)` |
 | `UUID_TEXT` | UUID | `str(value)`: lower case, with hyphens |
+| `OBJECT_ID_TEXT` | MongoDB's `ObjectId` | `str(value)`: 24 hexadecimal digits in lower case |
 
-`INTEGER_TEXT` and `UUID_TEXT` exist because `Subject.identifier` and
-`Resource.identifier` are strings, and `OwnerPolicy` compares strings: an
-application whose keys are integers passes `str(owner_id)`. The filter then
+The last three exist because `Subject.identifier` and `Resource.identifier` are
+strings, and `OwnerPolicy` compares strings: an application whose keys are
+integers passes `str(owner_id)`. The filter then
 compares the integer column with `7` for the subject `"7"`, and matches nothing
 for a subject such as `"07"` or `"alice"`, exactly as the string comparison
 would.
@@ -448,6 +451,10 @@ The adapters are tested on SQLite, PostgreSQL 16, MariaDB 10.11, MySQL 8.0 and
 MySQL 9.7.
 
 ## Another database layer
+
+Besides Django and SQLAlchemy there are adapters for
+[Qdrant, Chroma, MongoDB, Elasticsearch and OpenSearch](retrieval.md). To write
+one of your own:
 
 `rows.predicate` is a small tree: `ALWAYS`, `NEVER`, `FieldTest`, `AllTests`
 and `AnyTest`, in `access_gate.filtering`. A `FieldTest` holds the column, an

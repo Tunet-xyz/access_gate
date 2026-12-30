@@ -22,10 +22,13 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from itertools import takewhile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from uuid import UUID
 
+import document_stores as stores
 import pytest
 from test_authzen import call
 from test_docs_code import DOCUMENTS, ROOT, Example, examples
@@ -39,10 +42,13 @@ from access_gate import (
     AttributeRef,
     AttributeSource,
     AuthenticatedPolicy,
+    AuthorizationDenied,
     AuthorizationEngine,
     AuthorizationRequest,
     Decision,
+    FieldType,
     FilePolicySource,
+    FilterNotSupported,
     ManagedPolicySet,
     MissEffect,
     OwnerPolicy,
@@ -50,6 +56,8 @@ from access_gate import (
     RefreshStatus,
     Resource,
     ResourceAttribute,
+    ResourceField,
+    ResourceSchema,
     RolePolicy,
     SessionAssurancePolicy,
     Subject,
@@ -59,6 +67,10 @@ from access_gate import (
     routes,
     time_facts,
 )
+from access_gate.adapters.chroma import chroma_where
+from access_gate.adapters.elasticsearch import elasticsearch_filter
+from access_gate.adapters.mongodb import mongodb_filter, mongodb_vector_filter
+from access_gate.adapters.qdrant import qdrant_filter
 from access_gate.testing import PolicyCase
 
 README = "README.md"
@@ -204,7 +216,7 @@ def test_the_readme_from_its_first_policy_to_a_signed_release() -> None:
 
 def test_the_readme_explains_and_tests_policies_and_decides_what_a_page_shows() -> None:
     explain, cases = read(README)[7:9]
-    function, permitted = read(README)[10:12]
+    function, permitted = read(README)[11:13]
     printed: list[str] = []
     engine = AuthorizationEngine(REPORTS)
 
@@ -608,6 +620,14 @@ def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
         class Meta:
             app_label = "filtering_tests"
 
+    class Passage(models.Model):
+        document = models.ForeignKey(Document, on_delete=models.CASCADE)
+        text = models.CharField(max_length=20)
+        embedding = models.FloatField()
+
+        class Meta:
+            app_label = "filtering_tests"
+
     class PolicySequence(models.Model):
         sequence = models.BigIntegerField()
 
@@ -617,7 +637,7 @@ def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
     # pytest-django, where it is installed, blocks the database by default.
     django = request.config.pluginmanager.hasplugin("django")
     blocker = request.getfixturevalue("django_db_blocker") if django else None
-    made = (Project, Document, Share, PolicySequence)
+    made = (Project, Document, Share, Passage, PolicySequence)
     with blocker.unblock() if blocker else nullcontext():
         call_command("migrate", verbosity=0)
         with connection.schema_editor() as editor:
@@ -661,6 +681,37 @@ READERS = [
         name="published",
     ),
 ]
+
+
+def test_the_readme_lists_what_the_policies_allow(stored: Any) -> None:
+    lists, search = read(README)[9:11]
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada m.", "bob m."))
+    documents = [
+        stored.Document.objects.create(owner=owner, tenant_id=tenant, status="draft")
+        for owner, tenant in ((ada, "acme"), (bob, "acme"), (bob, "acme"), (ada, "globex"))
+    ]
+    documents[1].shared_with.add(ada)
+    readers = AttributePolicy(
+        ResourceAttribute("readers").contains(AttributeRef(AttributeSource.SUBJECT, "id")),
+        on_no_match=MissEffect.ABSTAIN,
+        name="readers",
+    )
+    engine = AuthorizationEngine([*READERS[:2], readers])
+    subject = person(str(ada.pk), tenant_id="acme")
+
+    page = run(lists, Document=stored.Document, engine=engine)
+    assert set(page.list_documents(subject)) == set(documents[:2])
+    assert [page.may_read(subject, each) for each in documents] == [True, True, False, False]
+
+    storing = run(read(RETRIEVAL)[0])
+    passages = [storing.facts_about(each) for each in documents]
+    collection = SimpleNamespace(
+        query=lambda *, query_texts, where, n_results: [
+            number for number, each in enumerate(passages) if stores.in_chroma(where, each)
+        ]
+    )
+    page = run(search, engine=engine, collection=collection, PASSAGES=storing.PASSAGES)
+    assert page.passages_for(subject, "How many days off do I have?") == [0, 1]
 
 
 def test_the_guide_to_filters_in_django(stored: Any) -> None:
@@ -866,6 +917,270 @@ STORED = {"r-1": SimpleNamespace(id="r-1", owner_id="8")}
 STEP_UP = ("step_up", ["otp"])
 # Of the list, of a report that there is, and of one that there is not.
 ANSWERS = {None: [403, 403, 404], 7: [200, 200, 404], 8: [403, 200, 404], 9: [403, 403, 404]}
+
+
+RETRIEVAL = "docs/retrieval.md"
+
+
+def a_document(tenant: str | None, owner: int | None, status: str, *readers: int) -> Any:
+    people = [SimpleNamespace(pk=number) for number in readers]
+    shared_with = SimpleNamespace(all=lambda: people)
+    return SimpleNamespace(
+        tenant_id=tenant, owner_id=owner, status=status, shared_with=shared_with
+    )
+
+
+def test_the_guide_to_retrieval_in_each_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    facts, policies, qdrant, chroma, mongodb, elastic, _, _, agent, custom, _ = read(RETRIEVAL)
+    page = run(facts, policies)
+    subject = person("7", tenant_id="acme")
+    documents = {
+        "mine": a_document("acme", 7, "draft"),
+        "shared with me": a_document("acme", 1, "published", 2, 7),
+        "shared with others": a_document("acme", 1, "published", 2),
+        "of another tenant": a_document("globex", 7, "published", 7),
+    }
+    shelf = {name: {**page.facts_about(each), "text": name} for name, each in documents.items()}
+    assert shelf["shared with me"]["readers"] == [2, 7]
+    decided = [
+        name
+        for name, each in shelf.items()
+        if page.engine.authorize(subject, "document:read", page.PASSAGES.resource(each)).allowed
+    ]
+    assert decided == ["mine", "shared with me"]
+    # What the text beside it says of a fact that is missing.
+    for tenant, owner, missing in ((None, 7, "tenant_id"), ("acme", None, "owner_id")):
+        with pytest.raises(ValueError, match=missing):
+            page.facts_about(a_document(tenant, owner, "draft"))
+    with pytest.raises(AuthorizationDenied):
+        page.readable_by(person("7"))
+
+    def found(holds: Any, condition: Any, **passage: Any) -> list[str]:
+        return [name for name, each in shelf.items() if holds(condition, {**each, **passage})]
+
+    # Qdrant, whose client has a class for a filter.
+    def query_points(name: str, *, query: Any, query_filter: Any, limit: int) -> Any:
+        texts = found(stores.in_qdrant, query_filter)
+        return SimpleNamespace(points=[SimpleNamespace(payload={"text": text}) for text in texts])
+
+    client = ModuleType("qdrant_client")
+    client.models = SimpleNamespace(  # type: ignore[attr-defined]
+        Filter=SimpleNamespace(model_validate=dict)
+    )
+    monkeypatch.setitem(sys.modules, "qdrant_client", client)
+    brought = {
+        **vars(page),
+        "subject": subject,
+        "question": "How many days off do I have?",
+        "embed": lambda text: [1.0, 0.5],
+    }
+    searching = run(qdrant, **{**brought, "client": SimpleNamespace(query_points=query_points)})
+    assert searching.search(subject, "days off") == decided
+    # In an agent, with nobody else to ask for.
+    tools_for = run(agent, search=searching.search).tools_for
+    [tool] = tools_for(subject)
+    assert tool("days off") == decided and list(tool.__annotations__) == ["question", "return"]
+    [tool] = tools_for(person("7"))
+    assert tool("days off") == ["You may not read any of these documents."]
+
+    collection = SimpleNamespace(
+        query=lambda *, query_texts, where, n_results: found(stores.in_chroma, where)
+    )
+    done = run(chroma, **brought, collection=collection)
+    assert done.found == decided
+
+    def aggregate(stages: list[dict[str, Any]]) -> list[str]:
+        [stage] = stages
+        return found(stores.in_vector_search, stage["$vectorSearch"]["filter"])
+
+    database = SimpleNamespace(
+        documents=SimpleNamespace(find=lambda query: found(stores.in_mongodb, query)),
+        passages=SimpleNamespace(aggregate=aggregate),
+    )
+    asked = run(mongodb, **{**brought, "rows": done.rows}, database=database)
+    assert (asked.documents, asked.passages) == (decided, decided)
+
+    mapped = {name: {"type": "keyword"} for name in ("tenant_id", "status")}
+    mapped |= {name: {"type": "long"} for name in ("owner_id", "readers")}
+    mappings = {"passages-1": {"mappings": {"properties": mapped}}}
+
+    def search(*, index: str, query: Any, knn: Any) -> list[str]:
+        halves = (query["bool"]["filter"], knn["filter"])
+        hits = [found(stores.in_elasticsearch, {"bool": {"filter": half}}) for half in halves]
+        assert hits[0] == hits[1]
+        return hits[0]
+
+    indices = SimpleNamespace(get_mapping=lambda *, index: mappings)
+    brought |= {"rows": done.rows, "client": SimpleNamespace(search=search, indices=indices)}
+    asked = run(elastic, **brought)
+    assert asked.found == decided
+    mapped["status"] = {"type": "text"}
+    with pytest.raises(ValueError, match="passages-1: status is mapped as text, not as keyword"):
+        run(elastic, **brought)
+
+    published = {"term": {"status": {"value": "published"}}}
+    also = run(custom, rows=done.rows, elasticsearch_filter=asked.elasticsearch_filter)
+    body = also.also_readable({"knn": {"filter": [published]}}, "days off")
+    assert body == {"knn": {"filter": [published, asked.readable]}}
+
+
+ME = AttributeRef(AttributeSource.SUBJECT, "id")
+IN_STORES = {
+    "Qdrant": (qdrant_filter, stores.in_qdrant),
+    "Chroma": (chroma_where, stores.in_chroma),
+    "MongoDB": (mongodb_filter, stores.in_mongodb),
+    "`$vectorSearch`": (mongodb_vector_filter, stores.in_vector_search),
+    "Elasticsearch": (elasticsearch_filter, stores.in_elasticsearch),
+}
+
+
+def table_under(document: str, title: str) -> list[list[str]]:
+    """The cells of the first table after these words."""
+
+    _, _, rest = (ROOT / document).read_text(encoding="utf-8").partition(title)
+    lines = rest[rest.index("\n|") + 1 :].splitlines()
+    table = takewhile(lambda line: line.startswith("|"), lines)
+    return [[cell.strip() for cell in row.strip("|").split("|")] for row in table]
+
+
+def rows_for(condition: Any, subject: Subject, name: str, *declared: Any, **options: Any) -> Any:
+    schema = ResourceSchema("document", {name: ResourceField(name, *declared, **options)})
+    engine = AuthorizationEngine([AttributePolicy(condition)])
+    return engine.resource_filter(subject, "document:read", schema)
+
+
+def test_the_guide_to_retrieval_on_a_passage_that_lacks_a_fact() -> None:
+    status, barred = ResourceAttribute("status"), ResourceAttribute("barred")
+    one = (ADA, "status", FieldType.STRING)
+    several = (ADA, "barred", FieldType.STRING)
+    whole = {"nullable": False}
+    ruled_out = {
+        '`status.not_equals("draft")`, no status': rows_for(
+            status.not_equals("draft"), *one, **whole
+        ),
+        "`barred.does_not_contain(me)`, no list": rows_for(
+            barred.does_not_contain(ME), *several, many=True, **whole
+        ),
+    }
+    asked_for = [
+        rows_for(status.equals("published"), *one, **whole),
+        rows_for(barred.contains(ME), *several, many=True, **whole),
+    ]
+    _, _, *rows = table_under(RETRIEVAL, "rules something out can:")
+    said = {rule: set(where.split(":")[0].split(", ")) - {"OpenSearch"} for rule, where in rows}
+
+    assert said == {
+        rule: {name for name, (made, holds) in IN_STORES.items() if holds(made(condition), {})}
+        for rule, condition in ruled_out.items()
+    }
+    for condition in asked_for:
+        assert not any(holds(made(condition), {}) for made, holds in IN_STORES.values())
+
+
+def test_the_guide_to_retrieval_on_what_a_store_cannot_ask() -> None:
+    text, whole = FieldType.STRING, {"nullable": False}
+    subject = Subject(str(UUID(int=7)), attributes={"labels": ["a"]})
+    asked: dict[str, tuple[str, Any]] = {
+        "`labels.subset_of(mine)`: nothing else in the list": (
+            "labels",
+            rows_for(
+                ResourceAttribute("labels").subset_of(SubjectAttribute("labels")),
+                *(subject, "labels", text),
+                many=True,
+                **whole,
+            ),
+        ),
+        "`status.equals(None)`: there is no value": (
+            "status",
+            rows_for(ResourceAttribute("status").equals(None), subject, "status", text),
+        ),
+        "`barred.does_not_contain(me)`, and the list can be null": (
+            "barred",
+            rows_for(
+                ResourceAttribute("barred").does_not_contain(ME), subject, "barred", text, many=True
+            ),
+        ),
+        "A key that is a `UUID` or an `ObjectId`, not its text": (
+            "owner_id",
+            rows_for(
+                ResourceAttribute("owner_id").equals(ME), subject, "owner_id", FieldType.UUID_TEXT
+            ),
+        ),
+        "A list of booleans": (
+            "flags",
+            rows_for(
+                ResourceAttribute("flags").contains(True),
+                *(subject, "flags", FieldType.BOOLEAN),
+                many=True,
+                **whole,
+            ),
+        ),
+    }
+    [_, *names], _, *rows = table_under(RETRIEVAL, "Of the rest:")
+    assert [name.removesuffix(", OpenSearch") for name in names] == list(IN_STORES)
+    assert [rule for rule, *_ in rows] == list(asked)
+    for rule, *cells in rows:
+        name, condition = asked[rule]
+        for cell, (made, _) in zip(cells, IN_STORES.values(), strict=True):
+            if cell == "yes":
+                assert made(condition), rule
+            else:
+                with pytest.raises(FilterNotSupported, match=f"resource.attributes.{name}: "):
+                    made(condition)
+                assert cell == "no", rule
+
+
+def test_the_guide_to_retrieval_in_postgresql(
+    stored: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, policies, *_, nearest, options, _, _, again = read(RETRIEVAL)
+    from access_gate.adapters.django_orm import model_schema
+
+    settings: dict[str, Any] = {"default": {"ENGINE": "django.db.backends.postgresql"}}
+    run(options, DATABASES=settings)
+    assert settings["default"]["OPTIONS"]["options"].startswith("-c hnsw.iterative_scan=")
+
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada r.", "bob r."))
+    documents = [
+        stored.Document.objects.create(owner=owner, tenant_id=tenant, status="published")
+        for owner, tenant in ((ada, "acme"), (bob, "acme"), (bob, "acme"), (ada, "globex"))
+    ]
+    documents[1].shared_with.add(ada)
+    for number, each in enumerate(documents * 2):
+        each.passage_set.create(text=f"{number}", embedding=-number)
+
+    # The type of the column and the distance come with pgvector.
+    pgvector = ModuleType("pgvector.django")
+    pgvector.CosineDistance = lambda column, vector: column  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pgvector", ModuleType("pgvector"))
+    monkeypatch.setitem(sys.modules, "pgvector.django", pgvector)
+    subject = person(str(ada.pk), tenant_id="acme")
+    page = run(
+        policies,
+        nearest,
+        Passage=stored.Passage,
+        subject=subject,
+        question="",
+        embed=lambda text: [1.0],
+    )
+    assert [passage.text for passage in page.nearest] == ["5", "4", "1", "0"]
+
+    # What a store found, some of it from before a share was revoked.
+    found = [{"document_id": each.pk, "text": str(each.pk)} for each in documents]
+    readable = run(
+        again,
+        **{name: vars(page)[name] for name in ("engine", "filter_queryset")},
+        Document=stored.Document,
+        DOCUMENTS=model_schema(
+            stored.Document,
+            kind="document",
+            attributes={"tenant_id": "tenant_id", "owner_id": "owner", "readers": "shared_with"},
+            text=["owner_id", "readers"],
+        ),
+    ).still_readable
+    assert readable(subject, found) == found[:2]
+    documents[1].shared_with.clear()
+    assert readable(subject, found) == found[:1]
 
 
 def challenge_of(body: dict[str, Any]) -> dict[str, Any]:
@@ -1304,7 +1619,7 @@ def test_the_guide_to_fastmcp_servers() -> None:
     fastmcp = pytest.importorskip("fastmcp")
     from test_fastmcp_adapter import token
 
-    server, objects, local = read("docs/fastmcp.md")
+    server, objects, searching, local = read("docs/fastmcp.md")
     who = SimpleNamespace(token=None)
     page = run(
         server,
@@ -1336,8 +1651,19 @@ def test_the_guide_to_fastmcp_servers() -> None:
     assert ask("wipe") == -32001
     who.token = token(roles=["admin"])
     assert ask("wipe") == "wiped"
+    # The tool that searches gets the caller of the request, and nobody else's.
+    module = "from fastmcp.server.dependencies import get_access_token\n"
+    run(
+        searching,
+        replace={module: ""},
+        get_access_token=lambda: who.token,
+        **{name: vars(page)[name] for name in ("mcp", "subject_from_token")},
+        search=lambda subject, question: [subject.identifier, *sorted(subject.roles), question],
+    )
+    assert ask("search_documents", question="days off") == ["alice", "admin", "days off"]
     who.token = None
     assert ask("get_customer", id="42") == -32001
+    assert ask("search_documents", question="days off") == -32001
 
     copy = run(objects, Resource=Resource).objects["copy_report"]({"source": "a", "target": "b"})
     assert copy == [("report:read", report("a")), ("report:write", report("b"))]

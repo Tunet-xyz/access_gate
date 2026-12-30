@@ -62,6 +62,9 @@ New after 1.2:
 - **Wherever a decision is needed:** Django, Django REST Framework, FastAPI,
   Starlette, Flask and FastMCP servers, an AuthZEN endpoint for gateways and
   other services, and an MCP server for AI agents that write policies.
+- **AI assistants that find only what the person may read:** the same policies
+  filter a search in Qdrant, Chroma, MongoDB, Elasticsearch, OpenSearch and
+  pgvector.
 
 `Subject`, `Resource`, `AuthorizationRequest`, and `Decision` expose `to_dict()`
 for JSON-friendly snapshots of their otherwise immutable data.
@@ -351,6 +354,26 @@ of the Django, FastAPI and Flask adapters does it all, and in Django REST
 Framework `filtered_action()`, which also answers with a 403 when a view forgets
 the filter. New after 1.2. See
 [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md).
+
+### Search and retrieval for AI assistants
+
+What an assistant finds, it can tell whoever asks. The same filter goes into
+the search, so it finds only passages that this person may read:
+
+```python
+from access_gate.adapters.chroma import chroma_where
+
+
+def passages_for(subject, question):
+    rows = engine.enforce_filter(subject, "document:read", PASSAGES)
+    return collection.query(query_texts=[question], where=chroma_where(rows), n_results=8)
+```
+
+Qdrant, MongoDB, its vector search, Elasticsearch and OpenSearch have a function
+like it, and pgvector works through the Django and SQLAlchemy adapters. None of
+them needs another package. New after 1.2. See
+[search and retrieval for AI assistants](https://github.com/Tunet-xyz/access_gate/blob/main/docs/retrieval.md) for what to store
+with a passage, LangChain and LlamaIndex, and what each store cannot ask.
 
 ## Application-defined policies
 
@@ -696,7 +719,7 @@ records the limits of mutation, fuzz, and deployment evidence.
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
   documents, and the [release procedure](https://github.com/Tunet-xyz/access_gate/blob/main/docs/RELEASE.md).
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md), [proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md), [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md), [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [search and retrieval for AI assistants](https://github.com/Tunet-xyz/access_gate/blob/main/docs/retrieval.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md), [proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md), [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md), [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

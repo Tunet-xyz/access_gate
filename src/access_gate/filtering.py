@@ -105,6 +105,7 @@ _COST_OF_A_STORED_LIST: Final = 90_000
 _INT64_MIN: Final = -(2**63)
 _INT64_MAX: Final = 2**63 - 1
 _CANONICAL_INTEGER: Final = re.compile(r"(?:0|-?[1-9][0-9]*)")
+_CANONICAL_OBJECT_ID: Final = re.compile(r"[0-9a-f]{24}")
 _MAX_NAME: Final = 256
 
 
@@ -138,9 +139,18 @@ class FieldType(str, Enum):
     """An integer column; the attribute is ``str(value)``, as for ``str(user.pk)``."""
     UUID_TEXT = "uuid_text"
     """A UUID column; the attribute is ``str(value)``: lower case, with hyphens."""
+    OBJECT_ID_TEXT = "object_id_text"
+    """An ``ObjectId`` of MongoDB; the attribute is ``str(value)``: 24 hexadecimal digits."""
 
 
-_TEXT_TYPES: Final = frozenset({FieldType.STRING, FieldType.INTEGER_TEXT, FieldType.UUID_TEXT})
+_TEXT_TYPES: Final = frozenset(
+    {
+        FieldType.STRING,
+        FieldType.INTEGER_TEXT,
+        FieldType.UUID_TEXT,
+        FieldType.OBJECT_ID_TEXT,
+    }
+)
 
 
 def _name(value: object, what: str) -> str:
@@ -235,11 +245,11 @@ class ResourceSchema:
 
         ``stored`` holds the value of each declared attribute as its column
         stores it, and ``identifier`` that of the key: the integer ``7``
-        where the attribute is the text ``"7"``, a ``uuid.UUID``, ``None``
-        for a null, a list (or any other iterable) for a field that holds
-        many. What else ``stored`` holds is left out. A value that is missing
-        or that its column cannot store raises ``ValueError``. A row that is
-        not stored yet has no ``identifier``.
+        where the attribute is the text ``"7"``, a ``uuid.UUID``, MongoDB's
+        ``ObjectId``, ``None`` for a null, a list (or any other iterable) for
+        a field that holds many. What else ``stored`` holds is left out. A
+        value that is missing or that its column cannot store raises
+        ``ValueError``. A row that is not stored yet has no ``identifier``.
 
         Build the resources you pass to ``decide()`` with it, and they have
         the form that the filter takes them to have.
@@ -259,10 +269,16 @@ class ResourceSchema:
             identity = _attribute_value(self.identifier, identifier, "The identifier")
         elif isinstance(identifier, str):
             identity = identifier
-        elif type(identifier) is int or isinstance(identifier, uuid.UUID):
+        elif isinstance(identifier, uuid.UUID):
             identity = str(identifier)
+        elif isinstance(identifier, int) and not isinstance(identifier, bool):
+            identity = str(int(identifier))
         else:
-            raise ValueError("The identifier must be a string, an integer, a UUID or None.")
+            identity = _object_id_text(identifier)
+            if identity is _NOTHING:
+                raise ValueError(
+                    "The identifier must be a string, an integer, a UUID, an ObjectId or None."
+                )
         return Resource(self.kind, cast("str | None", identity), attributes)
 
 
@@ -308,8 +324,9 @@ class FieldTest:
     ``operator`` is ``eq``, ``ne``, ``in``, ``not_in``, ``gt``, ``gte``,
     ``lt``, ``lte``, ``any`` (every non-null value) or ``none`` (no non-null
     value). ``value`` is in the column's own type (an ``int`` for
-    ``INTEGER_TEXT``, a ``uuid.UUID`` for ``UUID_TEXT``), a tuple of such
-    values for ``in`` and ``not_in``, and ``None`` for ``any`` and ``none``.
+    ``INTEGER_TEXT``, a ``uuid.UUID`` for ``UUID_TEXT``, the 12 ``bytes`` of an
+    ``OBJECT_ID_TEXT``), a tuple of such values for ``in`` and ``not_in``, and
+    ``None`` for ``any`` and ``none``.
 
     A field that holds many has tests of its own, each with a tuple of values:
     ``overlaps`` (its list has one of them, or more), ``disjoint`` (it has
@@ -501,13 +518,25 @@ def _stored_item(column_type: FieldType, value: object) -> object:
     return _equal_target(column_type, value)
 
 
+def _object_id_text(stored: object) -> object:
+    """The text of an ``ObjectId``, known by its 12 bytes, or ``_NOTHING``."""
+
+    own = getattr(stored, "binary", None)
+    return own.hex() if isinstance(own, bytes) and len(own) == 12 else _NOTHING
+
+
 def _attribute_item(column_type: FieldType, stored: object) -> object:
     """The attribute value behind one stored value that is no null, or ``_NOTHING``."""
 
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        # A driver may have a class of its own for them, as MongoDB's has.
+        stored = int(stored)
     if column_type is FieldType.INTEGER_TEXT:
         return str(stored) if type(stored) is int and _in_range(stored) else _NOTHING
     if column_type is FieldType.UUID_TEXT:
         return str(stored) if isinstance(stored, uuid.UUID) else _NOTHING
+    if column_type is FieldType.OBJECT_ID_TEXT:
+        return _object_id_text(stored)
     return _stored_item(column_type, stored)
 
 
@@ -591,6 +620,8 @@ def _equal_target(column_type: FieldType, known: object) -> object:
             return _NOTHING
         number = int(known)
         return number if _in_range(number) else _NOTHING
+    if column_type is FieldType.OBJECT_ID_TEXT:
+        return bytes.fromhex(known) if _CANONICAL_OBJECT_ID.fullmatch(known) else _NOTHING
     try:
         identifier = uuid.UUID(known)
     except ValueError:
@@ -657,16 +688,18 @@ def _listed_rows(column_type: FieldType, values: Iterable[object], max_in_values
 
 @dataclass(frozen=True, slots=True)
 class _Tri:
-    """A condition's outcome for an unknown resource: where it matches and
-    where it does not. It is indeterminate everywhere else."""
+    """A condition's outcome for an unknown resource: where it matches, where
+    it does not, and where it does one or the other. Everywhere else it is
+    indeterminate."""
 
     match: Predicate
     no_match: Predicate
+    determinate: Predicate
 
 
-_MATCH: Final = _Tri(ALWAYS, NEVER)
-_NO_MATCH: Final = _Tri(NEVER, ALWAYS)
-_INDETERMINATE: Final = _Tri(NEVER, NEVER)
+_MATCH: Final = _Tri(ALWAYS, NEVER, ALWAYS)
+_NO_MATCH: Final = _Tri(NEVER, ALWAYS, ALWAYS)
+_INDETERMINATE: Final = _Tri(NEVER, NEVER, NEVER)
 _CONSTANT: Final = MappingProxyType(
     {
         ConditionState.MATCH: _MATCH,
@@ -706,6 +739,8 @@ def _sample_attribute(column_type: FieldType, number: int) -> object:
         return str(number)
     if column_type is FieldType.UUID_TEXT:
         return str(uuid.UUID(int=number % 2**128))
+    if column_type is FieldType.OBJECT_ID_TEXT:
+        return f"{number % 2**96:024x}"
     return str(number)
 
 
@@ -744,19 +779,22 @@ class _Evaluator:
             return self._comparison(cast(Comparison, condition))
         if kind is AllOf:
             children = [self.condition(child) for child in cast(AllOf, condition).conditions]
+            no_match = _any(*(child.no_match for child in children))
+            # Unless one child settles it, each of them has to have an outcome.
+            settled = _all(*(child.determinate for child in children))
             return _Tri(
-                _all(*(child.match for child in children)),
-                _any(*(child.no_match for child in children)),
+                _all(*(child.match for child in children)), no_match, _any(no_match, settled)
             )
         if kind is AnyOf:
             children = [self.condition(child) for child in cast(AnyOf, condition).conditions]
+            match = _any(*(child.match for child in children))
+            settled = _all(*(child.determinate for child in children))
             return _Tri(
-                _any(*(child.match for child in children)),
-                _all(*(child.no_match for child in children)),
+                match, _all(*(child.no_match for child in children)), _any(match, settled)
             )
         if kind is Not:
             child = self.condition(cast(Not, condition).condition)
-            return _Tri(child.no_match, child.match)
+            return _Tri(child.no_match, child.match, child.determinate)
         raise FilterNotSupported(f"a {kind.__name__} condition cannot be turned into a filter.")
 
     def _operand(self, operand: Operand) -> _Known | _Stored:
@@ -856,9 +894,11 @@ class _Evaluator:
             else ConditionState.INDETERMINATE
         )
 
-        def tests(rows: Iterable[_Rows], state: ConditionState) -> list[Predicate]:
-            null = null_state is state
+        def tests(rows: Iterable[_Rows], *states: ConditionState) -> list[Predicate]:
+            null = null_state in states
             return [_test(stored.attribute, column, *row, matches_null=null) for row in rows]
+
+        either = (ConditionState.MATCH, ConditionState.NO_MATCH)
 
         # Whether a built-in operator fails never depends on which non-null
         # scalar it is given, only on its type and on the other operand; nor on
@@ -870,7 +910,9 @@ class _Evaluator:
             return _Tri(
                 _all(*tests([_NO_ROWS], ConditionState.MATCH)),
                 _all(*tests([_NO_ROWS], ConditionState.NO_MATCH)),
+                _all(*tests([_NO_ROWS], *either)),
             )
+        determinate = _all(*tests([_ALL_ROWS], *either))
         positive = _NEGATED.get(operator, operator)
         rows = (
             self._list_rows(positive, column, known, stored_on_left)
@@ -883,10 +925,12 @@ class _Evaluator:
             return _Tri(
                 _any(*tests(others, ConditionState.MATCH)),
                 _all(*tests(rows, ConditionState.NO_MATCH)),
+                determinate,
             )
         return _Tri(
             _all(*tests(rows, ConditionState.MATCH)),
             _any(*tests(others, ConditionState.NO_MATCH)),
+            determinate,
         )
 
     def _list_rows(
@@ -1017,7 +1061,8 @@ class _Evaluator:
                 if not matched
                 else None
             )
-            if actual is not expected:
+            known_outcome = _holds(result.determinate, sample_value)
+            if actual is not expected or known_outcome is not (matched or unmatched):
                 raise FilterNotSupported(
                     f"the filter for operator {operator!r} disagreed with the operator "
                     "itself on a sample value. This is a defect in AccessGate: please report it."
@@ -1048,7 +1093,7 @@ class _Hopeful(_Evaluator):
             # What it is compared with is no value for this operator at all.
             return _INDETERMINATE
         test = _either_way(stored.attribute, stored.column)
-        return _Tri(test, _negate(test))
+        return _Tri(test, _negate(test), ALWAYS)
 
     def _cross_check(
         self, result: _Tri, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
@@ -1095,16 +1140,18 @@ def _attribute_policy(
     outcome = evaluator.condition(policy.condition)
     no_match_denies = policy.on_no_match is MissEffect.DENY
     indeterminate_denies = policy.on_indeterminate is MissEffect.DENY
-    determinate = _any(outcome.match, outcome.no_match)
-    permits = _all(
-        _negate(outcome.no_match) if no_match_denies else ALWAYS,
-        determinate if indeterminate_denies else ALWAYS,
-    )
+    # Each resource has one of three outcomes; what is left are those that do
+    # not deny, in the form that takes the fewest tests.
     if policy.match_effect is Effect.DENY:
-        return _PolicyPart(NEVER, _all(permits, _negate(outcome.match)))
-    if no_match_denies and indeterminate_denies:
-        # Denied wherever it does not match: exactly the matching rows remain.
-        permits = outcome.match
+        if no_match_denies:
+            permits = NEVER if indeterminate_denies else _negate(outcome.determinate)
+        else:
+            permits = outcome.no_match if indeterminate_denies else _negate(outcome.match)
+        return _PolicyPart(NEVER, permits)
+    if no_match_denies:
+        permits = outcome.match if indeterminate_denies else _negate(outcome.no_match)
+    else:
+        permits = outcome.determinate if indeterminate_denies else ALWAYS
     return _PolicyPart(outcome.match, permits)
 
 

@@ -298,6 +298,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compared by its characters, as the engine does, also where a collation takes
   `ACME` for `acme`: by default in MySQL and MariaDB, and in a column of
   PostgreSQL or SQLite that declares one. An index still finds the rows.
+- Search and retrieval for AI assistants. An assistant that answers from
+  documents must not find what the person who asks may not read. The same filter
+  goes into the search: `access_gate.adapters.qdrant` (`qdrant_filter`),
+  `access_gate.adapters.chroma` (`chroma_where`), `access_gate.adapters.mongodb`
+  (`mongodb_filter`, and `mongodb_vector_filter` for `$vectorSearch`) and
+  `access_gate.adapters.elasticsearch` (`elasticsearch_filter`, for OpenSearch
+  too) give it as plain data that the store's client takes, and need no other
+  package. What a store cannot ask raises `FilterNotSupported`.
+  `check_mappings()` raises `ValueError` for the fields of an Elasticsearch
+  index that a filter would not compare exactly, as a text that is mapped by
+  default is not. `FieldType.OBJECT_ID_TEXT` is for keys that MongoDB stores as
+  an `ObjectId`. See `docs/retrieval.md`, also for pgvector, LangChain and
+  LlamaIndex.
 - Lists as decisions. `AuthorizationEngine.enforce_filter()` gives the same
   filter as `resource_filter()`, as one audited decision. A subject who may see
   no resource at all (their session is not verified, they lack the role, they

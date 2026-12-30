@@ -7,9 +7,9 @@ are not release evidence.
 ## In scope
 
 - `src/access_gate`: core values, policies, role hierarchy, ABAC, strategies,
-  engine, request schemas, resource filters and their Django and SQLAlchemy translators,
-  adapters, integrity envelope, policy source and sequence store, schemas, and
-  MCP implementation.
+  engine, request schemas, resource filters and their translators for Django,
+  SQLAlchemy and document stores, adapters, integrity envelope, policy source and
+  sequence store, schemas, and MCP implementation.
 - Public exports and the optional Django, Django REST Framework, FastAPI,
   Starlette and Flask adapters.
 - The `accessgate` command, including its Ed25519 signing and verification,

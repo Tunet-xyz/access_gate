@@ -191,6 +191,29 @@ The arguments are in no audit record unless your mapping puts one in a
 `Resource`. A failure is logged by its exception type; the exception's text,
 which can hold an argument, goes to the `DEBUG` level only.
 
+### A tool that searches
+
+A tool that searches or lists touches no one object, and what it finds is not
+decided. Let it look only for what this caller may read, whom it knows from the
+same token:
+
+```python
+from fastmcp.server.dependencies import get_access_token
+
+caller = subject_from_token(roles=lambda claims: claims["roles"])
+
+
+@mcp.tool
+def search_documents(question: str) -> list[str]:
+    """Find passages in the documents that you may read."""
+
+    return search(caller(get_access_token()), question)
+```
+
+[Search and retrieval for AI assistants](retrieval.md) has such a `search()`.
+Its policies read the tenant, so there `caller` is a function of your own that
+returns a `Subject` with it, and the middleware's `subject_resolver` as well.
+
 ## Lists
 
 A list is one audited decision (`tools/list` on the server). When it is
