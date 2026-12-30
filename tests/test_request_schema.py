@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import warnings
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -841,10 +842,13 @@ def test_what_a_declaration_rules_out_never_happens(
     equal = _BUILTIN_FUNCTIONS["eq"]
 
     def same(a: object, b: object) -> bool:
-        try:
-            return equal(a, b)
-        except ValueError:  # A NaN, which no policy can compare.
-            return False
+        with warnings.catch_warnings():
+            # The member of an ordinary enum and a plain value, which are never equal.
+            warnings.filterwarnings("ignore", "A condition compares a member", FutureWarning)
+            try:
+                return equal(a, b)
+            except ValueError:  # A NaN, which no policy can compare.
+                return False
 
     if conforms(one, mine):
         if left.refuses(second) is not None:
