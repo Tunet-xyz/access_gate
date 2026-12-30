@@ -255,6 +255,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A policy given one matches the subject's roles together with every role they
   inherit. The default, `hierarchy=None`, is unchanged, and the engine never
   expands roles for other policies.
+- `DjangoAuthorizer`, `FastAPIAuthorizer` and `FlaskAuthorizer` take a
+  `ManagedPolicySet` in place of an engine, and say so to a type checker.
 - `ManagedPolicySet` (`access_gate.policy_source`) loads a signed policy set
   from a `FilePolicySource` or a `CallablePolicySource`, and refreshes it on
   demand or lazily after `refresh_interval`. Only a verified release with a

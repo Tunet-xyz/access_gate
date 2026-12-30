@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from functools import partial, wraps
 from inspect import isawaitable
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from asgiref.sync import iscoroutinefunction, sync_to_async
 from django.core.exceptions import PermissionDenied
@@ -18,6 +18,9 @@ from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
+
+if TYPE_CHECKING:
+    from ..policy_source import ManagedPolicySet
 
 _RESOLVER_POLICY = "access_gate.resolver"
 # Deliberate Django responses raised by a resolver are not resolver failures.
@@ -166,6 +169,21 @@ class DjangoAuthorizer:
     denial_handler: DenialHandler = raise_permission_denied
     resolver_error_mode: ErrorMode = ErrorMode.RAISE
     async_engine_in_thread: bool = True
+
+    if TYPE_CHECKING:
+        # A managed policy set has the methods of the engine that it serves.
+        def __init__(
+            self,
+            engine: AuthorizationEngine | ManagedPolicySet,
+            subject_resolver: SubjectResolverFunction = default_subject_resolver,
+            context_resolver: ContextResolverFunction = default_context_resolver,
+            action_attributes_resolver: ActionAttributesResolverFunction = (
+                default_action_attributes_resolver
+            ),
+            denial_handler: DenialHandler = raise_permission_denied,
+            resolver_error_mode: ErrorMode = ErrorMode.RAISE,
+            async_engine_in_thread: bool = True,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if not isinstance(self.resolver_error_mode, ErrorMode):

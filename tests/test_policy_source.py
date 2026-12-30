@@ -1562,7 +1562,7 @@ def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -
     harness.source.document = release(1, expires_at=ISSUED + 100)
     managed = harness.managed()
     authorizer = FlaskAuthorizer(
-        managed,  # type: ignore[arg-type]
+        managed,
         lambda: Subject("user-1"),
         context_resolver=lambda: {"device": {"trusted": True}},
     )
@@ -1593,6 +1593,63 @@ def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -
         assert harness.sink.records[-1][1].policy == "access_gate.policy_source"
     assert client.get("/count").json == {"every": False}
     assert len(harness.sink.records) == 4
+
+
+def test_the_other_adapters_decide_through_the_managed_set_too(harness: Harness) -> None:
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("django")
+    from django.conf import settings
+
+    if not settings.configured:
+        settings.configure()
+    from django.core.exceptions import PermissionDenied
+    from django.http import HttpResponse
+    from django.test import RequestFactory
+    from starlette.testclient import TestClient
+
+    from access_gate import FieldType, ResourceField, ResourceSchema
+    from access_gate.adapters.django import DjangoAuthorizer
+    from access_gate.adapters.fastapi import FastAPIAuthorizer
+
+    trusted = {"device": {"trusted": True}}
+    schema = ResourceSchema("document", {"status": ResourceField("status", FieldType.STRING)})
+    managed = expiring(harness)
+
+    django = DjangoAuthorizer(managed, lambda request: Subject("user-1"), lambda request: trusted)
+
+    @django.require(READ)
+    def read(request: Any) -> HttpResponse:
+        return HttpResponse("read")
+
+    @django.require_filter(READ, schema)
+    def listed(request: Any, rows: Any) -> HttpResponse:
+        return HttpResponse(str(rows.is_always))
+
+    guard = FastAPIAuthorizer(
+        managed, lambda request: Subject("user-1"), context_resolver=lambda request: trusted
+    )
+    app = fastapi.FastAPI()
+    allowed = fastapi.Depends(guard.require(READ))
+    given = fastapi.Depends(guard.require_filter(READ, schema))
+    app.get("/read", dependencies=[allowed])(lambda: "read")
+
+    @app.get("/listed")
+    async def give(rows: Any = given) -> bool:
+        return bool(rows.is_always)
+
+    client, page = TestClient(app), RequestFactory().get("/")
+
+    assert (read(page).content, listed(page).content) == (b"read", b"True")
+    assert (client.get("/read").json(), client.get("/listed").json()) == ("read", True)
+    harness.clock.now = ISSUED + 500
+    for view in (read, listed):
+        with pytest.raises(PermissionDenied):
+            view(page)
+    assert [client.get(path).status_code for path in ("/read", "/listed")] == [403, 403]
+    assert [decision.policy for _, decision in harness.sink.records[-4:]] == [
+        "access_gate.policy_source"
+    ] * 4
+    assert len(harness.sink.records) == 8
 
 
 # --- ManagedPolicySet: expiry ----------------------------------------------

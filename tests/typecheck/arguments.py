@@ -10,8 +10,22 @@ from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from starlette.requests import Request
 
-from access_gate import FieldType, Resource, ResourceField, ResourceFilter, ResourceSchema, Subject
+from access_gate import (
+    AuthorizationEngine,
+    ErrorMode,
+    FieldType,
+    ManagedPolicySet,
+    Resource,
+    ResourceField,
+    ResourceFilter,
+    ResourceSchema,
+    Subject,
+)
+from access_gate.adapters.django import DjangoAuthorizer
+from access_gate.adapters.fastapi import FastAPIAuthorizer
+from access_gate.adapters.flask import FlaskAuthorizer
 from access_gate.adapters.sqlalchemy import columns_schema, filter_select, related
 
 subjects = [
@@ -82,3 +96,29 @@ def narrowed(session: Session, rows: ResourceFilter) -> Sequence[Document]:
 def misused(rows: ResourceFilter) -> None:
     filter_select(Document, rows)  # type: ignore[type-var]
     filter_select(select(Document), by_columns)  # type: ignore[arg-type]
+
+
+def current(request: Request) -> Subject:
+    return subjects[0]
+
+
+def signed_in() -> Subject:
+    return subjects[0]
+
+
+def authorizers(engine: AuthorizationEngine, managed: ManagedPolicySet) -> None:
+    """A set that is replaced while it serves goes wherever an engine goes."""
+
+    django = [DjangoAuthorizer(engine), DjangoAuthorizer(managed)]
+    fastapi = [FastAPIAuthorizer(engine, current), FastAPIAuthorizer(managed, current)]
+    flask = [FlaskAuthorizer(engine, signed_in), FlaskAuthorizer(managed, signed_in)]
+    FlaskAuthorizer(managed, signed_in, resolver_error_mode=ErrorMode.DENY)
+    # Whoever reads it finds an engine, as before.
+    decides: list[AuthorizationEngine] = [
+        *(each.engine for each in django),
+        *(each.engine for each in fastapi),
+        *(each.engine for each in flask),
+    ]
+    decides[0].decide_many([])
+    DjangoAuthorizer("engine")  # type: ignore[arg-type]
+    FastAPIAuthorizer(managed)  # type: ignore[call-arg]

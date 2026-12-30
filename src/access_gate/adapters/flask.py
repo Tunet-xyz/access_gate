@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import KW_ONLY, dataclass
 from functools import partial, wraps
 from inspect import isawaitable
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from flask import abort, current_app, g, has_request_context, jsonify, request
 from werkzeug.exceptions import HTTPException
@@ -17,6 +17,9 @@ from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
+
+if TYPE_CHECKING:
+    from ..policy_source import ManagedPolicySet
 
 _RESOLVER_POLICY = "access_gate.resolver"
 
@@ -125,6 +128,19 @@ class FlaskAuthorizer:
     action_attributes_resolver: ActionAttributesResolverFunction | None = None
     resolver_error_mode: ErrorMode = ErrorMode.RAISE
     denial_handler: DenialHandler | None = None
+
+    if TYPE_CHECKING:
+        # A managed policy set has the methods of the engine that it serves.
+        def __init__(
+            self,
+            engine: AuthorizationEngine | ManagedPolicySet,
+            subject_resolver: SubjectResolverFunction,
+            *,
+            context_resolver: ContextResolverFunction = default_context_resolver,
+            action_attributes_resolver: ActionAttributesResolverFunction | None = None,
+            resolver_error_mode: ErrorMode = ErrorMode.RAISE,
+            denial_handler: DenialHandler | None = None,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if not callable(self.subject_resolver):

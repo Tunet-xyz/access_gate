@@ -68,16 +68,12 @@ use now. They are snapshots. An engine kept from `managed.engine` is not
 replaced by a refresh and does not stop at the release's expiry, so do not
 store it or hand it to an adapter.
 
-The framework adapters call only `decide()` and `record_denial()` on the engine
-they are given, so the managed set works in its place:
+The framework adapters take the managed set in place of an engine:
 
 ```python
-from typing import cast
-
-from access_gate import AuthorizationEngine
 from access_gate.adapters.flask import FlaskAuthorizer
 
-authorizer = FlaskAuthorizer(cast(AuthorizationEngine, managed), resolve_subject)
+authorizer = FlaskAuthorizer(managed, resolve_subject)
 ```
 
 ## What a refresh accepts
