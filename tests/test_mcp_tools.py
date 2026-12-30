@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_docs_code import Example, misfits
 
 import access_gate
 from access_gate import (
@@ -503,6 +504,13 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
 
     # Dataclasses look their module up by name, so run the recipe as a script.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
+
+
+def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:
+    pytest.importorskip("mypy")
+    recipes = [Example(name, 1, each["code"]) for name, each in REFERENCE["recipes"].items()]
+
+    assert misfits(recipes, tmp_path / "recipes", whole=True) == []
 
 
 def test_the_django_recipe_compiles_and_uses_only_public_names() -> None:

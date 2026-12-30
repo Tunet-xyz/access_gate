@@ -37,6 +37,7 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from typing import Any
 
 from . import __version__
 from .observability import DECISION_EVENT, LOG_PREFIX
@@ -402,7 +403,7 @@ def _checked(event: object, service: object, time: object, level: object) -> flo
 
 def to_ocsf(
     event: Mapping[str, object], *, service: str, time: float, level: int = logging.INFO
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """One decision as an OCSF event.
 
     For a pipeline that reads stored lines; an application uses
@@ -418,7 +419,7 @@ def to_ocsf(
 
 def to_ecs(
     event: Mapping[str, object], *, service: str, time: float, level: int = logging.INFO
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """One decision as an ECS event. The arguments are those of :func:`to_ocsf`."""
 
     moment = _checked(event, service, time, level)
