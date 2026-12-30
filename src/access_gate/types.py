@@ -13,11 +13,12 @@ from collections.abc import (
     MutableSet,
     ValuesView,
 )
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 _MAX_VALUE_DEPTH = 64
@@ -278,6 +279,17 @@ class Subject:
     authenticated: bool = True
     roles: frozenset[str] = field(default_factory=frozenset)
     attributes: Mapping[str, object] = field(default_factory=dict)
+
+    if TYPE_CHECKING:
+        # Each of these becomes a frozenset. A text would be a collection of
+        # letters, and is refused.
+        def __init__(
+            self,
+            identifier: str,
+            authenticated: bool = True,
+            roles: AbstractSet[str] | list[str] | tuple[str, ...] = frozenset(),
+            attributes: Mapping[str, object] = ...,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if not isinstance(self.identifier, str):

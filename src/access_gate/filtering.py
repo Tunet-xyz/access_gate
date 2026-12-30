@@ -21,11 +21,12 @@ import math
 import re
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
 from types import MappingProxyType
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from .abac import (
     _BUILTIN_OPERATORS,
@@ -165,6 +166,16 @@ class ResourceSchema:
     attributes: Mapping[str, ResourceField]
     identifier: ResourceField | None = None
     absent: frozenset[str] = field(default_factory=frozenset)
+
+    if TYPE_CHECKING:
+        # Each of these becomes a frozenset, except a text.
+        def __init__(
+            self,
+            kind: str,
+            attributes: Mapping[str, ResourceField],
+            identifier: ResourceField | None = None,
+            absent: AbstractSet[str] | list[str] | tuple[str, ...] = frozenset(),
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         _name(self.kind, "kind")

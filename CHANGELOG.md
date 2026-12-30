@@ -338,6 +338,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `class Name(str, Enum)`. A trace called it `Name.HOURS` and had it as
   `not_applicable` when it had decided, and `run_policy_cases()` said that no
   case reached it. The decisions were right. This is in 1.2.
+- A type checker accepts what a constructor accepts: a set, a list or a tuple
+  for the roles of a `Subject` and for what a `ResourceSchema` names as absent.
+  Only a `frozenset` was declared, so `Subject("ada", roles={"admin"})` worked
+  and was reported as an error.
 
 ### Security
 

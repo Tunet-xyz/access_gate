@@ -19,6 +19,7 @@ def test_built_in_policies_type_check_as_policy(monkeypatch: pytest.MonkeyPatch)
             "--no-incremental",
             "--cache-dir",
             os.devnull,
+            str(ROOT / "tests" / "typecheck" / "arguments.py"),
             str(ROOT / "tests" / "typecheck" / "policy_protocol.py"),
             str(ROOT / "tools" / "authorization_benchmark.py"),
         ]
