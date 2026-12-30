@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Python 3.14 is supported, the free-threaded build included: the test suite
   passes there with the GIL off.
+- `&`, `|` and `~` join conditions: `same_tenant & (mine | shared) & ~archived`
+  makes the `AllOf`, `AnyOf` and `Not` that you would write out, with the same
+  policy document and fingerprint. `SUBJECT_ID`, `SUBJECT_ROLES`,
+  `SUBJECT_AUTHENTICATED`, `RESOURCE_ID`, `RESOURCE_KIND` and `ACTION_NAME`
+  are the parts that every request has, so that "shared with me" is
+  `ResourceAttribute("readers").contains(SUBJECT_ID)`. See `docs/abac.md`.
 - Request schemas. A policy that reads `legl_hold`, asks for the role
   `editors` where there is only `editor`, or compares a number with `"5"` is
   valid, and does nothing. `RequestSchema` declares what an application puts
@@ -127,9 +133,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whether an AccessGate decision is made before its handler runs.
   `django_routes()`, `flask_routes()` and `fastapi_routes()` return a
   `RouteAudit`; `assert_routes_guarded()` fails a test for a route with no
-  decision, and `python -m access_gate.routes` fails a build. `@exempt(reason)`
-  and `exempt={pattern: reason}` record the routes that are public on purpose,
-  `@checks_inside(action)` the handlers that ask for the decision themselves.
+  decision, and `python -m access_gate.routes` fails a build. `audit.ok` is
+  the same answer as a value, and `audit.strictly_ok` the one with `strict`.
+  `@exempt(reason)` and `exempt={pattern: reason}` record the routes that are
+  public on purpose, `@checks_inside(action)` the handlers that ask for the
+  decision themselves.
   A route the audit cannot read is reported as unguarded. A route is
   `guarded` only when everything a request passes before the guard is known
   to call it; otherwise it is `declared`, with a note that names what is in
@@ -370,6 +378,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- What Python would misread in a rule now says so. `and`, `or` and `not` ask a
+  condition for a truth value, and an object is always true: `tenant_rule and
+  owner_rule` is `owner_rule` alone, without an error. A condition, an
+  attribute or a `ConditionResult` that is used as a boolean causes a
+  `FutureWarning`, as a `Decision` does since 1.1, and so does an attribute
+  that is compared with a value by `==` or `!=`. `assert
+  run_policy_cases(engine, cases)` passed whatever the cases did, and warns
+  too, as does a `DecisionTrace`. AccessGate 2.0 will raise `TypeError` for
+  each of them except the comparison. Reports and filters that are new in this
+  release raise it from the start.
+- `AllOf`, `AnyOf`, `Not` and `AttributePolicy` raise `TypeError` for what is
+  no condition, and say what to write instead: `True` or `False`, a list, an
+  attribute without a comparison, a policy. Most of these failed before, with
+  an `AttributeError`. An attribute alone and an `AttributePolicy` inside a
+  condition were accepted, and the policy then failed for every request, which
+  the engine denies by default. An application that has such a policy now
+  fails at start.
 - Decisions of attribute policies are about twice as fast, with the same
   results: four policies with six comparisons took 27 instead of 63
   microseconds on the machine it was measured on. How many roles a subject has

@@ -429,7 +429,7 @@ def test_the_assertion_and_the_exemptions() -> None:
         exempt={"/*": "everything else is behind the reverse proxy's own sign-in"},
     )
     assert_routes_guarded(exempted)
-    assert not exempted.ok(strict=True)  # /inside/ and the views that only declare
+    assert not exempted.strictly_ok  # /inside/ and the views that only declare
     assert {r.status.value for r in exempted.routes} == {"guarded", "declared", "exempt"}
     # A pattern never turns a guarded route into an exempt one.
     assert [r.status.value for r in exempted.routes if r.path == "/report/"] == ["guarded"]

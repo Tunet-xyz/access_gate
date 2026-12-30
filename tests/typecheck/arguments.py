@@ -13,15 +13,23 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 from starlette.requests import Request
 
 from access_gate import (
+    SUBJECT_ID,
+    AllOf,
+    AnyOf,
+    AttributePolicy,
     AuthorizationEngine,
+    Condition,
     ErrorMode,
     FieldType,
     ManagedPolicySet,
+    Not,
     Resource,
+    ResourceAttribute,
     ResourceField,
     ResourceFilter,
     ResourceSchema,
     Subject,
+    SubjectAttribute,
 )
 from access_gate.adapters.django import DjangoAuthorizer
 from access_gate.adapters.fastapi import FastAPIAuthorizer
@@ -57,6 +65,26 @@ resources: list[Resource] = [
     documents.resource({"readers": (1, 2), "title": "left out"}),
 ]
 documents.resource(["readers"])  # type: ignore[arg-type]
+
+
+def joined(own: Condition) -> None:
+    """A condition class of an application joins with those of the package."""
+
+    owner = ResourceAttribute("owner_id")
+    mine = owner.equals(SUBJECT_ID)
+    every: list[AllOf] = [mine & own, own & mine, mine & own & ~mine]
+    either: list[AnyOf] = [mine | own, own | mine, every[0] | every[1]]
+    other: Not = ~(mine | own)
+    AttributePolicy(every[0] & (either[0] | other), name="joined")
+    # What Python makes of these is no condition, or not the one that was meant.
+    AttributePolicy(owner == SUBJECT_ID)  # type: ignore[arg-type]
+    AttributePolicy(owner != SubjectAttribute("id") and mine)  # type: ignore[arg-type]
+    AttributePolicy(not mine)  # type: ignore[arg-type]
+    AttributePolicy(owner)  # type: ignore[arg-type]
+    AttributePolicy(AttributePolicy(mine))  # type: ignore[arg-type]
+    AllOf(mine, owner)  # type: ignore[arg-type]
+    (owner == SUBJECT_ID) & mine  # type: ignore[operator]
+    AttributePolicy(~owner)  # type: ignore[operator]
 
 
 class Base(DeclarativeBase):

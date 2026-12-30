@@ -289,8 +289,33 @@ def test_the_readme_in_a_django_project() -> None:
 # -- policies ----------------------------------------------------------------
 
 
+def test_the_abac_guide_on_joining_conditions() -> None:
+    page = run(read("docs/abac.md")[0])
+    engine = AuthorizationEngine([page.readable])
+    ada, bob = person("ada", tenant_id="acme"), person("bob", tenant_id="globex")
+    shared = {"tenant_id": "acme", "owner_id": "eve", "readers": ["ada", "bob"], "status": "draft"}
+    for reader, facts, allowed in (
+        (ada, shared, True),
+        (ada, {**shared, "readers": [], "owner_id": "ada"}, True),
+        (ada, {**shared, "readers": []}, False),
+        (ada, {**shared, "status": "archived"}, False),
+        (bob, shared, False),
+    ):
+        decision = engine.authorize(reader, "document.read", Resource("document", "7", facts))
+        assert decision.allowed is allowed, (reader.identifier, facts)
+
+    # What the guide says Python makes of it is what Python makes of it.
+    rows = table_under("docs/abac.md", "a part of the rule is gone")[2:]
+    assert len(rows) == 4
+    names = {**vars(page), "ResourceAttribute": ResourceAttribute}
+    for written, outcome in rows:
+        with pytest.warns(FutureWarning):
+            left = eval(written.strip("`"), names)
+        assert left is eval(outcome.split("`")[1], names), written
+
+
 def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
-    archived, _, grant, boundary, *_ = read("docs/abac.md")
+    _, archived, _, grant, boundary, *_ = read("docs/abac.md")
     everyone = AuthenticatedPolicy()
 
     class Status(str, Enum):
@@ -313,7 +338,7 @@ def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
 
 def test_the_abac_guide_on_time_operators_and_shadowing() -> None:
     zoneinfo = pytest.importorskip("zoneinfo")
-    about_time, in_context, operator, shadow = read("docs/abac.md")[4:]
+    about_time, in_context, operator, shadow = read("docs/abac.md")[5:]
     try:
         zoneinfo.ZoneInfo("Europe/London")
     except zoneinfo.ZoneInfoNotFoundError:
@@ -550,7 +575,7 @@ def test_the_guide_to_proofs() -> None:
     with pytest.raises(AssertionError, match="only admins delete"):
         run(rules, engine=AuthorizationEngine([AuthenticatedPolicy()]))
 
-    exported = value(exports, Invariant=page.Invariant, ROLES=page.ROLES)
+    exported = value(exports, Invariant=page.Invariant, SUBJECT_ROLES=page.SUBJECT_ROLES)
     export = RolePolicy({"admin"}, actions={"report.export"})
     session = SessionAssurancePolicy()
     assert page.prove(AuthorizationEngine([session, export]), [exported]).ok
@@ -663,7 +688,7 @@ def test_a_sequence_store_of_ones_own(stored: Any) -> None:
 
 
 def test_a_user_without_a_team_has_a_list_with_a_null(stored: Any) -> None:
-    _, teams, *_ = read("docs/abac.md")
+    _, _, teams, *_ = read("docs/abac.md")
     user = stored.User.objects.create(username="without a team")
     # Django's own groups are such a relation.
     source = teams._replace(source=teams.source.replace("teams__id", "groups__id"))
@@ -1538,7 +1563,7 @@ def test_the_guide_to_route_audits(monkeypatch: pytest.MonkeyPatch) -> None:
         timer=lambda name: nullcontext(),
     )
     app.get("/timed")(page.timed(shop.authz.require("report:read")(lambda: "timed")))
-    assert routes.flask_routes(app).ok(strict=True)
+    assert routes.flask_routes(app).strictly_ok
 
 
 def test_the_guide_to_route_audits_in_django_and_fastapi() -> None:
@@ -1570,7 +1595,7 @@ def test_the_guide_to_route_audits_in_django_and_fastapi() -> None:
     app.get("/orders", dependencies=[fastapi.Depends(authorizer.require("order.read"))])(view)
     printed: list[str] = []
     audit = run(every, app=app, print=printed.append).audit
-    assert audit.ok(strict=True) and not audit.unguarded and not audit.unused_exemptions
+    assert audit.strictly_ok and not audit.unguarded and not audit.unused_exemptions
     assert printed == [audit.describe()] and "order.read" in printed[0]
 
 

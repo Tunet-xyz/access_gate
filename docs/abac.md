@@ -9,9 +9,11 @@ AccessGate ABAC evaluates a condition tree over four namespaces:
 | Action | `name`, `attributes` | `ActionAttribute(path)` |
 | Context | Application-provided environment mapping | `ContextAttribute(path)` |
 
-Convenience factories select the application-defined `attributes` mapping.
-Use `AttributeRef` for canonical fields such as `subject.authenticated`,
-`resource.kind`, or `action.name`.
+Convenience factories select the application-defined `attributes` mapping. The
+parts that every request has are `SUBJECT_ID`, `SUBJECT_ROLES`,
+`SUBJECT_AUTHENTICATED`, `RESOURCE_ID`, `RESOURCE_KIND` and `ACTION_NAME` (*New
+after 1.2*). Each is an `AttributeRef`, and up to 1.2 you write it out:
+`AttributeRef(AttributeSource.SUBJECT, "id")`.
 
 Attribute paths traverse mappings only. AccessGate never calls `getattr`,
 properties, descriptors, or arbitrary expressions while resolving a path.
@@ -32,6 +34,61 @@ failure into a match.
 `AllOf` returns `no_match` if any child is a definite no-match, otherwise
 indeterminate if any child is indeterminate. `AnyOf` returns `match` if any child
 matches, otherwise indeterminate if any child is indeterminate.
+
+## Joining conditions
+
+*New after 1.2.* `&`, `|` and `~` join conditions, and make an `AllOf`, an
+`AnyOf` and a `Not`:
+
+```python
+from access_gate import SUBJECT_ID, AttributePolicy, ResourceAttribute, SubjectAttribute
+
+same_tenant = ResourceAttribute("tenant_id").equals(SubjectAttribute("tenant_id"))
+mine = ResourceAttribute("owner_id").equals(SUBJECT_ID)
+shared = ResourceAttribute("readers").contains(SUBJECT_ID)
+archived = ResourceAttribute("status").equals("archived")
+
+readable = AttributePolicy(
+    same_tenant & (mine | shared) & ~archived,
+    actions={"document.read"},
+    name="readable",
+)
+```
+
+The classes do the same in every version, and take as many conditions as there
+are: `AllOf(*conditions)`. The policy has the same document, signature and
+fingerprint either way. A condition class of your own joins with one of these,
+on either side.
+
+**Never join conditions with `and`, `or` and `not`, or compare an attribute with
+`==`.** Python has its own meaning for them, and a part of the rule is gone
+without an error:
+
+| You write | You get |
+| --- | --- |
+| `same_tenant and mine` | `mine`: nothing separates the tenants |
+| `mine or shared` | `mine`: nothing that is shared can be read |
+| `not archived` | `False` |
+| `ResourceAttribute("status") != "archived" and mine` | `mine`, because `!=` gives `True` |
+
+A library cannot change that, but it can say so:
+
+- A condition or an attribute that is used as a boolean causes a
+  `FutureWarning`, and so does an attribute that is compared with a value by
+  `==` or `!=`. AccessGate 2.0 will raise `TypeError` for the first. Let your
+  tests fail for it today: `filterwarnings = ["error::FutureWarning"]` in the
+  settings of pytest.
+- Two attributes that are compared with `==` or `!=` cause no warning, since a
+  program can have a good reason to compare them. A type checker finds it
+  where it becomes a rule: the answer is a `bool`, and a policy takes a
+  condition.
+- `True`, `False`, a list, an attribute alone or a policy where a condition
+  belongs raises `TypeError` when the policy is written, and the message says
+  what to write. Up to 1.2, an attribute alone and an `AttributePolicy` were
+  accepted there, and the policy then failed for every request, which denies.
+
+Ask whether there is a condition at all with `if extra is not None`, not with
+`if extra`.
 
 ## Built-in operators
 

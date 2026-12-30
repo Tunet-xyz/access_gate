@@ -144,10 +144,8 @@ its labels are lists, and the policies compare them as lists:
 
 ```python
 from access_gate import (
-    AnyOf,
+    SUBJECT_ID,
     AttributePolicy,
-    AttributeRef,
-    AttributeSource,
     AuthorizationEngine,
     MissEffect,
     OwnerPolicy,
@@ -156,16 +154,12 @@ from access_gate import (
     TenantBoundaryPolicy,
 )
 
-me = AttributeRef(AttributeSource.SUBJECT, "id")
-
 engine = AuthorizationEngine([
     TenantBoundaryPolicy(),
     OwnerPolicy(on_miss=MissEffect.ABSTAIN),
     AttributePolicy(
-        AnyOf(
-            ResourceAttribute("readers").contains(me),
-            ResourceAttribute("groups").intersects(SubjectAttribute("groups")),
-        ),
+        ResourceAttribute("readers").contains(SUBJECT_ID)
+        | ResourceAttribute("groups").intersects(SubjectAttribute("groups")),
         on_no_match=MissEffect.ABSTAIN,
         name="shared",
     ),

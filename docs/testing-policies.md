@@ -98,8 +98,10 @@ No case made these policies allow or deny: editors_write.
 ```
 
 `run_policy_cases()` returns the same `PolicyTestReport` without raising, with
-`failures`, `unexercised`, and `outcomes` (the set of outcomes each policy
-produced), for use in your own tooling.
+`ok`, `failures`, `unexercised`, and `outcomes` (the set of outcomes each
+policy produced), for use in your own tooling. Test `ok`: the report itself is
+no yes or no, and `assert run_policy_cases(engine, cases)` would pass whatever
+the cases do. It causes a `FutureWarning` (new after 1.2).
 
 ### Conditions no test reached
 

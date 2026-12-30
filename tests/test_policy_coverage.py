@@ -119,9 +119,8 @@ def test_every_outcome_of_every_condition_is_a_point() -> None:
         PolicyCase.deny(subject(), WRITE, context={"device": {"blocked": True}}),
         PolicyCase.allow(Subject("u2", roles={"exporter"}), EXPORT),
     ]
-    coverage = assert_policy_cases(engine(), cases, min_coverage=100) and policy_coverage(
-        engine(), cases
-    )
+    assert_policy_cases(engine(), cases, min_coverage=100)
+    coverage = policy_coverage(engine(), cases)
 
     assert (coverage.covered, coverage.total, coverage.percent) == (13, 13, 100.0)
     assert coverage.meets(100)

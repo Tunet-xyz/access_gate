@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import islice
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, NoReturn, cast
 
 from .abac import (
     _BUILTIN_OPERATORS,
@@ -1306,6 +1306,12 @@ class ResourceFilter:
     schema: ResourceSchema
     action: str
     predicate: Predicate
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError(
+            "A ResourceFilter is no yes or no; apply it to a query, or test rows.is_never, "
+            "rows.is_always or rows.matches(resource)."
+        )
 
     @property
     def is_always(self) -> bool:

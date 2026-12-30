@@ -24,17 +24,15 @@ answers:
 ## Writing invariants
 
 ```python
-from access_gate import AttributeRef, AttributeSource, Not, ResourceAttribute, SubjectAttribute
+from access_gate import SUBJECT_ROLES, ResourceAttribute, SubjectAttribute
 from access_gate.proofs import Invariant, prove
-
-ROLES = AttributeRef(AttributeSource.SUBJECT, "roles")
 
 INVARIANTS = [
     Invariant(
         "only admins delete",
         expect="deny",
         actions={"document.delete"},
-        when=Not(ROLES.contains("admin")),
+        when=~SUBJECT_ROLES.contains("admin"),
     ),
     Invariant(
         "the tenant wall holds",
@@ -77,7 +75,7 @@ Invariant(
     "admins can always export",
     expect="allow",
     actions={"report.export"},
-    when=ROLES.contains("admin"),
+    when=SUBJECT_ROLES.contains("admin"),
     trusted_session=True,
 )
 ```
@@ -356,7 +354,8 @@ def test_the_policy_invariants_hold():
 ```
 
 `ProofReport.ok` is true when every invariant is proved; `violated` and
-`unknown` list the others. Each `ProofResult` carries `status`,
+`unknown` list the others. Without `.ok`, `assert prove(engine, INVARIANTS)`
+raises `TypeError`: a report is no yes or no. Each `ProofResult` carries `status`,
 `counterexample` and `decision` (when violated), `limits` (when unknown),
 `assumptions`, `vacuous`, and the number of requests that were decided
 (`requests_checked`) and that the invariant applies to (`requests_applied`).

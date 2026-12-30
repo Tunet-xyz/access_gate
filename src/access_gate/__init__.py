@@ -2,7 +2,13 @@
 Python applications."""
 
 from .abac import (
+    ACTION_NAME,
     POLICY_SCHEMA_VERSION,
+    RESOURCE_ID,
+    RESOURCE_KIND,
+    SUBJECT_AUTHENTICATED,
+    SUBJECT_ID,
+    SUBJECT_ROLES,
     ActionAttribute,
     AllOf,
     AnyOf,
@@ -108,6 +114,7 @@ from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
 
 __all__ = [
+    "ACTION_NAME",
     "ActionAttribute",
     "AllOf",
     "AuditSink",
@@ -160,6 +167,8 @@ __all__ = [
     "POLICY_SCHEMA_VERSION",
     "PolicySchemaError",
     "REQUEST_SCHEMA_VERSION",
+    "RESOURCE_ID",
+    "RESOURCE_KIND",
     "RefreshResult",
     "RefreshStatus",
     "RequestSchema",
@@ -175,6 +184,9 @@ __all__ = [
     "RolePolicy",
     "SESSION_ASSURANCE_CONTEXT_KEY",
     "SESSION_ASSURANCE_SCHEMA",
+    "SUBJECT_AUTHENTICATED",
+    "SUBJECT_ID",
+    "SUBJECT_ROLES",
     "SchemaViolation",
     "SequenceStore",
     "SequenceStoreError",

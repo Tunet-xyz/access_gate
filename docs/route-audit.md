@@ -335,7 +335,7 @@ audit.routes              # RouteReport: path, methods, view, status, actions, n
 audit.unguarded           # the rows that fail the check
 audit.declared
 audit.unused_exemptions
-audit.ok(strict=True)
+audit.ok                  # no route is unguarded; audit.strictly_ok is the check with strict
 print(audit.describe())   # the table above
 audit.to_dict()           # for JSON
 ```

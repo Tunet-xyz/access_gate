@@ -41,11 +41,17 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass
 from itertools import islice
 from types import EllipsisType
-from typing import Final, NamedTuple, cast
+from typing import Final, NamedTuple, NoReturn, cast
 
 from ._proof_questions import _BUILTINS, _Clocks, _World
 from ._proof_requests import _fresh, _Requests
-from .abac import Condition, ConditionState, PolicySchemaError, condition_from_dict
+from .abac import (
+    Condition,
+    ConditionState,
+    PolicySchemaError,
+    _condition,
+    condition_from_dict,
+)
 from .engine import AuthorizationEngine
 from .protocols import Policy
 from .request_schema import (
@@ -130,8 +136,11 @@ class Invariant:
             raise InvariantError("actions must hold at least one non-empty name when given.")
         if chosen is not None:
             chosen = frozenset(map(_plain_text, chosen))
-        if when is not None and not callable(getattr(when, "evaluate", None)):
-            raise InvariantError("when must be a condition.")
+        if when is not None:
+            try:
+                _condition(when, "when takes a condition")
+            except TypeError as error:
+                raise InvariantError(str(error)) from None
         if not isinstance(trusted_session, bool):
             raise InvariantError("trusted_session must be true or false.")
         object.__setattr__(self, "name", _plain_text(name))
@@ -232,6 +241,9 @@ class ProofResult:
     #: With ``proved``: what the proof takes for granted about requests.
     assumptions: tuple[str, ...] = ()
 
+    def __bool__(self) -> NoReturn:
+        raise TypeError("A ProofResult is no yes or no; test result.proved or result.status.")
+
     @property
     def proved(self) -> bool:
         return self.status == PROVED
@@ -269,6 +281,9 @@ class ProofReport:
     """The results for every invariant, in the order they were given."""
 
     results: tuple[ProofResult, ...]
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("A ProofReport is no yes or no; test report.ok.")
 
     @property
     def ok(self) -> bool:
@@ -595,6 +610,9 @@ class ExactComparison:
     """What :func:`compare_exactly` found, action by action."""
 
     actions: tuple[ActionComparison, ...]
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("An ExactComparison is no yes or no; test comparison.relation.")
 
     @property
     def relation(self) -> str:

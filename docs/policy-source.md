@@ -120,17 +120,10 @@ A signature shows who published a release, not that its policies are right.
 release may break for any request, whoever signed it:
 
 ```python
-from access_gate import (
-    AllOf,
-    AttributeRef,
-    AttributeSource,
-    Not,
-    ResourceAttribute,
-    SubjectAttribute,
-)
+from access_gate import SUBJECT_ROLES, ResourceAttribute, SubjectAttribute
 from access_gate.proofs import Invariant
 
-ROLES = AttributeRef(AttributeSource.SUBJECT, "roles")
+IS_ADMIN = SUBJECT_ROLES.contains("admin")
 TENANT, OWNING_TENANT = SubjectAttribute("tenant_id"), ResourceAttribute("tenant_id")
 
 managed = ManagedPolicySet(
@@ -144,7 +137,7 @@ managed = ManagedPolicySet(
             "only admins delete",
             expect="deny",
             actions={"document.delete"},
-            when=Not(ROLES.contains("admin")),
+            when=~IS_ADMIN,
         ),
         Invariant(
             "another tenant's data is out of reach",
@@ -155,7 +148,7 @@ managed = ManagedPolicySet(
             "admins are never locked out of their own tenant",
             expect="allow",
             actions={"user.manage"},
-            when=AllOf(ROLES.contains("admin"), TENANT.equals(OWNING_TENANT)),
+            when=IS_ADMIN & TENANT.equals(OWNING_TENANT),
         ),
     ],
 )

@@ -108,13 +108,13 @@ def test_an_audit_is_ok_when_nothing_is_unguarded() -> None:
     stale = RouteAudit((report(RouteStatus.GUARDED),), unused_exemptions=("/old/*",))
     open_ = RouteAudit((report(RouteStatus.GUARDED), report(RouteStatus.UNGUARDED, "/open")))
 
-    assert fine.ok() and fine.ok(strict=True)
-    assert declared.ok() and not declared.ok(strict=True)
-    assert stale.ok() and not stale.ok(strict=True)
-    assert not open_.ok()
+    assert fine.ok and fine.strictly_ok
+    assert declared.ok and not declared.strictly_ok
+    assert stale.ok and not stale.strictly_ok
+    assert not open_.ok and not open_.strictly_ok
     assert [route.path for route in open_.unguarded] == ["/open"]
     # No route at all is the wrong application, which only strictness refuses.
-    assert RouteAudit(()).ok() and not RouteAudit(()).ok(strict=True)
+    assert RouteAudit(()).ok and not RouteAudit(()).strictly_ok
     assert_routes_guarded(RouteAudit(()))
     with pytest.raises(AssertionError, match="No route was found"):
         assert_routes_guarded(RouteAudit(()), strict=True)

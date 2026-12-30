@@ -25,8 +25,10 @@ to requests you know.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import NoReturn
 
 from .abac import (
     AllOf,
@@ -146,6 +148,15 @@ class PolicyTestReport:
     unexercised: tuple[str, ...]
     #: For each policy, the outcomes it produced across all cases.
     outcomes: Mapping[str, frozenset[str]]
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A PolicyTestReport used as a boolean is true even when cases failed; test "
+            "report.ok instead. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def ok(self) -> bool:
@@ -330,6 +341,12 @@ class PolicySetComparison:
     #: The policies both sets hold are in another order.
     reordered: bool
     changes: tuple[PolicyCaseChange, ...]
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError(
+            "A PolicySetComparison is no yes or no; test comparison.same_outcomes or "
+            "comparison.same_policies."
+        )
 
     def _of(self, kind: str) -> tuple[PolicyCaseChange, ...]:
         return tuple(change for change in self.changes if change.kind == kind)
@@ -579,6 +596,9 @@ class PolicyCoverageReport:
 
     cases: int
     policies: tuple[PolicyCoverage, ...]
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("A PolicyCoverageReport is no yes or no; test report.meets(minimum).")
 
     @property
     def total(self) -> int:

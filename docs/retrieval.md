@@ -74,9 +74,8 @@ The policies are those of your application. The examples below use these:
 
 ```python
 from access_gate import (
+    SUBJECT_ID,
     AttributePolicy,
-    AttributeRef,
-    AttributeSource,
     AuthorizationEngine,
     MissEffect,
     OwnerPolicy,
@@ -84,13 +83,11 @@ from access_gate import (
     TenantBoundaryPolicy,
 )
 
-me = AttributeRef(AttributeSource.SUBJECT, "id")
-
 engine = AuthorizationEngine([
     TenantBoundaryPolicy(),
     OwnerPolicy(on_miss=MissEffect.ABSTAIN),
     AttributePolicy(
-        ResourceAttribute("readers").contains(me),
+        ResourceAttribute("readers").contains(SUBJECT_ID),
         on_no_match=MissEffect.ABSTAIN,
         name="shared",
     ),

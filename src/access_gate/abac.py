@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import warnings
 from cmath import isnan as _complex_isnan
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -17,7 +18,15 @@ from operator import attrgetter
 from types import MappingProxyType
 from typing import Final, Protocol, cast, runtime_checkable
 
-from .policies import MissEffect
+from .policies import (
+    AuthenticatedPolicy,
+    FunctionPolicy,
+    MissEffect,
+    OwnerPolicy,
+    RolePolicy,
+    SessionAssurancePolicy,
+    TenantBoundaryPolicy,
+)
 from .types import (
     AuthorizationRequest,
     Decision,
@@ -94,9 +103,32 @@ class ConditionResult:
     def matched(self) -> bool:
         return self.state is ConditionState.MATCH
 
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A ConditionResult used as a boolean is true whatever its state; test "
+            "result.matched or result.state instead. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
+
 
 class _Missing:
+    """What an operand gives for an attribute that the request does not have."""
+
     __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "MISSING"
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "MISSING used as a boolean is true, although the attribute is not there; test "
+            "`value is MISSING` first. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
 
 MISSING = _Missing()
@@ -696,6 +728,29 @@ class AttributeRef:
             raise ValueError("Attribute paths must contain non-empty dot-separated segments.")
         object.__setattr__(self, "path", _plain_text(self.path))
 
+    def __eq__(self, other: object) -> bool:
+        if other.__class__ is self.__class__:
+            return self.source is other.source and self.path == other.path
+        if other is not None and not hasattr(other, "resolve"):
+            # No condition, but a plain False, or True for !=. `a != 1 and b` is b alone.
+            warnings.warn(
+                "An attribute compared with == or != gives False or True, not a condition; "
+                "write .equals(...) or .not_equals(...).",
+                FutureWarning,
+                stacklevel=2,
+            )
+        return NotImplemented
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "An attribute used as a boolean is always true, whatever it holds in a request; "
+            "compare it, as in .equals(True), and test `is not None` for one that may be "
+            "absent. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
+
     @property
     def label(self) -> str:
         return f"{self.source._value_}.{self.path}"
@@ -796,6 +851,15 @@ def ContextAttribute(path: str) -> AttributeRef:
     return AttributeRef(AttributeSource.CONTEXT, path)
 
 
+#: The parts of a request that every one has, whatever attributes the application adds.
+SUBJECT_ID: Final = AttributeRef(AttributeSource.SUBJECT, "id")
+SUBJECT_AUTHENTICATED: Final = AttributeRef(AttributeSource.SUBJECT, "authenticated")
+SUBJECT_ROLES: Final = AttributeRef(AttributeSource.SUBJECT, "roles")
+RESOURCE_ID: Final = AttributeRef(AttributeSource.RESOURCE, "id")
+RESOURCE_KIND: Final = AttributeRef(AttributeSource.RESOURCE, "kind")
+ACTION_NAME: Final = AttributeRef(AttributeSource.ACTION, "name")
+
+
 class Condition(Protocol):
     def evaluate(
         self,
@@ -832,8 +896,84 @@ def _result(
     return ConditionResult(state, reason, MappingProxyType(metadata))
 
 
+def _condition(value: object, taken: str) -> Condition:
+    """``value``, if it is a condition; else a ``TypeError`` that says what to write.
+
+    Each of these would otherwise be found out later, some only when a
+    request comes: a policy that cannot be evaluated denies.
+    """
+
+    if isinstance(value, _Joining):
+        return cast(Condition, value)
+    if isinstance(value, bool):
+        wrong = (
+            f"{value}. An attribute compared with == or != gives False or True: write "
+            ".equals(...) or .not_equals(...). So does `not`: write ~ or Not(...)."
+        )
+    elif isinstance(value, AttributeRef):
+        wrong = f"the attribute {value.label} alone. Say what it has to be, as in .equals(True)."
+    elif isinstance(value, _POLICIES):
+        wrong = (
+            f"the policy {value.name!r}. Write the rule as a condition, as in "
+            "SUBJECT_ROLES.contains('editor'), or give the engine both policies."
+        )
+    elif isinstance(value, list | tuple | set | frozenset):
+        wrong = (
+            f"a {type(value).__name__}. Join the conditions first: AllOf(*conditions) or "
+            "AnyOf(*conditions)."
+        )
+    elif not callable(getattr(value, "evaluate", None)):
+        wrong = f"an object of type {type(value).__name__}."
+    else:
+        return cast(Condition, value)
+    raise TypeError(f"{taken}, not {wrong}")
+
+
+def _parts(group: type[AllOf] | type[AnyOf], value: object) -> tuple[Condition, ...]:
+    """What ``value`` adds to such a group: its own conditions, if it is one already."""
+
+    if type(value) is group:
+        return value.conditions
+    return (_condition(value, "& and | join conditions"),)
+
+
+class _Joining:
+    """``&``, ``|`` and ``~`` for the conditions of this package.
+
+    Python's ``and``, ``or`` and ``not`` cannot be given a meaning: they ask
+    for a truth value, and leave one of two conditions out.
+    """
+
+    __slots__ = ()
+
+    def __and__(self, other: Condition) -> AllOf:
+        return AllOf(*_parts(AllOf, self), *_parts(AllOf, other))
+
+    def __rand__(self, other: Condition) -> AllOf:
+        return AllOf(*_parts(AllOf, other), *_parts(AllOf, self))
+
+    def __or__(self, other: Condition) -> AnyOf:
+        return AnyOf(*_parts(AnyOf, self), *_parts(AnyOf, other))
+
+    def __ror__(self, other: Condition) -> AnyOf:
+        return AnyOf(*_parts(AnyOf, other), *_parts(AnyOf, self))
+
+    def __invert__(self) -> Not:
+        return Not(cast(Condition, self))
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A condition used as a boolean is always true, so `and`, `or` and `not` lose a "
+            "part of the rule; join conditions with &, | and ~, and test `is not None` for "
+            "one that may be absent. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
+
+
 @dataclass(frozen=True, slots=True)
-class Comparison:
+class Comparison(_Joining):
     """Compare two operands using a named, registry-controlled operator."""
 
     left: Operand
@@ -951,13 +1091,16 @@ class Comparison:
 
 
 @dataclass(frozen=True, slots=True, init=False)
-class AllOf:
+class AllOf(_Joining):
+    """Every one of the conditions; ``a & b`` makes one too."""
+
     conditions: tuple[Condition, ...]
 
     def __init__(self, *conditions: Condition) -> None:
         if not conditions:
             raise ValueError("AllOf requires at least one condition.")
-        object.__setattr__(self, "conditions", tuple(conditions))
+        checked = tuple(_condition(condition, "AllOf takes conditions") for condition in conditions)
+        object.__setattr__(self, "conditions", checked)
 
     def evaluate(
         self,
@@ -994,13 +1137,16 @@ class AllOf:
 
 
 @dataclass(frozen=True, slots=True, init=False)
-class AnyOf:
+class AnyOf(_Joining):
+    """One of the conditions, or more; ``a | b`` makes one too."""
+
     conditions: tuple[Condition, ...]
 
     def __init__(self, *conditions: Condition) -> None:
         if not conditions:
             raise ValueError("AnyOf requires at least one condition.")
-        object.__setattr__(self, "conditions", tuple(conditions))
+        checked = tuple(_condition(condition, "AnyOf takes conditions") for condition in conditions)
+        object.__setattr__(self, "conditions", checked)
 
     def evaluate(
         self,
@@ -1037,8 +1183,16 @@ class AnyOf:
 
 
 @dataclass(frozen=True, slots=True)
-class Not:
+class Not(_Joining):
+    """The opposite of a condition; ``~a`` makes one too.
+
+    What is indeterminate stays so: a missing fact never becomes a match.
+    """
+
     condition: Condition
+
+    def __post_init__(self) -> None:
+        _condition(self.condition, "Not takes a condition")
 
     def evaluate(
         self,
@@ -1112,6 +1266,7 @@ class AttributePolicy:
             if not all(isinstance(action, str) and action for action in normalized_actions):
                 raise TypeError("actions must contain only non-empty strings.")
             normalized_actions = frozenset(map(_plain_text, normalized_actions))
+        _condition(condition, "AttributePolicy takes a condition")
         try:
             condition_document = condition.to_dict()
         except RecursionError as error:
@@ -1221,6 +1376,18 @@ class AttributePolicy:
         operators: OperatorRegistry | None = None,
     ) -> AttributePolicy:
         return attribute_policy_from_dict(document, operators=operators)
+
+
+# What a condition is mistaken for: the policies of this package.
+_POLICIES: Final = (
+    AttributePolicy,
+    AuthenticatedPolicy,
+    FunctionPolicy,
+    OwnerPolicy,
+    RolePolicy,
+    SessionAssurancePolicy,
+    TenantBoundaryPolicy,
+)
 
 
 def _mapping(value: object, field_name: str) -> Mapping[str, object]:

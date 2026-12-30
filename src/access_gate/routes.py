@@ -36,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from fnmatch import fnmatchcase
 from functools import partial, partialmethod, update_wrapper
-from typing import Any, TextIO, TypeVar
+from typing import Any, NoReturn, TextIO, TypeVar
 
 __all__ = [
     "RouteAudit",
@@ -112,6 +112,11 @@ class RouteAudit:
     routes: tuple[RouteReport, ...]
     unused_exemptions: tuple[str, ...] = ()
 
+    def __bool__(self) -> NoReturn:
+        raise TypeError(
+            "A RouteAudit is no yes or no; test audit.ok, or call assert_routes_guarded(audit)."
+        )
+
     def having(self, status: RouteStatus) -> tuple[RouteReport, ...]:
         return tuple(route for route in self.routes if route.status is status)
 
@@ -123,18 +128,22 @@ class RouteAudit:
     def declared(self) -> tuple[RouteReport, ...]:
         return self.having(RouteStatus.DECLARED)
 
-    def ok(self, *, strict: bool = False) -> bool:
-        """True when no route is unguarded.
+    @property
+    def ok(self) -> bool:
+        """Whether no route is unguarded."""
 
-        ``strict`` also refuses a route that only declares its check, an
-        exemption pattern that matched no route, and an audit that found no
-        route at all.
+        return not self.unguarded
+
+    @property
+    def strictly_ok(self) -> bool:
+        """Whether nothing at all is left to look at.
+
+        No route is unguarded, none only declares its check, every exemption
+        pattern matched a route, and there are routes: an audit that found
+        none has looked at the wrong application or URLconf.
         """
 
-        if self.unguarded:
-            return False
-        # No routes at all is the wrong application or URLconf, not a clean one.
-        return not (strict and (self.declared or self.unused_exemptions or not self.routes))
+        return bool(self.routes and not (self.unguarded or self.declared or self.unused_exemptions))
 
     def describe(self) -> str:
         """A table of the routes and a line of totals, for a terminal."""
@@ -191,7 +200,7 @@ def assert_routes_guarded(audit: RouteAudit, *, strict: bool = False) -> None:
 
     if not isinstance(audit, RouteAudit):
         raise TypeError("assert_routes_guarded() takes the result of a *_routes() function.")
-    if audit.ok(strict=strict):
+    if audit.strictly_ok if strict else audit.ok:
         return
     failing = list(audit.unguarded)
     if strict:
@@ -1575,7 +1584,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None) -> 
         out.write(audit.describe() + "\n")
     if args.strict and not audit.routes:
         print("No route was found: is this the right application or URLconf?", file=sys.stderr)
-    return 0 if audit.ok(strict=args.strict) else 1
+    return 0 if (audit.strictly_ok if args.strict else audit.ok) else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

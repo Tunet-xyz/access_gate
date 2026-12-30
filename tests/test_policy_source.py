@@ -2337,7 +2337,8 @@ def test_policies_added_by_the_factory_are_covered(harness: Harness) -> None:
     harness.source.document = dumps_signed_policy_set(
         [signed], HmacSigner(), sequence=1, issued_at=ISSUED
     )
-    assert harness.managed(invariants=[KNOWN_DEVICES]).proof
+    proof = harness.managed(invariants=[KNOWN_DEVICES]).proof
+    assert proof is not None and proof.ok
     with pytest.raises(PolicyInvariantError):
         harness.managed(engine_factory=with_support, invariants=[KNOWN_DEVICES])
     support_too = Invariant(
@@ -2349,7 +2350,8 @@ def test_policies_added_by_the_factory_are_covered(harness: Harness) -> None:
             Not(AttributeRef(AttributeSource.SUBJECT, "roles").contains("support")),
         ),
     )
-    assert harness.managed(engine_factory=with_support, invariants=[support_too]).proof
+    proof = harness.managed(engine_factory=with_support, invariants=[support_too]).proof
+    assert proof is not None and proof.ok
 
 
 def test_a_refused_document_is_checked_again_only_when_asked(

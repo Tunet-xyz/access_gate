@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from enum import Enum
 
@@ -49,6 +50,15 @@ class DecisionTrace:
     request: AuthorizationRequest
     decision: Decision
     steps: tuple[PolicyStep, ...]
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A DecisionTrace used as a boolean is true even when the decision denies; test "
+            "trace.decision.allowed instead. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def decisive(self) -> PolicyStep | None:

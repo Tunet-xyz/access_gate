@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from inspect import isawaitable
 from pathlib import Path
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from .abac import OperatorRegistry
 from .engine import AuthorizationEngine, action_names
@@ -403,6 +403,9 @@ class RefreshResult:
     reason: str
     # A request that breaks an invariant holds mappings, which have no hash.
     proof: ProofReport | None = field(default=None, hash=False)
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("A RefreshResult is no yes or no; test result.status.")
 
 
 @dataclass(frozen=True, slots=True)

@@ -197,6 +197,12 @@ membership and set relations, numeric comparisons, and explicit existence
 checks. `Not` preserves indeterminate outcomes, so a missing attribute never
 becomes a grant merely because a condition was negated.
 
+Never join conditions with Python's `and`, `or` and `not`: a part of the rule is
+lost, and nothing fails. New after 1.2: `same_tenant & (mine | shared) & ~archived`
+makes the same groups, and a condition that is used as a boolean causes a
+warning. See
+[Joining conditions](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md#joining-conditions).
+
 Policies serialize to the versioned `access_gate.policy.v1` format:
 
 ```python
