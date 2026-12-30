@@ -85,10 +85,10 @@ AttributePolicy(
 
 It is also the rule that one has with `equals("archived")`: a policy holds the
 text, whichever of the two it is written with, and has the same document,
-signature and fingerprint. Roles, actions, resource kinds and the names of
-policies can be such members too; compare `decision.policy` with `==`, as with
-any text. The request keeps what you pass, so a policy in Python can still ask
-for the member itself.
+signature and fingerprint. Roles, actions, resource kinds, attributes
+(`ResourceAttribute(Field.STATUS)`) and the names of policies can be such
+members too; compare `decision.policy` with `==`, as with any text. The request
+keeps what you pass, so a policy in Python can still ask for the member itself.
 
 Every other subclass of `str` is its text as well, such as Django's
 `SafeString`: only the characters of a value count, whatever the class says of
@@ -99,7 +99,9 @@ but itself, so pass its `value`.
 **Up to 1.2** a condition finds a member different from its text, and a rule
 like the one above does not deny the object that holds one. Pass
 `document.status.value` there, or `str(document.status)` for `TextChoices`,
-which also takes the text.
+which also takes the text. On Python 3.11 and later, `ResourceAttribute` finds
+no attribute that a member of `class Field(str, Enum)` names, so pass its
+`value` as well.
 
 ### Nulls
 

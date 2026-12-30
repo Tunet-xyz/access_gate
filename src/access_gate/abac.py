@@ -22,6 +22,7 @@ from .types import (
     AuthorizationRequest,
     Decision,
     Effect,
+    _as_text,
     _freeze_value,
     _FrozenMapping,
     _plain_text,
@@ -532,7 +533,7 @@ class OperatorRegistry:
             raise ValueError(f"Operator {name!r} is already registered.")
         if not callable(evaluator):
             raise TypeError("Operator evaluators must be callable.")
-        self._operators[name] = evaluator
+        self._operators[_plain_text(name)] = evaluator
 
     def contains(self, name: str) -> bool:
         return name in {"exists", "not_exists"} or name in self._operators
@@ -693,6 +694,7 @@ class AttributeRef:
     def __post_init__(self) -> None:
         if not self.path or any(not part for part in self.path.split(".")):
             raise ValueError("Attribute paths must contain non-empty dot-separated segments.")
+        object.__setattr__(self, "path", _plain_text(self.path))
 
     @property
     def label(self) -> str:
@@ -779,15 +781,15 @@ class AttributeRef:
 
 
 def SubjectAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.SUBJECT, f"attributes.{path}")
+    return AttributeRef(AttributeSource.SUBJECT, f"attributes.{_as_text(path)}")
 
 
 def ResourceAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.RESOURCE, f"attributes.{path}")
+    return AttributeRef(AttributeSource.RESOURCE, f"attributes.{_as_text(path)}")
 
 
 def ActionAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.ACTION, f"attributes.{path}")
+    return AttributeRef(AttributeSource.ACTION, f"attributes.{_as_text(path)}")
 
 
 def ContextAttribute(path: str) -> AttributeRef:
@@ -845,6 +847,7 @@ class Comparison:
             raise ValueError(f"Operator {self.operator!r} requires a right operand.")
         if self.operator in {"exists", "not_exists"} and self.right is not None:
             raise ValueError(f"Operator {self.operator!r} does not accept a right operand.")
+        object.__setattr__(self, "operator", _plain_text(self.operator))
 
     def evaluate(
         self,

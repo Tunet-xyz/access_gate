@@ -410,6 +410,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and not with `is`. Resource filters take members too. The request keeps
   what the application passes. This is in 1.0, 1.1 and 1.2; pass `.value`
   there. See "Text enums" in `docs/abac.md`.
+- An attribute named by a member of `class Field(str, Enum)` is found. On
+  Python 3.11 and later such a member is `Field.STATUS` in an f-string, so
+  `ResourceAttribute(Field.STATUS)` read the attribute
+  `resource.attributes.Field.STATUS`, which no request has. An allow rule
+  then allowed nothing, and a deny rule that abstains when an attribute is
+  missing never denied. On Python 3.10 both worked, so a newer Python changed
+  what a policy means. `SubjectAttribute` and `ActionAttribute` had the same
+  fault; `TextChoices` and `StrEnum` were not affected. This is in 1.0, 1.1
+  and 1.2; pass `.value` there.
 - Numbers chosen to share one hash count against the limit of 100,000
   comparisons. In Python all multiples of `2**61 - 1` have the same hash, and
   a set compares each of them with all the others. A caller who could choose

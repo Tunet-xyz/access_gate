@@ -53,6 +53,7 @@ from access_gate import (
     session_challenge,
 )
 from access_gate.abac import (
+    ActionAttribute,
     AllOf,
     AnyOf,
     AttributeRef,
@@ -171,11 +172,25 @@ def condition_told(condition: Any, make: Callable[[str], str]) -> Any:
     if isinstance(condition, Not):
         return Not(condition_told(condition.condition, make))
     assert isinstance(condition, Comparison)
-    left, right = (
-        Literal(told(operand.value, make)) if isinstance(operand, Literal) else operand
-        for operand in (condition.left, condition.right)
-    )
-    return Comparison(left, condition.operator, right)  # type: ignore[arg-type]
+    left, right = (operand_told(each, make) for each in (condition.left, condition.right))
+    return Comparison(left, make(condition.operator), right)
+
+
+def operand_told(operand: Any, make: Callable[[str], str]) -> Any:
+    if isinstance(operand, Literal):
+        return Literal(told(operand.value, make))
+    if not isinstance(operand, AttributeRef):
+        return operand
+    if not operand.path.startswith("attributes."):
+        return AttributeRef(operand.source, make(operand.path))
+    refer = {
+        AttributeSource.SUBJECT: SubjectAttribute,
+        AttributeSource.RESOURCE: ResourceAttribute,
+        AttributeSource.ACTION: ActionAttribute,
+        AttributeSource.CONTEXT: ContextAttribute,
+    }[operand.source]
+    path = operand.path.removeprefix("attributes.")
+    return refer(make(path if refer is not ContextAttribute else operand.path))
 
 
 def policy_told(policy: Any, make: Callable[[str], str]) -> Any:
@@ -689,6 +704,83 @@ def test_a_test_case_is_named_by_the_text() -> None:
     assert case.label == "deny document.edit for u"
     assert PolicyCase.allow(Subject(Role.EDITOR), "x").label == "allow x for editor"
     assert type(PolicyCase.deny(Subject("u"), "x", name=Act.EDIT).label) is str
+
+
+class Field(str, enum.Enum):
+    STATUS = "status"
+    OWNER = "owner_id"
+    CITY = "address.city"
+
+
+@makers
+def test_an_attribute_can_be_named_by_a_member(make: Callable[[str], str]) -> None:
+    """In f-strings a member of ``(str, Enum)`` is ``"Field.STATUS"`` since Python 3.11."""
+
+    for refer, path in (
+        (SubjectAttribute, "subject.attributes.address.city"),
+        (ResourceAttribute, "resource.attributes.address.city"),
+        (ActionAttribute, "action.attributes.address.city"),
+        (ContextAttribute, "context.address.city"),
+    ):
+        reference = refer(make("address.city"))
+        assert reference == refer("address.city") and reference.label == path
+        assert set(kinds_of_text(reference)) == {str, AttributeSource}
+        assert reference.to_dict() == refer("address.city").to_dict()
+    reference = AttributeRef(AttributeSource.RESOURCE, make("attributes.status"))
+    assert reference.label == "resource.attributes.status"
+    for wrong in ("", ".", "a..b", "a."):
+        with pytest.raises(ValueError, match="non-empty dot-separated segments"):
+            ResourceAttribute(make(wrong))
+
+
+def test_a_deny_rule_about_an_attribute_that_is_named_by_a_member_denies() -> None:
+    """It looked for the attribute ``Field``, found none, and abstained."""
+
+    archived = AttributePolicy(
+        ResourceAttribute(Field.STATUS).equals(Status.ARCHIVED),
+        name="archived",
+        match_effect=Effect.DENY,
+        on_no_match=MissEffect.ABSTAIN,
+        on_indeterminate=MissEffect.ABSTAIN,
+    )
+    engine = AuthorizationEngine([archived, OwnerPolicy(owner_attribute=Field.OWNER)])
+
+    for status, allowed in ((Status.DRAFT, True), (Status.ARCHIVED, False), ("archived", False)):
+        for name in (Field.STATUS, "status"):
+            document = Resource("document", "1", {name: status, "owner_id": "7"})
+            assert engine.authorize(Subject("7"), Act.EDIT, document).allowed is allowed
+
+
+@makers
+def test_an_operator_can_be_named_by_a_member(make: Callable[[str], str]) -> None:
+    def below(left: str, right: str) -> bool:
+        return left.startswith(right)
+
+    registry = OperatorRegistry({make("below"): below})
+    comparison = Comparison(ResourceAttribute("path"), make("below"), Literal("/a"))
+    file = Resource("file", None, {"path": "/a/b"})
+
+    result = comparison.evaluate(AuthorizationRequest(Subject("u"), "x", file), registry)
+
+    assert result.state is ConditionState.MATCH
+    assert set(map(type, registry.names)) == {str}
+    assert set(kinds_of_text(comparison)) == {str, AttributeSource}
+
+
+@makers
+def test_a_filter_schema_can_be_written_with_members(make: Callable[[str], str]) -> None:
+    written = ResourceSchema(
+        make("document"),
+        {
+            make(name): ResourceField(make(column.column), column.type, column.nullable)
+            for name, column in ROWS.attributes.items()
+        },
+        identifier=ROWS.identifier,
+        absent=[make("legacy")],
+    )
+
+    assert written == replace(ROWS, absent=frozenset({"legacy"}))
+    assert set(kinds_of_text(written)) == {str, FieldType}
 
 
 class Hours:

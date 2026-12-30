@@ -134,7 +134,7 @@ _TEXT_TYPES: Final = frozenset({FieldType.STRING, FieldType.INTEGER_TEXT, FieldT
 def _name(value: object, what: str) -> str:
     if not isinstance(value, str) or not value or len(value) > _MAX_NAME:
         raise TypeError(f"{what} must be a non-empty string of at most {_MAX_NAME} characters.")
-    return value
+    return _plain_text(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +156,7 @@ class ResourceField:
     many: bool = False
 
     def __post_init__(self) -> None:
-        _name(self.column, "column")
+        object.__setattr__(self, "column", _name(self.column, "column"))
         if not isinstance(self.type, FieldType):
             raise TypeError("type must be a FieldType value.")
         if not isinstance(self.nullable, bool):
@@ -194,12 +194,13 @@ class ResourceSchema:
         ) -> None: ...
 
     def __post_init__(self) -> None:
-        _name(self.kind, "kind")
+        object.__setattr__(self, "kind", _name(self.kind, "kind"))
         if not isinstance(self.attributes, Mapping):
             raise TypeError("attributes must map attribute names to ResourceField values.")
-        attributes = dict(self.attributes)
-        for name, column in attributes.items():
-            _name(name, "attribute name")
+        attributes = {
+            _name(name, "attribute name"): column for name, column in self.attributes.items()
+        }
+        for column in attributes.values():
             if not isinstance(column, ResourceField):
                 raise TypeError("attributes must map attribute names to ResourceField values.")
         if self.identifier is not None:
@@ -211,9 +212,7 @@ class ResourceSchema:
                 )
         if isinstance(self.absent, str):
             raise TypeError("absent must be a collection of attribute names, not a string.")
-        absent = frozenset(self.absent)
-        for name in absent:
-            _name(name, "absent attribute name")
+        absent = frozenset(_name(name, "absent attribute name") for name in self.absent)
         if absent & attributes.keys():
             raise ValueError("An attribute cannot be both declared and absent.")
         object.__setattr__(self, "attributes", MappingProxyType(attributes))
