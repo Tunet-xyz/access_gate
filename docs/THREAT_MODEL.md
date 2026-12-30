@@ -114,9 +114,8 @@ a key-management or cryptography policy.
   nullability, a view that builds resources in another form, or a policy wrongly
   named in `resource_independent` makes a list show rows that `decide()` refuses,
   or hide rows it allows. So does a collation that takes other text for the same
-  where the adapters cannot know of it: on SQL Server or Oracle, and in a column
-  of PostgreSQL or SQLite whose model does not declare it. A list of related rows
-  has all of them: a share that is
+  on a database whose text the adapters do not compare by its characters, such as
+  SQL Server or Oracle. A list of related rows has all of them: a share that is
   only marked as deleted, or that has expired, counts until the schema says
   that it does not. A filter does not replace the decision for a resource that
   is acted on ([filtering lists by policy](filtering.md)).

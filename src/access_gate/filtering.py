@@ -560,6 +560,9 @@ def _object_id_text(stored: object) -> object:
 def _attribute_item(column_type: FieldType, stored: object) -> object:
     """The attribute value behind one stored value that is no null, or ``_NOTHING``."""
 
+    if isinstance(stored, Enum) and not isinstance(stored, str | int):
+        # An object holds the member, and policies compare its value.
+        stored = stored.value
     if isinstance(stored, int) and not isinstance(stored, bool):
         # A driver may have a class of its own for them, as MongoDB's has.
         stored = int(stored)

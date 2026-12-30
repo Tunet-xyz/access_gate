@@ -71,6 +71,8 @@ dev = [
   "prometheus-client>=0.19,<1",
   # For the ObjectId of access_gate.adapters.mongodb.
   "pymongo>=4.6",
+  # Its classes are SQLAlchemy's, for access_gate.adapters.sqlalchemy.
+  "sqlmodel>=0.0.24,<1; python_version >= '3.11'",
   "bandit>=1.7",
   "build>=1.2",
   "django-stubs>=4.2",

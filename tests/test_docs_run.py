@@ -863,7 +863,7 @@ def test_the_guide_to_filters_in_sqlalchemy() -> None:
     sa = pytest.importorskip("sqlalchemy")
     from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, relationship
 
-    _, _, shared, *_, query, others, resource, _ = read("docs/filtering.md")
+    _, _, shared, *_, query, others, resource, _, _ = read("docs/filtering.md")
 
     class Base(DeclarativeBase):
         pass
@@ -949,6 +949,57 @@ def test_the_guide_to_filters_in_sqlalchemy() -> None:
         rows = engine.resource_filter(ADA, "document:read", schema)
         found = session.scalars(page.filter_select(sa.select(Document), rows))
         assert [each.id for each in found] == [5]
+    database.dispose()
+
+
+def test_the_guide_to_filters_in_sqlmodel() -> None:
+    sa, sqlmodel = pytest.importorskip("sqlalchemy"), pytest.importorskip("sqlmodel")
+    from access_gate.adapters.sqlalchemy import columns_schema, filter_select, related
+
+    *_, models, _ = read("docs/filtering.md")
+    text = (ROOT / "docs/filtering.md").read_text(encoding="utf-8")
+    (rule,) = re.findall(r"A policy for it says `(.*)`", text)
+    published = AttributePolicy(
+        eval(rule, {"ResourceAttribute": ResourceAttribute}),  # noqa: S307
+        on_no_match=MissEffect.ABSTAIN,
+        name="published",
+    )
+    shared = AttributePolicy(
+        ResourceAttribute("readers").contains(SubjectAttribute("number")),
+        on_no_match=MissEffect.ABSTAIN,
+        name="shared",
+    )
+    engine = AuthorizationEngine([TenantBoundaryPolicy(), published, shared])
+    page = run(
+        models,
+        columns_schema=columns_schema,
+        filter_select=filter_select,
+        related=related,
+        engine=engine,
+    )
+    subject = person("7", tenant_id="acme", number="7")
+
+    database = sa.create_engine("sqlite://")
+    sqlmodel.SQLModel.metadata.create_all(database)
+    draft, public = page.Status
+    with sqlmodel.Session(database) as session:
+        for tenant, status, readers in (
+            ("acme", public, {}),
+            ("acme", draft, {7: False}),
+            ("acme", draft, {7: True, 8: False}),
+            ("globex", public, {7: False}),
+        ):
+            shares = [page.ReportReader(user_id=who, revoked=no) for who, no in readers.items()]
+            session.add(page.Report(tenant_id=tenant, owner_id=1, status=status, readers=shares))
+            session.flush()
+        assert [each.id for each in page.visible_reports(session, subject)] == [1, 2]
+        for report in session.exec(sqlmodel.select(page.Report)):
+            held = [one.user_id for one in report.readers if not one.revoked]
+            resource = page.REPORTS.resource({**report.model_dump(), "readers": held}, report.id)
+            decision = engine.authorize(subject, "report:read", resource)
+            assert decision.allowed is (report.id in {1, 2})
+        with pytest.raises(AuthorizationDenied):
+            page.visible_reports(session, person("7"))
     database.dispose()
 
 

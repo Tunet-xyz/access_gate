@@ -330,10 +330,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the values of many related rows (`"shared_with"`, `"groups__name"`), of those
   alone that a condition selects, or a PostgreSQL array. `model_resource()`
   reads the resource of one Django object. `filter_select()` refuses a statement
-  that the filter's columns say nothing about, such as one of an alias. Text is
-  compared by its characters, as the engine does, also where a collation takes
-  `ACME` for `acme`: by default in MySQL and MariaDB, and in a column of
-  PostgreSQL or SQLite that declares one. An index still finds the rows.
+  that the filter's columns say nothing about, such as one of an alias.
+  `columns_schema()` takes the classes of SQLModel as well, enumerations of
+  texts, which policies compare by the value of the member whatever the column
+  stores, and the types for UUIDs of FastAPI Users, Advanced Alchemy and
+  SQLAlchemy-Utils; any other type that converts values, or that holds another
+  kind of value in another database, raises `ValueError`. Text is compared by its
+  characters, as the engine does, also where a collation takes `ACME` for `acme`:
+  by default in MySQL and MariaDB, and in a column of PostgreSQL or SQLite that
+  has one, or is a `citext`, whether or not the model says so. An index still
+  finds the rows.
 - Search and retrieval for AI assistants. An assistant that answers from
   documents must not find what the person who asks may not read. The same filter
   goes into the search: `access_gate.adapters.qdrant` (`qdrant_filter`),

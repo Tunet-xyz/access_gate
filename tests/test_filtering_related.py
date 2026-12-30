@@ -1172,17 +1172,23 @@ ARRAYS = {name: ITEMS.c[name] for name in ("labels", "notes", "levels", "owners"
         # Without the length of the column, to which PostgreSQL would cut them.
         (
             R("labels").contains("abcdefgh"),
-            "[labels] AND items.labels && %(param_1)s::VARCHAR[] AND items.labels IS NOT NULL",
-            [["abcdefgh"]],
+            "[labels] AND items.labels && %(param_1)s::VARCHAR[] "
+            "AND <labels && %(param_2)s::TEXT[]> AND items.labels IS NOT NULL",
+            [["abcdefgh"]] * 2,
         ),
         (
             R("labels").subset_of(["b", "a"]),
-            "[labels] AND (items.labels <@ %(param_1)s::VARCHAR[]) AND items.labels IS NOT NULL",
-            [["a", "b"]],
+            "[labels] AND (items.labels <@ %(param_1)s::VARCHAR[]) "
+            "AND <labels <@ %(param_2)s::TEXT[]> AND items.labels IS NOT NULL",
+            [["a", "b"]] * 2,
         ),
         (R("labels").equals(None), "items.labels IS NULL", []),
         (R("labels").not_equals(None), "[labels] AND items.labels IS NOT NULL", []),
-        (R("notes").contains("a"), "[notes] AND items.notes && %(param_1)s::TEXT[]", [["a"]]),
+        (
+            R("notes").contains("a"),
+            "[notes] AND items.notes && %(param_1)s::TEXT[] AND <notes && %(param_2)s::TEXT[]>",
+            [["a"]] * 2,
+        ),
         (
             R("levels").contains(2**15 - 1),
             "[levels] AND items.levels && %(param_1)s::SMALLINT[]",
@@ -1209,6 +1215,11 @@ def test_arrays_in_sql(condition: Any, sql: str, values: list[object]) -> None:
         r"ELSE array_position(items.\1, NULL) IS NULL END"
     )
     expected = re.sub(r"\[(labels|notes|levels)\]", is_list, sql)
+    # And <labels && x> is: that is so by the characters of the texts, too.
+    confirms = (
+        r'CASE WHEN NOT (CAST(items.\1 AS TEXT[]) COLLATE "C" \2) THEN NULL ELSE 1 END IS NOT NULL'
+    )
+    expected = re.sub(r"<(labels|notes) (.*?)>", confirms, expected)
     # Where more parentheses than needed are depends on the version of SQLAlchemy.
     assert re.split(r"[()\s]+", str(compiled).strip("()")) == re.split(
         r"[()\s]+", expected.strip("()")

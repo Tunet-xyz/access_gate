@@ -56,7 +56,8 @@ New after 1.2:
 - **No forgotten route:** a test fails for a Django, Flask, FastAPI or
   Starlette route that no decision guards.
 - **Lists that match the policies:** the same policies become a condition for a
-  Django or SQLAlchemy query, over shared documents, groups and labels too.
+  Django, SQLAlchemy or SQLModel query, over shared documents, groups and labels
+  too.
 - **Writes decided on what they store:** whoever may change a document cannot
   move it to another tenant or give it to someone else by naming that in the
   request. The write is undone unless the policies allow what it makes of the
@@ -353,7 +354,7 @@ certainty (a custom policy, a custom operator, a comparison between two stored
 columns) raises `FilterNotSupported`; nothing is approximated. That includes
 text: to MySQL's default collation the tenants `acme` and `ACME` are one, and to
 the filter they are two. `access_gate.adapters.sqlalchemy` does the same for
-SQLAlchemy 2.
+SQLAlchemy 2 and SQLModel.
 
 A subject who has no access at all, such as one whose session has expired, is
 refused with the denial of the policy that says so, and not shown an empty

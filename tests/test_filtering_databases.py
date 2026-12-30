@@ -504,10 +504,8 @@ def test_a_sqlalchemy_schema_refuses_what_it_cannot_compare() -> None:
         sqlalchemy_adapter.columns_schema({"score": TABLE.c.score}, kind="doc")
     with pytest.raises(ValueError, match="UUID column"):
         sqlalchemy_adapter.columns_schema({"uid": TABLE.c.uid}, kind="doc")
-    with pytest.raises(ValueError, match="as_uuid=True"):
-        sqlalchemy_adapter.columns_schema(
-            {"raw": TABLE.c.raw_uid}, kind="doc", text=["raw"]
-        )
+    with pytest.raises(ValueError, match="UUID column"):
+        sqlalchemy_adapter.columns_schema({"raw": TABLE.c.raw_uid}, kind="doc")
     with pytest.raises(ValueError, match="not an integer or UUID"):
         sqlalchemy_adapter.columns_schema({"s1": TABLE.c.s1}, kind="doc", text=["s1"])
     by_name = sqlalchemy_adapter.columns_schema(
@@ -723,7 +721,8 @@ def test_translators_check_their_arguments() -> None:
     with pytest.raises(FilterNotSupported, match="unknown filter operator"):
         sqlalchemy_adapter.where_clause(replace(unknown, schema=SA_SCHEMA))
     # A schema that no adapter built does not know where its columns are.
-    by_hand = ResourceSchema("doc", {"i1": I1}, identifier=ResourceField("id", FieldType.STRING))
+    key = ResourceField("id", FieldType.INTEGER_TEXT)
+    by_hand = ResourceSchema("doc", {"i1": I1}, identifier=key)
     rows = ResourceFilter(by_hand, "read", FieldTest("i1", I1, "eq", 1, False))
     with pytest.raises(TypeError, match="columns are required"):
         sqlalchemy_adapter.where_clause(rows)
@@ -733,7 +732,12 @@ def test_translators_check_their_arguments() -> None:
         sqlalchemy_adapter.where_clause(rows, {"i2": TABLE.c.i2})
     with pytest.raises(ValueError, match="not the one in the schema"):
         sqlalchemy_adapter.where_clause(rows, {"i1": TABLE.c.i2})
-    by_id = replace(rows, predicate=FieldTest(None, by_hand.identifier, "eq", 1, False))  # type: ignore[arg-type]
+    # MySQL would find the number 1 for the text "1st".
+    for described in (replace(I1, type=FieldType.STRING), replace(I1, many=True)):
+        wrong = replace(rows, predicate=FieldTest("i1", described, "eq", "1st", False))
+        with pytest.raises(ValueError, match="not the one in the schema"):
+            sqlalchemy_adapter.where_clause(wrong, {"i1": TABLE.c.i1})
+    by_id = replace(rows, predicate=FieldTest(None, key, "eq", 1, False))
     with pytest.raises(ValueError, match="no column for '<resource.id>'"):
         sqlalchemy_adapter.where_clause(by_id, {"i1": TABLE.c.i1})
     clause = sqlalchemy_adapter.where_clause(by_id, {sqlalchemy_adapter.IDENTIFIER: TABLE.c.id})

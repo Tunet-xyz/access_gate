@@ -383,6 +383,9 @@ def list_documents(rows: VisibleDocuments, database: Database) -> list[int]:
     return list(database.scalars(filter_select(select(Document.id), rows)))
 ```
 
+The classes of [SQLModel](filtering.md#sqlmodel) and its `session.exec()` work the
+same.
+
 Take it as a parameter, of the handler or of another dependency. In a route's
 `dependencies=[...]` nothing receives the filter, and the handler answers with
 every row; the [route audit](route-audit.md) reports such a route as unguarded.

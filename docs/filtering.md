@@ -392,9 +392,6 @@ the attribute belongs to and the condition that relates the rows to it:
 MEMBERS = related(Document, members.c.user_id, members.c.project_id == Document.project_id)
 ```
 
-Only SQLAlchemy's own column types are accepted, PostgreSQL arrays of them
-included, and a `Uuid` column must keep `as_uuid=True`.
-
 `filter_select()` raises `ValueError` if the statement does not select from the
 table that a column is of. `select(aliased(Document))` is such a statement: the
 columns of `Document` say nothing about the rows of the alias, and a subquery
@@ -418,37 +415,105 @@ def as_resource(document):
     )
 ```
 
+### Which columns
+
+| The column | The attribute that policies compare |
+| --- | --- |
+| Text, integer, boolean | that `str`, `int` or `bool` |
+| `Uuid`, also with `as_uuid=False`, and a `TypeDecorator` that stores UUIDs, such as the `GUID` of FastAPI Users | `str(value)`: name it in `text` |
+| An enumeration of texts: `Mapped[Status]`, `Mapped[Literal["draft", "published"]]` | the member's value, `"draft"` |
+| A PostgreSQL array of texts, integers or UUIDs | a list |
+| A `TypeDecorator` that changes no value | as the type that it decorates |
+
+SQLAlchemy stores the *name* of an enumeration's member, `DRAFT`, unless the
+model gives it `values_callable`. Policies compare the value, `"draft"`, and the
+filter asks the database for what is stored. Give `resource()` the member that
+the object holds.
+
+Any other column raises `ValueError` when the schema is made, because the filter
+would compare what policies see with something else that is stored: a type that
+encrypts, or changes capitals, a time, a number with decimal places, or a type
+that holds another kind of value in another database (`with_variant()`). A
+decorator for UUIDs is tried out at that moment: it has to store each one the
+same way every time, as its digits or as bytes, to read it as it was, and to take
+nothing else.
+
+### SQLModel
+
+The classes and the `select()` of SQLModel are SQLAlchemy's with more to them, so
+they work as they are:
+
+```python
+from enum import Enum
+
+from sqlmodel import Field, Relationship, Session, SQLModel, col, select
+
+
+class Status(Enum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+
+
+class ReportReader(SQLModel, table=True):
+    report_id: int = Field(foreign_key="report.id", primary_key=True)
+    user_id: int = Field(primary_key=True)
+    revoked: bool = False
+
+
+class Report(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    tenant_id: str
+    owner_id: int
+    status: Status = Status.DRAFT
+    readers: list[ReportReader] = Relationship()
+
+
+REPORTS = columns_schema(
+    {
+        "tenant_id": Report.tenant_id,
+        "owner_id": Report.owner_id,
+        "status": Report.status,
+        "readers": related(
+            Report.readers, ReportReader.user_id, col(ReportReader.revoked).is_(False)
+        ),
+    },
+    kind="report",
+    text=["owner_id", "readers"],
+)
+
+
+def visible_reports(session: Session, subject):
+    rows = engine.enforce_filter(subject, "report:read", REPORTS)
+    return session.exec(filter_select(select(Report), rows)).all()
+```
+
+A policy for it says `ResourceAttribute("status").equals("published")`.
+
 ## Text and collations
 
 AccessGate compares text by its characters: `Acme` is not `acme`. A database may
 think otherwise. The default collations of MySQL and MariaDB leave out case and
 accents, and most of theirs the spaces at the end as well, so a plain
 `tenant_id = 'acme'` lists the rows of the tenant `ACME`, which `decide()`
-refuses.
+refuses. In PostgreSQL and SQLite a column can have such a collation, and in
+PostgreSQL it can be a `citext`.
 
-The adapters keep the two together. On MySQL and MariaDB, and on PostgreSQL and
-SQLite for a column that declares a collation (`db_collation` in Django,
-`String(collation=...)` in SQLAlchemy), the condition compares the characters as
-well:
+The adapters keep the two together. On these four databases the condition
+compares the characters as well, whether or not the model knows how its column
+compares. On MySQL it is:
 
 ```sql
-tenant_id = 'acme' AND hex(convert(tenant_id USING utf8mb4)) = '61636D65'
+tenant_id = 'acme' AND hex(convert(tenant_id USING utf8mb4)) IN ('61636D65')
 ```
 
 The first half finds the rows by an index, and the second keeps those that have
-this very text. On PostgreSQL and SQLite the second half names the binary
-collation, and for a column without a collation of its own it is not there:
-these two compare characters already.
+this very text. On PostgreSQL the second half is written so that the planner
+expects as many rows as without it.
 
-That leaves two cases to you:
-
-- A column of PostgreSQL or SQLite whose collation the model does not declare.
-  Declare it. A `citext` column is one too: make it a text column with a
-  collation that ignores case.
-- Another database. SQL Server ignores case unless a collation says otherwise,
-  and spaces at the end always. Oracle stores empty text as a null. Give columns
-  that policies compare a binary collation, or check the rows again with
-  `rows.matches()` or `authorize()` before you show them.
+Another database is up to you. SQL Server ignores case unless a collation says
+otherwise, and spaces at the end always. Oracle stores empty text as a null. Give
+columns that policies compare a binary collation, or check the rows again with
+`rows.matches()` or `authorize()` before you show them.
 
 The adapters are tested on SQLite, PostgreSQL 16, MariaDB 10.11, MySQL 8.0 and
 MySQL 9.7.
@@ -499,8 +564,11 @@ condition is needed.
 - **It answers for one subject, action and context.** Build it for each
   request. Do not cache it across subjects, or beyond a change of roles,
   attributes or policies.
-- **It does not know a collation that nobody tells it about.** See
+- **It compares text by its characters only in the databases it knows.** See
   [text and collations](#text-and-collations).
+- **It takes a UUID to be stored as Django or SQLAlchemy writes it.** SQLite and
+  MySQL have no type for one. What another program stored there in capitals is
+  the same UUID to your code, and can be another one to the filter.
 - **It sets no limit to a stored list, and `decide()` does.** An object with
   more than 10,000 related rows can be listed, but `model_resource()` and
   `resource()` raise `ValueError` for it. Share such a document with a group

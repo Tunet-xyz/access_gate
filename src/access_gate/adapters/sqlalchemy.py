@@ -21,15 +21,18 @@ rows of a ``select()`` that the resulting filter matches::
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping
+import uuid
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cache, cached_property
 from types import MappingProxyType
 from typing import Any, TypeVar, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, and_, false, not_, or_, true
-from sqlalchemy.dialects import postgresql
+from sqlalchemy import ColumnElement, Select, TypeDecorator, and_, false, not_, or_, true
+from sqlalchemy.dialects import mysql, postgresql
+from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import RelationshipProperty
 from sqlalchemy.sql.expression import FunctionElement
@@ -48,6 +51,7 @@ from ..filtering import (
     _fitting,
     _hexadecimal,
 )
+from ..types import Resource, _plain_text
 
 __all__ = [
     "IDENTIFIER",
@@ -71,26 +75,74 @@ IDENTIFIER = "<resource.id>"
 
 _Statement = TypeVar("_Statement", bound="Select[Any]")
 
-_STRING_TYPES = (
-    sqlalchemy.String,
-    sqlalchemy.Text,
-    sqlalchemy.Unicode,
-    sqlalchemy.UnicodeText,
-    sqlalchemy.VARCHAR,
-    sqlalchemy.NVARCHAR,
-    sqlalchemy.TEXT,
-)
-_INTEGER_TYPES = (
-    sqlalchemy.Integer,
-    sqlalchemy.BigInteger,
-    sqlalchemy.SmallInteger,
-    sqlalchemy.INTEGER,
-    sqlalchemy.BIGINT,
-    sqlalchemy.SMALLINT,
-)
-_BOOLEAN_TYPES = (sqlalchemy.Boolean, sqlalchemy.BOOLEAN)
-_UUID_TYPES = (sqlalchemy.Uuid, sqlalchemy.UUID)
+# Exact classes only: a subclass may store or return another form of the value.
+_KINDS: Mapping[type, FieldType] = {
+    **dict.fromkeys(
+        (
+            sqlalchemy.String,
+            sqlalchemy.Text,
+            sqlalchemy.Unicode,
+            sqlalchemy.UnicodeText,
+            sqlalchemy.VARCHAR,
+            sqlalchemy.NVARCHAR,
+            sqlalchemy.TEXT,
+            postgresql.CITEXT,
+            mysql.VARCHAR,
+            mysql.NVARCHAR,
+            mysql.TINYTEXT,
+            mysql.TEXT,
+            mysql.MEDIUMTEXT,
+            mysql.LONGTEXT,
+        ),
+        FieldType.STRING,
+    ),
+    **dict.fromkeys(
+        (
+            sqlalchemy.Integer,
+            sqlalchemy.BigInteger,
+            sqlalchemy.SmallInteger,
+            sqlalchemy.INTEGER,
+            sqlalchemy.BIGINT,
+            sqlalchemy.SMALLINT,
+            mysql.TINYINT,
+            mysql.SMALLINT,
+            mysql.MEDIUMINT,
+            mysql.INTEGER,
+            mysql.BIGINT,
+        ),
+        FieldType.INTEGER,
+    ),
+    sqlalchemy.Boolean: FieldType.BOOLEAN,
+    sqlalchemy.BOOLEAN: FieldType.BOOLEAN,
+}
+_TEXT = sqlalchemy.Text()
+_ENUM_TYPES = (sqlalchemy.Enum, postgresql.ENUM, mysql.ENUM)
 _ARRAY_TYPES = (sqlalchemy.ARRAY, postgresql.ARRAY)
+# Where a decorator of a type can change a value, or what is compared with it.
+_CONVERSIONS = (
+    "process_bind_param",
+    "process_literal_param",
+    "process_result_value",
+    "bind_processor",
+    "literal_processor",
+    "result_processor",
+    "bind_expression",
+    "column_expression",
+    "coerce_compared_value",
+    "comparator_factory",
+)
+# What a decorator can store a UUID in. Each bit is set in one of the samples and
+# not in another.
+_STORES_OF_UUIDS = (
+    sqlalchemy.Uuid,
+    sqlalchemy.String,
+    sqlalchemy.LargeBinary,
+    sqlalchemy.BINARY,
+    sqlalchemy.VARBINARY,
+)
+_UUIDS = tuple(uuid.UUID(sign * 32) for sign in "0f") + (
+    uuid.UUID("01234567-89ab-cdef-fedc-ba9876543210"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +155,41 @@ class ColumnsSchema(ResourceSchema):
     def __post_init__(self) -> None:
         ResourceSchema.__post_init__(self)
         object.__setattr__(self, "_prepared", _prepare(self.columns))
+
+    def resource(self, stored: Mapping[str, object], identifier: object = None) -> Resource:
+        """The resource that a row with these stored values is to the policies.
+
+        As :meth:`ResourceSchema.resource`. For an enumeration, give the member
+        that the object holds: its value is what policies compare. The name
+        that the column stores raises ``ValueError``.
+        """
+
+        texts = {name for name, column in self._prepared.items() if column.uuids is str}
+        if texts and isinstance(stored, Mapping):
+            # The object has the text of a UUID, which the column stores as one.
+            stored = {
+                name: _of_text(value) if name in texts else value for name, value in stored.items()
+            }
+            identifier = _of_text(identifier) if IDENTIFIER in texts else identifier
+        resource = ResourceSchema.resource(self, stored, identifier)
+        for name in self.attributes:
+            column, held = self._prepared[name], resource.attributes[name]
+            if column.members is None or held is None:
+                continue
+            if not column.members.keys() >= set(cast(Any, held) if column.many else (held,)):
+                raise ValueError(f"The value of {name!r} is not one of its enumeration's.")
+        return resource
+
+
+def _of_text(value: Any) -> Any:
+    """The UUID that a text is, or those that a list of texts are. Anything else stays."""
+
+    if isinstance(value, str):
+        with suppress(ValueError):
+            return uuid.UUID(value)
+    elif isinstance(value, Iterable) and not isinstance(value, bytes | Mapping):
+        return map(_of_text, value)
+    return value
 
 
 def _tables(selectable: Any) -> Iterator[Any]:
@@ -220,52 +307,6 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
     )
 
 
-def _column(name: str, column: Any, *, text: bool) -> ResourceField:
-    key, many = getattr(column, "key", None), False
-    if isinstance(column, RelatedValues):
-        # A row that is not there has nothing: a null, or no values in a list.
-        many, nullable, column = column.many, not column.many, column.column
-    else:
-        nullable = getattr(column, "nullable", True) is not False
-    column_type = getattr(column, "type", None)
-    if column_type is None or not isinstance(key, str):
-        raise TypeError(f"{name!r} is not a SQLAlchemy column or related(...).")
-    if not _tables_of(column):
-        raise ValueError(
-            f"{name!r} is not a column of a table. Give a value of another table as related(...)."
-        )
-    kind = type(column_type)
-    if kind in _ARRAY_TYPES:
-        if many or (column_type.dimensions or 1) != 1:
-            raise ValueError(
-                f"{name!r} is a list of lists, which a resource filter cannot compare."
-            )
-        many, column_type = True, column_type.item_type
-        kind = type(column_type)
-    if kind in _INTEGER_TYPES:
-        return ResourceField(
-            key, FieldType.INTEGER_TEXT if text else FieldType.INTEGER, nullable, many
-        )
-    if kind in _UUID_TYPES:
-        if not text or not getattr(column_type, "as_uuid", True):
-            raise ValueError(
-                f"{name!r} is a UUID column: name it in text=, keep as_uuid=True, and give "
-                "resources str(value)."
-            )
-        return ResourceField(key, FieldType.UUID_TEXT, nullable, many)
-    if text:
-        raise ValueError(f"{name!r} is not an integer or UUID column.")
-    if kind in _STRING_TYPES:
-        return ResourceField(key, FieldType.STRING, nullable, many)
-    if kind in _BOOLEAN_TYPES:
-        return ResourceField(key, FieldType.BOOLEAN, nullable, many)
-    raise ValueError(
-        f"{name!r} is a {kind.__name__} column, which a resource filter cannot compare. "
-        "Supported: integer, string, boolean and UUID columns of SQLAlchemy's own types, "
-        "and arrays of them."
-    )
-
-
 def columns_schema(
     columns: Mapping[str, Any],
     *,
@@ -294,13 +335,145 @@ def columns_schema(
     unknown = as_text - columns.keys()
     if unknown:
         raise ValueError(f"text names attributes that are not declared: {sorted(unknown)}")
-    fields = {name: _column(name, column, text=name in as_text) for name, column in columns.items()}
-    identity, given = None, dict(columns)
+    given = dict(columns)
     if identifier is not None:
-        is_string = type(getattr(identifier, "type", None)) in _STRING_TYPES
-        identity = _column("identifier", identifier, text=not is_string)
         given[IDENTIFIER] = identifier
+    prepared, identity = _prepare(given), None
+    if identifier is not None:
+        column = prepared[IDENTIFIER]
+        identity = column.field(text=column.kind is not FieldType.STRING)
+    fields = {name: prepared[name].field(text=name in as_text) for name in columns}
     return ColumnsSchema(kind, fields, identity, frozenset(absent), MappingProxyType(given))
+
+
+@cache
+def _databases() -> tuple[Any, ...]:
+    """The databases that a filter is written for, PostgreSQL first, and any other."""
+
+    from sqlalchemy.dialects.mysql.base import MySQLDialect
+    from sqlalchemy.dialects.mysql.mariadb import MariaDBDialect
+    from sqlalchemy.dialects.postgresql.base import PGDialect
+    from sqlalchemy.dialects.sqlite.base import SQLiteDialect
+
+    dialects: tuple[Any, ...] = (
+        PGDialect,
+        MySQLDialect,
+        MariaDBDialect,
+        SQLiteDialect,
+        DefaultDialect,
+    )
+    return tuple(dialect() for dialect in dialects)
+
+
+def _type_in(column_type: Any, database: Any) -> Any:
+    """What a column is there, without the decorators that only choose its type."""
+
+    while True:
+        variant, own = column_type._variant_mapping.get(database.name), type(column_type)
+        if variant is not None:
+            column_type = variant
+        elif isinstance(column_type, TypeDecorator) and all(
+            getattr(own, name) is getattr(TypeDecorator, name) for name in _CONVERSIONS
+        ):
+            column_type = column_type.load_dialect_impl(database)
+        else:
+            return column_type
+
+
+def _types(column_type: Any) -> tuple[tuple[Any, Any], ...]:
+    """What a column is in each of ``_databases()``, or the one type that it has everywhere."""
+
+    if not column_type._variant_mapping and not isinstance(column_type, TypeDecorator):
+        return ((column_type, _databases()[0]),)
+    return tuple((_type_in(column_type, database), database) for database in _databases())
+
+
+def _keeps_uuids(decorator: Any, database: Any, form: type) -> bool:
+    """Whether a decorator is one for UUIDs, which objects have in this form.
+
+    A filter finds a UUID by what the decorator writes for it. That has to be the
+    same each time, which it is not for one that encrypts with a random start,
+    and it has to be read as the UUID that it was. What else there is in such a
+    column counts too, so that the type may not be one for any value or text.
+    """
+
+    there = decorator.dialect_impl(database)
+    stores = there
+    while isinstance(stores, TypeDecorator):
+        stores = stores.impl_instance
+    value: Any = sqlalchemy.literal_column("1")
+    # What SQL makes of a value cannot be seen here.
+    if not isinstance(stores, _STORES_OF_UUIDS) or any(
+        make(value) is not None for make in (there.bind_expression, there.column_expression)
+    ):
+        return False
+    is_native = isinstance(stores, sqlalchemy.Uuid)
+    write = there.bind_processor(database) or (lambda given: given)
+    read = there.result_processor(database, None) or (lambda stored: stored)
+
+    def is_kept(one: uuid.UUID) -> bool:
+        given = form(str(one))
+        stored = write(given)
+        if stored != write(given):
+            return False
+        # A collation can take small letters and capitals for the same. That is
+        # right in the digits of a UUID. Any other text is an error here.
+        held = stored if isinstance(stored, bytes) else uuid.UUID(str(stored))
+        # A driver gives a UUID of the database back as one, or as its text.
+        for found in (held, str(held)) if is_native else (stored,):
+            with suppress(Exception):
+                back = read(found)
+                return isinstance(back, form) and str(back) == str(one)
+        return False
+
+    with suppress(Exception):
+        if not all(map(is_kept, _UUIDS)):
+            return False
+        with suppress(Exception):
+            return is_native or read(write("access_gate")) != "access_gate"
+        return True
+    return False
+
+
+def _stored_as(column_type: Any, database: Any) -> tuple[FieldType, type | None] | None:
+    """What a type stores in a database, and what objects have of a UUID: it, or its text."""
+
+    own = type(column_type)
+    if isinstance(column_type, sqlalchemy.Uuid) and own.__module__.startswith("sqlalchemy."):
+        # Also of the classes that a dialect has for it.
+        return FieldType.UUID_TEXT, uuid.UUID if column_type.as_uuid else str
+    if own in _KINDS:
+        return _KINDS[own], None
+    if isinstance(column_type, TypeDecorator):
+        for form in (uuid.UUID, str):
+            if _keeps_uuids(column_type, database, form):
+                return FieldType.UUID_TEXT, form
+    return None
+
+
+def _members(name: str, column_type: Any) -> dict[str, str]:
+    """The value of each member of an enumeration, and the text that is stored for it."""
+
+    plain, members = DefaultDialect(), {}
+    read = column_type.result_processor(plain, None)
+    write = column_type.bind_processor(plain)
+    for stored in column_type.enums:
+        member = read(stored)
+        value = member if isinstance(member, str) else getattr(member, "value", None)
+        if not isinstance(value, str):
+            raise ValueError(
+                f"{name!r} is an enumeration with a member that is no text, {member!r}, "
+                "which a resource filter cannot compare."
+            )
+        # An alias has another name, and SQLAlchemy mixes up a name with the
+        # value of another member.
+        if {write(member), write(stored)} != {stored}:
+            raise ValueError(
+                f"{name!r} is an enumeration in which {stored!r} is not read as it is stored: "
+                "a member has two names, or the name of another as its value."
+            )
+        members[_plain_text(value)] = stored
+    return members
 
 
 def _bits(column_type: Any) -> int:
@@ -315,9 +488,105 @@ def _bits(column_type: Any) -> int:
 class _Prepared:
     """One column of a schema, with what is the same in every filter."""
 
-    def __init__(self, given: Any) -> None:
-        self.given = given
-        self.column = given.column if isinstance(given, RelatedValues) else given
+    kind: FieldType
+    members: Mapping[str, str] | None = None
+    uuids: type | None = None
+
+    def __init__(self, name: str, given: Any) -> None:
+        self.name, self.given = name, given
+        related = isinstance(given, RelatedValues)
+        self.many = related and given.many
+        self.column = given.column if related else given
+        column_type = getattr(self.column, "type", None)
+        if column_type is None or not isinstance(getattr(given, "key", None), str):
+            raise TypeError(f"{name!r} is not a SQLAlchemy column or related(...).")
+        types = _types(column_type)
+        if type(types[0][0]) in _ARRAY_TYPES:
+            # Only PostgreSQL has them. What the column is elsewhere does not
+            # count: a test of it is an error there.
+            array = types[0][0]
+            if self.many or (array.dimensions or 1) != 1:
+                raise ValueError(
+                    f"{name!r} is a list of lists, which a resource filter cannot compare."
+                )
+            self.column = sqlalchemy.type_coerce(self.column, array)
+            self.many, types = True, _types(array.item_type)[:1]
+        # The type of the values: of one there is, or of all in an array.
+        self.type = types[0][0]
+        self.bits = min(_bits(one) for one, _ in types)
+        self._look_at(types, column_type)
+
+    def _look_at(self, types: tuple[tuple[Any, Any], ...], column_type: Any) -> None:
+        """Refuse what a filter cannot compare in every database alike."""
+
+        name, own = self.name, {type(one) for one, _ in types}
+        is_array = isinstance(self.column.type, _ARRAY_TYPES)
+        if own <= {*_ENUM_TYPES} and not is_array:
+            self.kind, self.members = FieldType.STRING, _members(name, self.type)
+            if any(_members(name, one) != self.members for one, _ in types[1:]):
+                raise ValueError(f"{name!r} is another enumeration in another database.")
+            return
+        found = set()
+        for one, database in types:
+            stored = _stored_as(one, database)
+            if stored is None:
+                raise ValueError(
+                    f"{name!r} is a {type(one).__name__} column, which a resource filter cannot "
+                    "compare. Supported: integer, string, boolean and UUID columns of "
+                    "SQLAlchemy's own types and arrays of them, enumerations of texts, and a "
+                    "TypeDecorator that changes no value or that stores UUIDs."
+                )
+            found.add(stored)
+        if len(found) > 1:
+            several = " and ".join(sorted(one.__name__ for one in own))
+            raise ValueError(
+                f"{name!r} stores other values in another database: it is a {several} column."
+            )
+        ((self.kind, self.uuids),) = found
+        if self.uuids is not None and not is_array:
+            # Compared by the database alone, whatever a decorator would make of
+            # that, with values that the type of the column writes.
+            self.type = column_type
+            self.column = sqlalchemy.type_coerce(self.column, sqlalchemy.types.NullType())
+
+    def field(self, *, text: bool) -> ResourceField:
+        """What a schema says of the column."""
+
+        name, kind = self.name, self.kind
+        if not _tables_of(self.column):
+            raise ValueError(
+                f"{name!r} is not a column of a table. Give a value of another table as "
+                "related(...)."
+            )
+        if kind is FieldType.INTEGER and text:
+            kind = FieldType.INTEGER_TEXT
+        elif text and kind is not FieldType.UUID_TEXT:
+            raise ValueError(f"{name!r} is not an integer or UUID column.")
+        elif not text and kind is FieldType.UUID_TEXT:
+            raise ValueError(
+                f"{name!r} is a UUID column: name it in text=, and give resources str(value)."
+            )
+        if isinstance(self.given, RelatedValues):
+            # A row that is not there has nothing: a null, or no values in a list.
+            nullable = not self.given.many
+        else:
+            nullable = getattr(self.given, "nullable", True) is not False
+        return ResourceField(self.given.key, kind, nullable, self.many)
+
+    def written(self, values: Iterable[Any]) -> list[Any]:
+        """The values as the type of the column takes them: a UUID, or its text."""
+
+        return [str(one) for one in values] if self.uuids is str else [*values]
+
+    def holds(self, described: ResourceField) -> bool:
+        """Whether the column is one that a schema describes like this."""
+
+        as_text = {FieldType.INTEGER: FieldType.INTEGER_TEXT}.get(self.kind)
+        return (
+            described.column == self.given.key
+            and described.type in {self.kind, as_text}
+            and described.many is self.many
+        )
 
     @cached_property
     def tables(self) -> frozenset[Any]:
@@ -327,43 +596,36 @@ class _Prepared:
             return self.given.parent
         return frozenset(_tables_of(self.given))
 
-    @cached_property
-    def characters(self) -> tuple[Any, ...]:
-        """The characters of a text, in the order of ``_DIALECTS``.
-
-        A collation takes other texts for the same: the default ones of MySQL
-        and of MariaDB "ACME" for "acme", and most of theirs "acme " as well.
-        Each of these expressions is the same for no other text. PostgreSQL and
-        SQLite need theirs only for a column that declares a collation.
-        """
-
-        utf8 = sqlalchemy.func.convert(
-            self.column.op("USING")(sqlalchemy.literal_column("utf8mb4"))
-        )
-        declared = () if self.column.type.collation is None else ("C", "BINARY")
-        return (
-            sqlalchemy.func.hex(utf8),
-            *(sqlalchemy.collate(self.column, binary) for binary in declared),
-        )
-
 
 def _prepare(columns: Mapping[str, Any]) -> dict[str, _Prepared]:
-    return {name: _Prepared(column) for name, column in columns.items()}
+    return {
+        name: _Prepared("identifier" if name == IDENTIFIER else name, column)
+        for name, column in columns.items()
+    }
 
 
-class _ByDialect(FunctionElement[bool]):
-    """One condition in the form that each database needs.
+class _ByCharacters(FunctionElement[bool]):
+    """A comparison of texts that holds by their characters as well.
 
-    First comes the form for all databases that have none of their own, and then
-    one for each of ``_DIALECTS``.
+    A collation takes other texts for the same: the default ones of MySQL and
+    of MariaDB "ACME" for "acme", and most of theirs "acme " as well. A column
+    of PostgreSQL or SQLite can have one too, or be a citext, and its type need
+    not say so. So an index finds the rows by the ordinary comparison, and of
+    those only the ones with these very characters count.
+
+    How to compare characters depends on the database. That is written with the
+    statement, once for all the requests that differ only in their values, and
+    takes what this has: the ordinary comparison, the column, the texts, and the
+    texts in hexadecimal digits.
     """
 
-    name = "access_gate_by_dialect"
+    name = "access_gate_by_characters"
     type = sqlalchemy.Boolean()
     inherit_cache = True
+    is_negated = False
 
     def __invert__(self) -> Any:
-        return _ByDialect(*(not_(form) for form in self.clauses))
+        return _NotByCharacters(*self.clauses)
 
     def self_group(self, against: Any = None) -> Any:
         # It has its parentheses. As for any function that returns a truth
@@ -372,49 +634,103 @@ class _ByDialect(FunctionElement[bool]):
         return self
 
 
-_DIALECTS = (("mysql", "mariadb"), ("postgresql",), ("sqlite",))
+class _NotByCharacters(_ByCharacters):
+    """One that does not. SQLAlchemy keeps the statements of each class apart."""
+
+    inherit_cache = True
+    is_negated = True
+
+    def __invert__(self) -> Any:
+        return _ByCharacters(*self.clauses)
 
 
-def _form(number: int) -> Callable[..., str]:
+def _in_mysql(ordinary: Any, column: Any, texts: Any, digits: Any) -> Any:
+    utf8 = sqlalchemy.func.convert(column.op("USING")(sqlalchemy.literal_column("utf8mb4")))
+    return and_(ordinary, sqlalchemy.func.hex(utf8).in_(digits))
+
+
+def _in_postgresql(ordinary: Any, column: Any, texts: Any, digits: Any) -> Any:
+    if isinstance(texts.type, postgresql.ARRAY):
+        # PostgreSQL knows a collation of an array of texts, SQLAlchemy only of a text.
+        held = sqlalchemy.type_coerce(sqlalchemy.cast(column, texts.type), _TEXT)
+        typed = sqlalchemy.type_coerce(sqlalchemy.collate(held, "C"), texts.type)
+        exact: Any = typed.operate(ordinary.operator, texts)
+    else:
+        exact = sqlalchemy.collate(sqlalchemy.cast(column, _TEXT), "C").in_(texts)
+    # It holds for nearly all the rows that the ordinary comparison finds. The
+    # planner takes a condition that is written like this to do so, and any
+    # other to find a small part of them, which would spoil the plan. As for the
+    # ordinary comparison, a null makes it neither true nor false.
+    confirms = sqlalchemy.case(
+        (not_(exact), sqlalchemy.null()), else_=sqlalchemy.literal_column("1")
+    )
+    return and_(ordinary, confirms.is_not(None))
+
+
+def _in_sqlite(ordinary: Any, column: Any, texts: Any, digits: Any) -> Any:
+    text = sqlalchemy.type_coerce(column, _TEXT)
+    return and_(ordinary, sqlalchemy.collate(text, "BINARY").in_(texts))
+
+
+def _written(form: Callable[..., Any]) -> Callable[..., str]:
     def compiled(element: Any, compiler: Any, **options: Any) -> str:
-        forms = element.clauses.clauses
-        return f"({compiler.process(forms[number if number < len(forms) else 0], **options)})"
+        condition = form(*element.clauses)
+        if element.is_negated:
+            condition = not_(condition)
+        return f"({compiler.process(condition, **options)})"
 
     return compiled
 
 
-compiles(_ByDialect)(_form(0))
-for _number, _names in enumerate(_DIALECTS, start=1):
-    compiles(_ByDialect, *_names)(_form(_number))
+compiles(_ByCharacters)(_written(lambda ordinary, *_: ordinary))
+compiles(_ByCharacters, "mysql", "mariadb")(_written(_in_mysql))
+compiles(_ByCharacters, "postgresql")(_written(_in_postgresql))
+compiles(_ByCharacters, "sqlite")(_written(_in_sqlite))
+
+
+def _bound(values: Collection[Any], kind: Any) -> Any:
+    return sqlalchemy.bindparam(None, [*values], type_=kind, unique=True, expanding=True)
 
 
 def _is_one_of(prepared: _Prepared, values: tuple[Any, ...]) -> Any:
-    """Whether a text is one of these values, by the characters that it has.
+    """Whether a UUID is one of these, or a text by the characters that it has."""
 
-    An index finds the texts, and of those only the ones with these very
-    characters count.
-    """
-
-    def among(text: Any, values: tuple[Any, ...]) -> Any:
-        return text == values[0] if len(values) == 1 else text.in_(values)
-
-    ordinary = among(prepared.column, values)
-    in_mysql, *declared = prepared.characters
-    return _ByDialect(
-        ordinary,
-        and_(ordinary, among(in_mysql, tuple(map(_hexadecimal, values)))),
-        *(and_(ordinary, among(text, values)) for text in declared),
-    )
+    column = prepared.column
+    if prepared.kind is FieldType.UUID_TEXT:
+        written = prepared.written(values)
+        if len(written) == 1:
+            return column == sqlalchemy.literal(written[0], prepared.type)
+        return column.in_(_bound(written, prepared.type))
+    if prepared.members is not None:
+        # Before 2.0.10 SQLAlchemy sent them as text, which PostgreSQL does not
+        # compare with an enumeration.
+        ordinary = column.in_(_bound(values, column.type))
+    else:
+        ordinary = column == values[0] if len(values) == 1 else column.in_(values)
+    digits = _bound([_hexadecimal(value) for value in values], _TEXT)
+    return _ByCharacters(ordinary, column, _bound(values, _TEXT), digits)
 
 
 def _compare(operator: str, prepared: _Prepared, value: Any) -> Any:
     """Whether a stored value that is no null passes the test."""
 
     column = prepared.column
-    if isinstance(column.type, sqlalchemy.String) and operator in {"eq", "ne", "in", "not_in"}:
-        found = _is_one_of(prepared, (value,) if operator in {"eq", "ne"} else tuple(value))
-        return found if operator in {"eq", "in"} else not_(found)
-    if _bits(column.type) < 64:
+    if operator in {"eq", "ne", "in", "not_in"} and prepared.kind in {
+        FieldType.STRING,
+        FieldType.UUID_TEXT,
+    }:
+        is_wanted = operator in {"eq", "in"}
+        values = (value,) if operator in {"eq", "ne"} else tuple(value)
+        if prepared.members is None:
+            found = _is_one_of(prepared, values)
+            return found if is_wanted else not_(found)
+        # All that can be there is known. A text that is none of it, which no
+        # object can be read from, passes no test.
+        members = prepared.members.items()
+        return _is_one_of(
+            prepared, tuple(text for one, text in members if (one in values) is is_wanted)
+        )
+    if prepared.bits < 64:
         # A value takes the type of its column, and PostgreSQL refuses one that
         # is too large for it. This changes the type of the value alone.
         column = sqlalchemy.type_coerce(column, sqlalchemy.BigInteger)
@@ -437,8 +753,8 @@ def _compare(operator: str, prepared: _Prepared, value: Any) -> Any:
     raise FilterNotSupported(f"unknown filter operator {operator!r}.")
 
 
-def _array_test(test: FieldTest, column: Any) -> ColumnElement[bool]:
-    item, operator = column.type.item_type, test.operator
+def _array_test(test: FieldTest, prepared: _Prepared) -> ColumnElement[bool]:
+    column, item, operator = prepared.column, prepared.type, test.operator
     # PostgreSQL lets an array hold nulls, and arrays. Neither is in a list that
     # the schema describes, so no test is true of a row with one.
     is_list = sqlalchemy.case(
@@ -449,35 +765,40 @@ def _array_test(test: FieldTest, column: Any) -> ColumnElement[bool]:
         return is_list
     if operator not in _OF_LISTS:
         raise FilterNotSupported(f"unknown filter operator {operator!r} for a list.")
-    values, arrays = _fitting(test.value, _bits(item)), [column]
-    if isinstance(item, sqlalchemy.String):
-        if item.collation is not None:
-            # As in _is_one_of(): by the characters too. PostgreSQL knows that
-            # of an array of texts, and SQLAlchemy only of a text.
-            arrays.append(sqlalchemy.collate(sqlalchemy.type_coerce(column, item), "C"))
-        # The values get the type of the array, and with its length PostgreSQL
-        # would cut what is longer, and then find it.
-        item = type(item)()
-    typed = [sqlalchemy.type_coerce(array, postgresql.ARRAY(item)) for array in arrays]
-    if operator in {"overlaps", "disjoint"}:
-        found = and_(*(array.overlap(values) for array in typed))
-    else:
-        found = and_(*(array.contained_by(values) for array in typed))
+    values = prepared.written(_fitting(test.value, prepared.bits))
+    is_text = prepared.kind is FieldType.STRING
+    # The values get the type of the array, and with its length PostgreSQL would
+    # cut what is longer, and then find it.
+    typed = sqlalchemy.type_coerce(column, postgresql.ARRAY(type(item)() if is_text else item))
+    found: Any = (
+        typed.overlap(values)
+        if operator in {"overlaps", "disjoint"}
+        else typed.contained_by(values)
+    )
+    if is_text:
+        texts = sqlalchemy.literal(values, postgresql.ARRAY(_TEXT))
+        found = _ByCharacters(found, column, texts, sqlalchemy.null())
     return and_(is_list, not_(found) if operator in {"disjoint", "beyond"} else found)
 
 
 def _related_test(test: FieldTest, prepared: _Prepared) -> ColumnElement[bool]:
     operator, rows = test.operator, cast(RelatedValues, prepared.given)
-    not_null = rows.column.is_not(None)
+    not_null = prepared.column.is_not(None)
     if rows.many and operator in {"any", "none"}:
         # Even of no rows there is a list, which is no null.
         return and_(rows.guard, true() if operator == "any" else false())
+    if test.field.many and not rows.many and operator != "none":
+        # The list is one that the related row has in an array.
+        found = rows.exists(and_(not_null, _array_test(test, prepared)))
+        if test.matches_null:
+            found = or_(found, not_(rows.exists(not_null)))
+        return and_(rows.guard, found)
     if operator in {"any", "none"}:
         found = rows.exists(not_null)
     elif operator in {"overlaps", "disjoint"}:
         found = rows.exists(_compare("in", prepared, test.value))
     elif operator in {"within", "beyond"}:
-        found = rows.exists(and_(not_null, _compare("not_in", prepared, test.value)))
+        found = rows.exists(and_(not_null, not_(_compare("in", prepared, test.value))))
     else:
         found = rows.exists(_compare(operator, prepared, test.value))
         if test.matches_null:
@@ -494,7 +815,7 @@ def _test(test: FieldTest, prepared: _Prepared) -> ColumnElement[bool]:
     if test.operator == "none":
         return cast("ColumnElement[bool]", column.is_(None))
     if test.field.many:
-        base = _array_test(test, column)
+        base = _array_test(test, prepared)
     elif test.operator == "any":
         return cast("ColumnElement[bool]", column.is_not(None))
     else:
@@ -515,7 +836,7 @@ def _clause(predicate: Predicate, columns: Mapping[str, _Prepared]) -> ColumnEle
         if key not in columns:
             raise ValueError(f"There is no column for {key!r}.")
         prepared = columns[key]
-        if getattr(prepared.given, "key", None) != predicate.field.column:
+        if not prepared.holds(predicate.field):
             raise ValueError(f"The column given for {key!r} is not the one in the schema.")
         return _test(predicate, prepared)
     parts = [_clause(part, columns) for part in predicate.parts]
