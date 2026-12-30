@@ -27,20 +27,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     around what stores an object. It reads both states from the database, in a
     transaction and with the row locked, and undoes everything that the block
     stored unless both are allowed. Without an object it decides each one that
-    the block creates. One of the model that nobody decided is not kept, nor is
-    a new one of a subclass that takes over the row of a stored one.
+    the block creates, and with `deletes=True` the block may delete the one that
+    it names. An object of the model that nobody decided is not kept, nor is a
+    new one of a subclass that takes over the row of a stored one.
   - `write_action("document:update")` in the `access_gate_actions` of a Django
-    REST Framework view does that with its handler. Neither the handler nor the
-    serializer changes.
+    REST Framework view does that with its handler, and
+    `write_action("document:delete", deletes=True)` for one that deletes. Neither
+    the handler nor the serializer changes.
   - `require_write(action, schema)` of the FastAPI and Flask authorizers gives a
     handler the write of its request, and
     `with write(session, Document, key) as document:` is such a block for a
     `Session` or an `AsyncSession` of SQLAlchemy, SQLModel's classes included.
     Without a framework, `GuardedWrite` of `access_gate.adapters.sqlalchemy`
     makes the write. `hidden_without="document:read"` answers for an object that
-    the caller may not read as for one that is not there. In a block, bulk
-    statements and SQL texts that write to the table raise `RuntimeError`, and
-    so does what would end the transaction before the decision, such as a
+    the caller may not read as for one that is not there.
+  - In any of these blocks, a statement that writes to the table and does not say
+    which objects it changes raises `RuntimeError` before it is sent: a bulk
+    update or insert, an SQL text. `allow_bulk=True` sends it, if nobody has to
+    decide what it does to other objects, and the route audit reports that. What
+    would end the transaction before the decision always raises, such as a
     `COMMIT` that is sent as text or, on MySQL, a `CREATE TABLE`.
   - `check_write()` of the Django, FastAPI and Flask authorizers, and
     `acheck_write()` for asynchronous Django views, decide the two states that

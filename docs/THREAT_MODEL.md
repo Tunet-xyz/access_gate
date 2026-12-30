@@ -127,12 +127,13 @@ a key-management or cryptography policy.
   with a caller who may see some of its rows. `resource_filter()` is not audited.
 - A write is decided on what it stores only where the application asks for that.
   `require()`, `check()` and `object_action()` decide the resource as it is, and
-  a view that then saves what the request sent stores something undecided. Of
-  other objects than the named one, `writing()` sees those that Django saves:
-  not what `QuerySet.update()`, the bulk methods, raw SQL or a delete do to them.
-  Where a request chooses the key of a new object of a subclass, a row that
-  another transaction stores under that key in the same moment is overwritten,
-  unless the save names the parent class in `force_insert`.
+  a view that then saves what the request sent stores something undecided. A
+  block of `writing()` or of a `GuardedWrite` refuses to store another object of
+  the model, and to send a statement that does not say which ones it changes.
+  With `allow_bulk=True` it sends that, and nobody decides what it does to others.
+  In any case it does not see what the database does to other rows by itself (a
+  trigger, a cascade, a function), nor what does not go through the framework,
+  such as a statement over the connection of the driver.
   `check_write()` believes the two states that it is given.
 - A vector store or a search engine holds copies of what a filter reads, and
   takes a document that lacks some of it. A share that is revoked counts until

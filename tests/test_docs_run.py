@@ -1733,6 +1733,60 @@ def test_the_guide_to_writes_in_django(stored: Any) -> None:
     assert kept(ours) == ("three", "acme")
 
 
+def test_the_guide_to_writes_on_deletes_in_django(stored: Any) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.http import Http404
+    from django.test import RequestFactory
+    from django.views.generic import DeleteView
+
+    in_views, _, deleting, *_ = read(WRITES)
+    sink, ada = MemorySink(), stored.User.objects.create(username="ada of the deletes")
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    policies = [
+        TenantBoundaryPolicy(),
+        OwnerPolicy(actions={"document:delete"}),
+        AuthenticatedPolicy(actions={"document:read"}),
+    ]
+    page = run(
+        in_views,
+        deleting,
+        engine=AuthorizationEngine(policies, audit_sink=sink),
+        Document=stored.Document,
+        DocumentForm=None,
+    )
+    documents = stored.Document.objects
+    ours, shared, theirs = (
+        documents.create(title="one", tenant_id=tenant, owner=owner, status="draft")
+        for tenant, owner in (("acme", ada), ("acme", None), ("globex", ada))
+    )
+
+    def ask(document: Any, method: str = "post", view: Any = page.DocumentDelete) -> Any:
+        request = getattr(RequestFactory(), method)("/")
+        request.user = ada
+        return view.as_view()(request, pk=document.pk)
+
+    # The page that asks whether to delete it is for those who may read it.
+    assert ask(ours, "get").status_code == 200
+    for method in ("get", "post"):
+        with pytest.raises(Http404):
+            ask(theirs, method)
+    with pytest.raises(PermissionDenied):
+        ask(shared)
+    # This would go past the block.
+    assert ask(ours, "delete").status_code == ask(shared, "delete").status_code == 405
+    assert {one.pk for one in (ours, shared, theirs)} <= {*documents.values_list("pk", flat=True)}
+    assert ask(ours)["Location"] == "/documents/"
+    assert not documents.filter(pk=ours.pk).exists()
+    assert decided_in(sink) == [("delete", False, "stored", ()), ("delete", True, "stored", ())]
+
+    # As the guide says of it.
+    class Careless(page.DocumentDelete):  # type: ignore[misc,name-defined]
+        http_method_names = DeleteView.http_method_names
+
+    assert ask(shared, "delete", Careless).status_code == 302
+    assert not documents.filter(pk=shared.pk).exists() and len(sink.records) == 2
+
+
 def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
     pytest.importorskip("rest_framework")
     from rest_framework.serializers import ModelSerializer
@@ -1743,13 +1797,14 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
             model = stored.Document
             fields = ["id", "title", "status", "tenant_id", "owner"]
 
-    in_views, _, in_a_view_set, *_ = read(WRITES)
+    in_views, _, _, in_a_view_set, *_ = read(WRITES)
     sink, ada = MemorySink(), stored.User.objects.create(username="ada v.")
     ada.access_gate_attributes = {"tenant_id": "acme"}
+    owners = OwnerPolicy(actions={"document:delete"})
     page = run(
         in_views,
         in_a_view_set,
-        engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
+        engine=AuthorizationEngine([*A_MEMBERS, owners], audit_sink=sink),
         Document=stored.Document,
         DocumentForm=None,
         DocumentSerializer=DocumentSerializer,
@@ -1767,7 +1822,9 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
         request = getattr(APIRequestFactory(), method)("/", sent, format="json")
         force_authenticate(request, ada)
         served = view.as_view(
-            {"post": "create"} if document is None else {"patch": "partial_update"}
+            {"post": "create"}
+            if document is None
+            else {"patch": "partial_update", "delete": "destroy"}
         )
         answer = served(request, **({} if document is None else {"pk": document.pk}))
         return int(answer.status_code)
@@ -1785,6 +1842,15 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
     assert documents.count() == there_are + 1
     ours.refresh_from_db()
     assert (ours.title, ours.tenant_id) == ("two", "acme")
+    shared = documents.create(title="shared", tenant_id="acme", status="draft")
+    assert [ask("delete", one) for one in (theirs, shared, ours)] == [404, 403, 204]
+    left = documents.filter(pk__in=[ours.pk, shared.pk, theirs.pk])
+    assert {*left.values_list("pk", flat=True)} == {shared.pk, theirs.pk}
+    assert [line[1:3] for line in decided_in(sink)[-3:]] == [
+        (False, "stored"),
+        (False, "stored"),
+        (True, "stored"),
+    ]
 
     # With the policy for owners, a document of nobody is not stored.
     class ForOwners(page.DocumentViewSet):  # type: ignore[misc,name-defined]
@@ -1857,7 +1923,7 @@ def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from sqlalchemy.pool import NullPool
 
-    _, _, _, in_fastapi, *_ = read(WRITES)
+    _, _, _, _, in_fastapi, *_ = read(WRITES)
     store, sink = sqlalchemy_documents(tmp_path), MemorySink()
     engine = create_async_engine(f"sqlite+aiosqlite:///{store.path}", poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -1911,7 +1977,7 @@ def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
 
 def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
     pytest.importorskip("flask")
-    _, _, _, in_fastapi, in_flask, _, elsewhere, *_ = read(WRITES)
+    _, _, _, _, in_fastapi, in_flask, _, elsewhere, *_ = read(WRITES)
     schema = in_fastapi.source[in_fastapi.source.index("DOCUMENTS = ") :].partition("authorizer")
     store, sink = sqlalchemy_documents(tmp_path), MemorySink()
     from access_gate.adapters.sqlalchemy import columns_schema
@@ -1987,7 +2053,7 @@ def test_the_guide_to_writes_without_a_framework(tmp_path: Path) -> None:
     from access_gate import AuthorizationDenied
 
     pytest.importorskip("sqlalchemy")
-    _, _, _, _, _, alone, *_ = read(WRITES)
+    _, _, _, _, _, _, alone, *_ = read(WRITES)
     from sqlalchemy.exc import NoResultFound
 
     from access_gate.adapters.sqlalchemy import columns_schema

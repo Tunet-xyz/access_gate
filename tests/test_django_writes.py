@@ -15,7 +15,7 @@ import pytest
 django = pytest.importorskip("django")
 
 from django import forms  # noqa: E402
-from django.core.exceptions import PermissionDenied  # noqa: E402
+from django.core.exceptions import FieldError, PermissionDenied  # noqa: E402
 from django.core.management.color import no_style  # noqa: E402
 from django.db import (  # noqa: E402
     IntegrityError,
@@ -24,7 +24,7 @@ from django.db import (  # noqa: E402
     models,
     transaction,
 )
-from django.db.models.signals import post_save, pre_save  # noqa: E402
+from django.db.models.signals import m2m_changed, post_save, pre_save  # noqa: E402
 from django.http import Http404, HttpRequest, HttpResponse  # noqa: E402
 from django.test import RequestFactory, override_settings  # noqa: E402
 from django.test.utils import CaptureQueriesContext  # noqa: E402
@@ -56,7 +56,7 @@ from access_gate import (  # noqa: E402
     SubjectAttribute,
     TenantBoundaryPolicy,
 )
-from access_gate.adapters import _django_writes  # noqa: E402
+from access_gate.adapters import _django_rows, _django_writes  # noqa: E402
 from access_gate.adapters.django import DjangoAuthorizer  # noqa: E402
 from access_gate.adapters.django_orm import (  # noqa: E402
     ModelSchema,
@@ -97,7 +97,38 @@ class Essay(models.Model):
     readers = models.ManyToManyField(Reader, related_name="essays")
     see_also = models.ManyToManyField("self")
     cites = models.ManyToManyField("self", symmetrical=False, related_name="cited_by")
+    judges = models.ManyToManyField(Reader, through="Review", related_name="judged")
+    repliers = models.ManyToManyField(Reader, through="Reply", related_name="replied")
     stored_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "filtering_tests"
+
+
+class Review(models.Model):
+    """Links an essay to a reader, and has something to say about that."""
+
+    essay = models.ForeignKey(Essay, models.CASCADE)
+    reader = models.ForeignKey(Reader, models.CASCADE)
+    grade = models.IntegerField(default=1)
+    seen_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "filtering_tests"
+
+
+class Remark(models.Model):
+    text = models.CharField(max_length=20)
+
+    class Meta:
+        app_label = "filtering_tests"
+
+
+class Reply(Remark):
+    """Links them, too, with what it says in another table."""
+
+    essay = models.ForeignKey(Essay, models.CASCADE)
+    reader = models.ForeignKey(Reader, models.CASCADE)
 
     class Meta:
         app_label = "filtering_tests"
@@ -107,6 +138,8 @@ class Thesis(Essay):
     """A row of its own table, and one of Essay's."""
 
     university = models.CharField(max_length=20, default="")
+    examiners = models.ManyToManyField(Reader, related_name="examined")
+    graded_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         app_label = "filtering_tests"
@@ -133,7 +166,7 @@ class Event(models.Model):
         app_label = "filtering_tests"
 
 
-MODELS = (Crew, Reader, Essay, Thesis, Dissertation, Event)
+MODELS = (Crew, Reader, Essay, Review, Remark, Reply, Thesis, Dissertation, Event)
 ESSAYS = model_schema(
     Essay,
     kind="essay",
@@ -494,7 +527,7 @@ def test_values_that_have_no_plain_comparison_are_compared_as_they_are_stored(
     column.set_attributes_from_name("held")
     rows: Any = (Row(one), Row(other))
 
-    assert _django_writes._is_same(column, *rows) is same
+    assert _django_rows.is_same(column, *rows) is same
 
 
 def test_what_cannot_be_compared_at_all_has_changed() -> None:
@@ -509,7 +542,7 @@ def test_what_cannot_be_compared_at_all_has_changed() -> None:
         held = Vector(1.0)
 
     row: Any = Row()
-    assert not _django_writes._is_same(column, row, row)
+    assert not _django_rows.is_same(column, row, row)
 
 
 READS = {
@@ -525,16 +558,193 @@ UNREADS = {
     "cleared": lambda essay: essay.readers.clear(),
     "cleared from there": lambda essay: Reader.objects.get(pk=2).essays.clear(),
     "set to nobody": lambda essay: essay.readers.set([]),
-    # Django reports what it was asked to remove, whether or not it was there.
-    "asked to remove": lambda essay: essay.readers.remove(1),
+    "exchanged": lambda essay: essay.readers.set([1]),
+}
+LINKING: Any = Essay.readers.through
+# Without the relation, of which Django tells nobody.
+ROWS = {
+    "a row": lambda essay: LINKING.objects.create(essay=essay, reader_id=1),
+    "rows": lambda essay: LINKING.objects.bulk_create(
+        [LINKING(essay_id=key, reader_id=1) for key in (2, essay.pk)]
+    ),
+    "a row removed": lambda essay: LINKING.objects.filter(reader_id=2).delete(),
+    "a row for another essay": lambda essay: LINKING.objects.update(essay=2),
+    "a row for another reader": lambda essay: LINKING.objects.update(reader=1),
+    "a reader deleted": lambda essay: Reader.objects.get(pk=2).delete(),
+    "readers deleted": lambda essay: Reader.objects.all().delete(),
+    "a text": lambda essay: send(f"DELETE FROM {LINKING._meta.db_table}"),
 }
 
 
-@pytest.mark.parametrize("name", [*READS, *UNREADS])
+def send(statement: str) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
+
+
+@pytest.mark.parametrize("name", [*READS, *UNREADS, *ROWS])
 def test_a_link_to_many_rows_is_a_change_from_either_side(name: str) -> None:
     Essay.objects.get(pk=1).readers.add(2)
 
-    assert changes({**READS, **UNREADS}[name]) == ("readers",)
+    assert changes({**READS, **UNREADS, **ROWS}[name]) == ("readers",)
+
+
+def test_the_rows_of_a_model_that_links() -> None:
+    """What such a model is for: its rows are created by themselves, and have more to say."""
+
+    def judge(essay: int, reader: int) -> Callable[[Essay], object]:
+        return lambda _: Review.objects.create(essay_id=essay, reader_id=reader, grade=2)
+
+    def judged(**values: int) -> tuple[str, ...]:
+        return changes(lambda essay: Review.objects.filter(essay=essay).update(**values))
+
+    assert changes(judge(1, 1)) == changes(judge(1, 1)) == ("judges",)
+    # Twice the same judge, of whom one goes.
+    assert changes(lambda _: Review.objects.earliest("pk").delete()) == ("judges",)
+    assert changes(lambda essay: essay.judges.add(1)) == ()
+    assert changes(judge(2, 1)) == ()
+    # What else is said about it, as the role of a member may be.
+    assert judged(grade=3) == ("judges",)
+    assert judged(grade=3) == judged(id=99) == ()
+    assert changes(lambda essay: Review.objects.get(essay=essay).save()) == ()
+    assert changes(lambda _: Review.objects.filter(essay=2).update(grade=3)) == ()
+    assert judged(reader=2) == judged(essay=2) == ("judges",)
+    assert changes(lambda _: Reader.objects.get(pk=1).delete()) == ()
+    assert changes(judge(1, 2)) == ("judges",)
+    assert changes(lambda _: Reader.objects.get(pk=2).delete()) == ("judges",)
+
+
+def test_the_rows_of_a_model_that_links_and_has_a_parent_class() -> None:
+    def reply(text: str) -> Callable[[Essay], object]:
+        return lambda essay: Reply.objects.create(essay=essay, reader_id=1, text=text)
+
+    def again(essay: Essay) -> None:
+        Reply.objects.all().delete()
+        reply("no")(essay)
+
+    assert changes(reply("yes")) == ("repliers",)
+    assert changes(lambda _: Reply.objects.update(text="no")) == ("repliers",)
+    assert changes(lambda _: Remark.objects.update(text="no")) == ()
+    # The same as before, but for a key that nobody else has.
+    assert changes(again) == ()
+    assert changes(lambda _: Remark.objects.update(text="yes")) == ("repliers",)
+
+
+def test_links_that_hold_more_than_the_keys_that_are_an_attribute() -> None:
+    judged = model_schema(Essay, attributes={"judge_ids": "judges"}, kind="essay")
+    read = model_schema(Essay, attributes={"reader_ids": "readers"}, kind="essay")
+
+    def judge(reader: int) -> Callable[[Essay], object]:
+        return lambda essay: Review.objects.create(essay=essay, reader_id=reader)
+
+    assert changes(judge(1), judged) == ("judge_ids", "judges")
+    assert changes(lambda _: Review.objects.update(grade=3), judged) == ("judges",)
+    assert changes(lambda _: Review.objects.update(grade=3), judged) == ()
+    # Of a reader there is nothing else to know.
+    assert changes(lambda essay: essay.readers.add(1), read) == ("reader_ids",)
+
+
+def test_a_relation_that_cannot_be_asked_for_its_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As a field of another package may be: it counts as changed by whatever is sent about it."""
+
+    def refuse(*_: object) -> None:
+        raise FieldError("Field 'readers' cannot be used for reverse querying.")
+
+    monkeypatch.setattr(_django_writes, "rows_behind", refuse)
+
+    assert changes(lambda essay: essay.readers.remove(1)) == ("readers",)
+    assert changes(lambda _: Essay.objects.filter(pk=1).update(title="new")) == ("title",)
+
+
+class Foreign:
+    """A relation of another package, which is no ManyToManyField but can be asked for its rows."""
+
+    def __init__(self, field: Any) -> None:
+        self._field = field
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._field, name)
+
+
+def test_a_relation_of_another_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    links = [(Foreign(Essay._meta.get_field("readers")), Essay)]
+    monkeypatch.setattr(_django_writes, "links_beside", lambda *_: links)
+
+    assert changes(lambda essay: essay.readers.set([1, 2])) == ("readers",)
+    assert changes(lambda essay: essay.readers.set([2, 1])) == ()
+    assert changes(lambda _: LINKING.objects.filter(essay=1).delete()) == ("readers",)
+
+    def replace(essay: Essay) -> None:
+        essay.readers.clear()
+        essay.readers.set([1, 2])
+
+    # The links are the same as before.
+    assert changes(replace) == ("readers",)
+    assert changes(replace) == ()
+
+
+def test_a_block_that_changes_no_link_does_not_read_them() -> None:
+    essay = Essay.objects.get(pk=1)
+    essay.readers.add(2)
+
+    def linking(essay: Essay) -> list[str]:
+        with CaptureQueriesContext(connection) as queries:
+            changes(lambda _: Essay.objects.filter(pk=1).update(title="new"))
+            essay.readers.add(1)
+        return [query["sql"] for query in queries if LINKING._meta.db_table in query["sql"]]
+
+    # Nor does Django do more for a relation than it did before.
+    assert len(linking(essay)) == 1
+    assert not m2m_changed.has_listeners(LINKING)
+
+
+def test_more_links_than_are_compared(monkeypatch: pytest.MonkeyPatch) -> None:
+    essay = Essay.objects.get(pk=1)
+    readers = Reader.objects.bulk_create([Reader(id=key, name="r") for key in (3, 4, 5)])
+    monkeypatch.setattr(_django_writes, "_MOST_LINKS", 3)
+
+    def add_nobody(essay: Essay) -> None:
+        LINKING.objects.filter(essay=essay, reader=99).delete()
+        essay.readers.add(3)
+        LINKING.objects.filter(essay=essay, reader=99)._raw_delete("default")
+
+    essay.readers.set(readers)
+    assert changes(add_nobody) == ()
+    # Whatever is sent about the rows may have changed something.
+    essay.readers.add(1)
+    assert changes(add_nobody) == ("readers",)
+    assert changes(lambda _: None) == ()
+    essay.readers.remove(1)
+    assert changes(lambda essay: essay.readers.add(1)) == ("readers",)
+
+
+def test_links_that_a_block_inside_changes_and_those_in_another_database() -> None:
+    trail, authorizer = Trail(), gate(ANYTHING)
+    one = Essay.objects.get(pk=1)
+    Essay(id=1, tenant="acme", owner=7).save(using="other")
+    Reader(id=1, name="ann").save(using="other")
+
+    with gate(ANYTHING, trail=trail).writing(ask(), UPDATE, ESSAYS, one):
+        with authorizer.writing(ask(), UPDATE, ESSAYS, Essay.objects.get(pk=2)):
+            Essay.objects.using("other").get(pk=1).readers.add(1)
+    assert trail.changed() == ()
+    with gate(ANYTHING, trail=trail).writing(ask(), UPDATE, ESSAYS, one):
+        with authorizer.writing(ask(), UPDATE, ESSAYS, Essay.objects.get(pk=2)):
+            one.readers.add(1)
+    assert trail.changed() == ("readers",)
+
+
+def test_a_link_that_is_undone_is_no_change() -> None:
+    def add(essay: Essay, *readers: int) -> None:
+        with pytest.raises(ZeroDivisionError), transaction.atomic():
+            essay.readers.add(*readers)
+            raise ZeroDivisionError
+
+    def add_to_one(essay: Essay) -> None:
+        essay.readers.add(1)
+        add(essay, 2)
+
+    assert changes(lambda essay: add(essay, 1)) == ()
+    assert changes(add_to_one) == ("readers",)
 
 
 @pytest.mark.parametrize(
@@ -542,7 +752,12 @@ def test_a_link_to_many_rows_is_a_change_from_either_side(name: str) -> None:
     [
         lambda essay: essay.readers.add(2),
         lambda essay: essay.readers.set([2]),
+        lambda essay: essay.readers.set([2], clear=True),
         lambda essay: Reader.objects.get(pk=2).essays.add(essay),
+        # Django sends a statement for that, and a signal.
+        lambda essay: essay.readers.remove(1),
+        lambda essay: (essay.readers.add(1), essay.readers.remove(1)),
+        lambda essay: Reader.objects.get(pk=1).delete(),
         # Another essay: one with the key of a reader that is linked, too.
         lambda essay: Essay.objects.get(pk=2).readers.add(1),
         lambda essay: Reader.objects.get(pk=1).essays.add(2),
@@ -576,6 +791,39 @@ def test_links_between_objects_of_the_model(
     change: Callable[[Essay], object], names: tuple[str, ...]
 ) -> None:
     assert changes(change) == names
+
+
+def test_links_that_a_subclass_adds_are_those_of_the_object() -> None:
+    """The view may not know that the essay is a thesis."""
+
+    for number, model in ((4, Thesis), (5, Thesis), (6, Dissertation)):
+        model(id=number, tenant="acme", owner=7).save()
+    ann, bob = Reader.objects.order_by("pk")
+    other = Thesis.objects.get(pk=5)
+
+    for thesis in (Thesis.objects.get(pk=4), Dissertation.objects.get(pk=6)):
+        for change in (
+            lambda _, one=thesis: one.examiners.add(ann),
+            lambda _, one=thesis: bob.examined.add(one.pk),
+            lambda _, one=thesis: ann.examined.remove(one),
+            lambda _, one=thesis: one.examiners.clear(),
+            lambda _, one=thesis: ann.examined.set([one]),
+            lambda _: ann.examined.clear(),
+        ):
+            assert changes(change, key=thesis.pk) == ("examiners",)
+        # Neither those of another, nor what is linked already, nor one of an essay that is none.
+        thesis.examiners.set([ann])
+        assert changes(lambda _: other.examiners.add(ann, bob), key=thesis.pk) == ()
+        assert changes(lambda _, one=thesis: one.examiners.add(ann), key=thesis.pk) == ()
+        assert changes(lambda _: ann.examined.clear()) == ()
+        both = lambda essay, one=thesis: (essay.readers.add(ann), one.examiners.add(bob))  # noqa: E731
+        assert changes(both, key=thesis.pk) == ("examiners", "readers")
+        essay = Essay.objects.get(pk=thesis.pk)
+        with gate(ANYTHING, trail=(trail := Trail())).writing(ask(), UPDATE, ESSAYS, essay):
+            with pytest.raises(ZeroDivisionError), transaction.atomic():
+                thesis.examiners.clear()
+                raise ZeroDivisionError
+        assert trail.changed() == ()
 
 
 def test_links_that_are_an_attribute_have_changed_if_the_attribute_has() -> None:
@@ -640,6 +888,33 @@ def test_a_name_that_would_mean_two_things_is_refused(
 
     with pytest.raises(ValueError, match=f"{name} is not what .* is of the resource"):
         changes(lambda essay: None, schema)
+
+
+def test_a_name_that_means_two_things_only_for_a_subclass() -> None:
+    """It is refused when it would be told, and not to all the other essays."""
+
+    schema = model_schema(
+        Essay,
+        kind="essay",
+        attributes={"tenant_id": "tenant", "examiners": "status", "university": "title"},
+    )
+    Thesis(id=4, tenant="acme", owner=7, title="four").save()
+    thesis = Thesis.objects.get(pk=4)
+
+    def study(essay: Essay) -> None:
+        Thesis.objects.filter(pk=essay.pk).update(university="Leeds")
+
+    for key in (1, 4):
+        assert changes(saving(score=key), schema, key) == ("score",)
+        assert changes(saving(title="new", status="final"), schema, key) == (
+            *("examiners", "university"),
+        )
+        assert changes(lambda essay: essay.readers.add(1), schema, key) == ("readers",)
+    assert changes(study, schema) == ()
+    for change, name in ((lambda _: thesis.examiners.add(1), "examiners"), (study, "university")):
+        with pytest.raises(ValueError, match=f"Thesis.{name} is not what '{name}' is of the res"):
+            changes(change, schema, 4)
+    assert not thesis.examiners.exists() and Thesis.objects.get().university == ""
 
 
 def test_an_identifier_that_changes_is_named_as_that() -> None:
@@ -823,8 +1098,14 @@ def test_a_new_object_of_a_subclass_does_not_take_over_what_a_parent_class_has(
 @pytest.mark.skipif(django.VERSION < (5, 0), reason="this Django can force no such insert")
 def test_the_database_refuses_a_key_that_is_taken_in_the_same_moment() -> None:
     def somebody_else(sender: object, **_: object) -> None:
-        # Another transaction, right after the block has looked for the key.
-        Essay.objects.bulk_create([Essay(id=50, tenant="globex", owner=9)])
+        # Another transaction, right before Django stores the essay. The block hears nothing
+        # of what is sent over the connection of the driver, either.
+        cursor = connection.connection.cursor()
+        cursor.execute(
+            "INSERT INTO filtering_tests_essay (id, tenant, owner, status, title, labels, "
+            "stored_at) VALUES (50, 'globex', 9, 'draft', '', '{}', '2026-01-01 00:00:00')"
+        )
+        cursor.close()
 
     pre_save.connect(somebody_else, sender=Thesis)
     try:
@@ -846,7 +1127,9 @@ def test_an_object_that_the_block_knows_can_become_one_of_a_subclass() -> None:
 
     with authorizer.writing(ask(), UPDATE, ESSAYS, essay):
         Thesis(essay_ptr=essay, title="one", **values).save()
-    assert trail.lines() == [(UPDATE, "1", "written", None)] and trail.changed() == ()
+    # What a thesis has besides was not there before.
+    assert trail.lines() == [(UPDATE, "1", "written", None)]
+    assert trail.changed() == ("essay_ptr", "university")
     with authorizer.writing(ask(), CREATE, ESSAYS):
         essay = Essay.objects.create(tenant="acme", owner=7)
         Thesis.objects.create(essay_ptr=essay, **values)
@@ -857,6 +1140,72 @@ def test_an_object_that_the_block_knows_can_become_one_of_a_subclass() -> None:
         ("99", "written", None),
     ]
     assert Thesis.objects.count() == 3
+
+
+def test_an_object_that_becomes_one_of_a_class_that_adds_no_field() -> None:
+    """As a manager may be a person of whom nothing more is stored."""
+
+    values = {"tenant": "acme", "owner": 7, "title": "one"}
+    only_title = AttributePolicy(ActionAttribute("changed").subset_of(["title"]), name="title")
+
+    def study(essay: Essay) -> None:
+        Thesis(essay_ptr_id=essay.pk, **values).save()
+
+    def pass_it(essay: Essay) -> None:
+        Dissertation(thesis_ptr_id=essay.pk, **values).save()
+
+    def fail(essay: Essay) -> None:
+        Dissertation.objects.get(pk=essay.pk).delete(keep_parents=True)
+
+    def give_up(essay: Essay) -> None:
+        Thesis.objects.get(pk=essay.pk).delete(keep_parents=True)
+
+    assert changes(study) == ("essay_ptr", "university")
+    for change in (pass_it, fail):
+        # Not something that a policy which lists what may change would miss.
+        with (
+            pytest.raises(PermissionDenied),
+            gate(only_title).writing(ask(), UPDATE, ESSAYS, Essay.objects.get(pk=1)),
+        ):
+            change(Essay.objects.get(pk=1))
+        assert changes(change) == ("thesis_ptr",)
+    Thesis.objects.get().examiners.add(1)
+    # Its examiners go with it, and they are no longer those of the essay.
+    assert changes(give_up) == ("essay_ptr", "examiners", "university")
+    assert not Thesis.examiners.through.objects.exists()
+    assert Essay.objects.get(pk=1).title == "one"
+
+
+def test_a_delete_that_leaves_an_essay_with_other_readers() -> None:
+    """Nobody has decided on those: the delete was decided on what is there before it."""
+
+    authorizer, deleting = gate(ANYTHING), {"deletes": True}
+    thesis = Thesis.objects.create(tenant="acme", owner=7)
+    thesis.readers.add(1)
+    thesis.examiners.add(1)
+    essay = Essay.objects.get(pk=thesis.pk)
+
+    def give_up(change: Callable[[], object]) -> None:
+        with transaction.atomic():
+            with authorizer.writing(ask(), "essay:delete", ESSAYS, thesis, **deleting):
+                change()
+                Thesis.objects.get(pk=thesis.pk).delete(keep_parents=True)
+            assert not Thesis.objects.exists() and essay.readers.count() == 1
+            transaction.set_rollback(True)
+
+    for change in (
+        lambda: essay.readers.add(2),
+        lambda: essay.readers.set([2]),
+        lambda: LINKING.objects.all().delete(),
+    ):
+        with pytest.raises(PermissionDenied, match="nobody decided"):
+            give_up(change)
+        assert [reader.pk for reader in essay.readers.all()] == [1]
+    # Those that only a thesis has are gone with it.
+    give_up(lambda: thesis.examiners.add(2))
+    give_up(lambda: (essay.readers.add(2), essay.readers.remove(2)))
+    give_up(lambda: None)
+    assert Thesis.objects.get().examiners.count() == 1
 
 
 def test_a_receiver_that_saves_a_new_object_again() -> None:
@@ -894,11 +1243,9 @@ def test_a_receiver_that_saves_a_new_object_again() -> None:
     "block",
     [
         lambda: None,
-        lambda: Essay.objects.bulk_create([Essay(tenant="globex", owner=8)]),
         lambda: Essay.objects.get_or_create(id=1),
         lambda: Essay.objects.create(tenant="acme", owner=7).delete(),
         lambda: Crew.objects.create(name="green"),
-        lambda: Essay.objects.filter(pk=2).update(tenant="globex"),
     ],
 )
 def test_a_block_in_which_nothing_new_is_seen_is_an_error_and_undone(
@@ -956,6 +1303,8 @@ def test_a_block_that_stores_another_object_is_refused(caplog: pytest.LogCapture
             if resource is not None:
                 assert identifier == resource
             assert f"has {what} the Essay object" in caplog.text
+            # A delete of the one that is named is only wrong at the end of the block.
+            assert (f"It was at {__file__}:" in caplog.text) is (what != "removed")
 
     assert Essay.objects.count() == 3
     assert (stored(1)["title"], stored(2)["title"]) == ("one", "two")
@@ -1063,13 +1412,15 @@ def test_new_objects_of_subclasses_and_proxies_are_decided() -> None:
             with pytest.raises(PermissionDenied), authorizer.writing(ask(), CREATE, schema):
                 model.objects.create(tenant="globex", owner=7)
     assert [line[3] for line in trail.lines()] == [None, "tenant"] * 6
-    # An essay is no thesis: the schema of theses does not describe it.
-    theses = model_schema(Thesis, kind="essay", attributes=["status"])
+    # An essay is no thesis. The schema of theses does not describe it, but its table.
+    theses, there = model_schema(Thesis, kind="essay", attributes=["status"]), Essay.objects.count()
     with (
-        pytest.raises(RuntimeError, match="has saved no new Thesis"),
-        gate(ANYTHING).writing(ask(), CREATE, theses),
+        pytest.raises(PermissionDenied, match="nobody decided"),
+        gate(ANYTHING, trail=trail).writing(ask(), CREATE, theses),
     ):
         Essay.objects.create(tenant="acme", owner=7)
+    assert trail.lines()[-1] == (CREATE, None, "written", "access_gate.write")
+    assert Essay.objects.count() == there
 
 
 def test_the_object_that_is_named_can_be_saved_as_another_class() -> None:
@@ -1657,12 +2008,13 @@ def test_a_replica_does_not_say_what_was_just_stored() -> None:
 # -- What it costs, and where it goes ---------------------------------------------------
 
 
-def test_the_row_is_locked_before_it_is_decided() -> None:
+@pytest.mark.parametrize("deletes", [False, True])
+def test_the_row_is_locked_before_it_is_decided(deletes: bool) -> None:
     essay = Essay.objects.get(pk=1)
 
     with (
         CaptureQueriesContext(connection) as queries,
-        gate().writing(ask(), UPDATE, ESSAYS, essay),
+        gate().writing(ask(), UPDATE, ESSAYS, essay, deletes=deletes),
     ):
         saving(title="new")(essay)
 
@@ -1671,7 +2023,10 @@ def test_the_row_is_locked_before_it_is_decided() -> None:
     # One query for each state, and nothing for the attributes of the row itself.
     assert len(reads) == 2
     if connection.features.has_select_for_update:
-        assert all("FOR UPDATE" in sql for sql in reads)
+        # PostgreSQL has a lock that lets others store what refers to the row.
+        lighter = connection.features.has_select_for_no_key_update and not deletes
+        lock = "FOR NO KEY UPDATE" if lighter else "FOR UPDATE"
+        assert all(lock in sql for sql in reads)
     assert sum(sql.startswith("UPDATE") for sql in statements) == 1
 
 

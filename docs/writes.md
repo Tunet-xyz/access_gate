@@ -110,30 +110,81 @@ def rename_document(request, pk):
     return JsonResponse({"title": document.title})
 ```
 
-What else to know:
+### Deletes
 
-- **Other objects of the model need a block of their own.** One that your code
-  saves without having named it is refused, and the mistake is logged. That is
-  what happens when a client sends the key of a stored document for a new one.
-  A block can be inside another.
-- **Do not let clients choose the key of an object of a subclass** that has a
-  table of its own. If the parent class has a row with that key, Django changes
-  the row and says that it has created an object. A block looks for such a row
-  and refuses the write, but not for one that somebody else stores in the same
-  moment. If the key has to come from a client, save with
-  `force_insert=(Document,)` (Django 5.0 or later), and the database refuses it.
-- **It sees what Django sends signals for when an object is saved.**
-  `QuerySet.update()`, `bulk_create()`, `bulk_update()` and raw SQL send none.
-  What they do to the object that you name is decided, as its row is read again.
-  What they do to other rows is not, and neither is the delete of another object.
-- **Objects of other models are not looked at.** Give each its own block and
+With `deletes=True` a block may delete the object that you name. A delete stores
+nothing, so it is decided on the object as it was:
+
+```python
+from django.views.generic import DeleteView
+
+
+class DocumentDelete(DeleteView):
+    model = Document
+    success_url = "/documents/"
+    http_method_names = ["get", "post"]
+
+    def get_queryset(self):
+        rows = authorizer.resource_filter(self.request, "document:read", DOCUMENTS)
+        return filter_queryset(super().get_queryset(), rows)
+
+    def form_valid(self, form):
+        with authorizer.writing(
+            self.request, "document:delete", DOCUMENTS, self.object, deletes=True
+        ):
+            return super().form_valid(form)
+```
+
+Do not leave out `http_method_names`. A `DeleteView` deletes in two places: in
+`form_valid()` when a form is posted, and in `delete()` when a request has the
+method `DELETE`. The block is only in the first, so the view must not accept the
+second.
+
+If other documents refer to this one, Django deletes them with it (`CASCADE`) or
+changes them (`SET_NULL`), and the block refuses that. Delete or change those first,
+each in a block of its own.
+
+### What a block refuses
+
+- **Other objects of the model need a block of their own.** If your code creates,
+  changes or deletes one without that, the write is refused, and the log names the
+  line that did it. The same happens to a new document for which a client has sent
+  the key of a stored one. A block can be inside another.
+- **A statement has to say which objects it changes, by their keys.** Those of
+  `save()`, `delete()` and `bulk_update()` do, and `filter(pk=...).update(...)`
+  does. Any other that writes to the table of the model raises `RuntimeError`
+  before it is sent: an `update()` of all drafts, a `bulk_create()`, SQL of your
+  own unless the key is one of its parameters. If nobody has to decide what such
+  statements do to other objects, say `allow_bulk=True`. What they do to the
+  object that you name is decided all the same, as its row is read again.
+- **Packages that keep a tree or an order** in the table move other rows with such
+  statements. If the code of a block has django-mptt, django-treebeard or
+  django-ordered-model do that, the block needs `allow_bulk=True`.
+- **Only Django ends the transaction.** A `COMMIT` that you send as text would
+  store what nobody has decided yet, so it raises `RuntimeError`. The same goes
+  for creating or changing a table with MySQL, MariaDB or Oracle: they
+  [store the transaction before that](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html).
+
+### What else to know
+
+- **An object of a subclass is one of the model, too**, with everything that the
+  subclass has in a table of its own. What the block changes there is in
+  [`changed`](#what-the-policies-can-ask), even if you name the object as one of the
+  parent class. If the block makes an employee a manager, or ends that, `changed` has
+  all that `Manager` adds, and at least the pointer `employee_ptr`.
+- **What the database does to other rows by itself is not seen**: by a trigger, a
+  rule, a cascade, a function or a statement that was prepared before. Neither is
+  what does not go through Django's cursors: `cursor.callproc()`, psycopg's
+  `cursor.copy()`, and all that your code sends over the connection of the driver.
+- **It is tested with SQLite, PostgreSQL, MySQL and MariaDB.** It can read the
+  statements that Django makes for Oracle, SQL Server and CockroachDB, but no test
+  has run on one of these.
+- **Nobody decides on objects of other models.** Give each its own block and
   schema, and leave a form the rows that the user may refer to
   ([a filter for a field](frameworks.md#lists-and-objects)).
 - **Only the database is rolled back.** Send mail and start tasks in
   `transaction.on_commit()`, which runs only for a write that stays. A MySQL
   table without transactions (MyISAM) keeps what was refused.
-- **A delete stores nothing.** Decide it on the stored object, as an action of
-  its own. A block in which the object disappears is refused.
 - **The audit sink hears of a denial after the rollback**, so that one that
   writes to the same database keeps it. With `ATOMIC_REQUESTS` the request is one
   transaction, and what the sink wrote goes with it when the request fails. Write
@@ -173,12 +224,13 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
         "retrieve": object_action("document:read"),
         "update": write_action("document:update"),
         "partial_update": write_action("document:update"),
-        "destroy": object_action("document:delete"),
+        "destroy": write_action("document:delete", deletes=True),
     }
 ```
 
 `get_object()` locks the object and decides it as it is stored. A `create()` names
-no object, and each document that it stores is decided. A denial is answered as
+no object, and each document that it stores is decided. `write_action()` takes
+`deletes=True` and `allow_bulk=True` as `writing()` does. A denial is answered as
 any other of the view is, so a caller who may not know of the object gets a 404,
 and someone who is not signed in a 401 if the view has a way to do that. A request
 that fails validation stores nothing and is not audited.
@@ -322,10 +374,11 @@ What else to know:
   creates, changes or deletes without a block for it is refused, and the mistake
   is logged. So is one of the same table that a cascade deletes. A block can be
   inside another, and one write can open as many as you need.
-- **A statement does not say which objects it changes.** An `update()`, an
-  `insert()`, a `delete()` or an SQL text that writes to the table raises
-  `RuntimeError` in a block, before it is sent. So it does if an event of the
-  session sends it, such as `before_flush`.
+- **A bulk statement is not sent.** An `update()`, an `insert()`, a `delete()` or
+  an SQL text that writes to the table raises `RuntimeError` in a block. So it does
+  if an event of the session sends it, such as `before_flush`. If nobody has to
+  decide what such statements do to other objects, say `allow_bulk=True`. What they
+  do to the object that you name is decided all the same.
 - **Only the session ends the transaction.** `session.commit()` in a block is
   decided before it happens. A `COMMIT` that you send as text would store what
   nobody has decided yet, so it raises `RuntimeError`. The same goes for
@@ -430,10 +483,26 @@ stays with its owner. Two attributes of the action say more:
 | `action.attributes.previous` | The attributes of the resource as it is stored | `ActionAttribute("previous.owner_id")` |
 | `action.attributes.changed` | The names of what the write changes, and nothing yet when the stored state is decided | `ActionAttribute("changed")` |
 
-`changed` has the attributes that differ, and `id` if the identifier does. In a
-block for Django or SQLAlchemy it also has the fields of the model that the schema
-does not name, such as a title, and the relations to many rows that got or lost
-one. With `check_write()` you name those in `changed=`.
+`changed` has the attributes that differ, and `id` if the identifier does. A block
+for Django or SQLAlchemy adds what the schema does not name: the other fields of the
+model, such as a title, and its relations to many rows. With `check_write()` you name
+those in `changed=`.
+
+- **In Django** a many-to-many relation has changed if a row that links the two
+  differs, however your code does that: with `team.members.add()`, by creating a
+  `Membership`, by giving one another role, or by deleting a member. If there are
+  more than 10,000 such rows, the relation counts as changed by any statement that
+  writes to their table. If the schema has the keys of the relation as an attribute,
+  `changed` has that name, and the relation's as well if its rows hold more than the
+  two keys. Rows that point to the object with a foreign key, and are no part of such a
+  relation, are objects of their own.
+- **With SQLAlchemy** a relationship has changed, whether many-to-many or
+  one-to-many, if your code has added an object to it or removed one. What changes in
+  that object is not told, so the role in a `Membership` needs a decision of its own.
+- **A field that changes with every write** is left out if the model says so: one with
+  `auto_now` in Django, one with `onupdate` and the `version_id_col` in SQLAlchemy. If
+  your own code sets it, as some do with a version number, it is in `changed`, and a
+  list of what may change has to name it.
 
 ```python
 from access_gate import (
@@ -598,8 +667,10 @@ If you [declare what a request holds](request-schema.md#actions-that-write), say
 ## What is recorded
 
 Each object that is written is one decision for the audit sink: the denial, or
-the allow of what is stored now. Its metadata have `resource_state`, which is
-`"stored"` or `"written"`, and
+the allow of what is stored now, or of what was if the object is deleted. An allow is
+recorded before the transaction is committed, so it stays in the trail if the
+database then refuses the commit. The metadata of a decision have `resource_state`,
+which is `"stored"` or `"written"`, and
 [the log line](observability.md#a-log-line-for-each-decision) has that and the
 names in `changed`. No value that was stored is logged, before or after. A denial
 with `"written"` is someone who may change the resource and tried to make

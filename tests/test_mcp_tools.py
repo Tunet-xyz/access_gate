@@ -624,7 +624,10 @@ def test_the_recipe_for_writes_keeps_documents_in_their_tenant(
         page.Document.objects.create(tenant_id=tenant, title="old") for tenant in ("acme", "globex")
     )
     ann = SimpleNamespace(
-        pk=7, is_authenticated=True, access_gate_attributes={"tenant_id": "acme"}
+        pk=7,
+        is_authenticated=True,
+        access_gate_attributes={"tenant_id": "acme"},
+        access_gate_roles=(),
     )
 
     def ask(view: Any, tenant: str, title: str = "new", **arguments: int) -> int:
@@ -646,7 +649,14 @@ def test_the_recipe_for_writes_keeps_documents_in_their_tenant(
         ask(page.document_create, "globex")
     with pytest.raises(Http404):
         ask(page.document_update, "acme", title="taken", pk=theirs.pk)
+    with pytest.raises(PermissionDenied):
+        ask(page.document_delete, "acme", pk=ours.pk)
+    ann.access_gate_roles = ("editor",)
+    with pytest.raises(Http404):
+        ask(page.document_delete, "acme", pk=theirs.pk)
     assert kept() == stored
+    assert ask(page.document_delete, "acme", pk=ours.pk) == 200
+    assert kept() == stored[1:]
 
 
 def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:

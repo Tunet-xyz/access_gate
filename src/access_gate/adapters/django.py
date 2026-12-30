@@ -292,6 +292,8 @@ class DjangoAuthorizer:
         schema: ModelSchema,
         instance: Model | None = None,
         *,
+        deletes: bool = False,
+        allow_bulk: bool = False,
         using: str | None = None,
     ) -> AbstractContextManager[None]:
         """Store an object in a ``with`` block, and keep that only if it is allowed.
@@ -319,13 +321,20 @@ class DjangoAuthorizer:
         block cannot answer a request. Someone whom the policies allow to
         create nothing at all is refused before the block.
 
-        Another object of the model that the block saves is refused as well:
+        Another object of the model that the block stores is refused as well:
         one that exists and is not named, as when a client sends the key of it
         for a new one, or a new one in the block of an object that is named.
-        Give it a block of its own, which can be inside this one. The block
-        sees the objects that Django saves. ``QuerySet.update()``, the methods
-        named ``bulk_…``, raw SQL and deletes are no such thing, so what these
-        do to other rows than the one that is named is not decided.
+        Give it a block of its own, which can be inside this one.
+
+        With ``deletes=True`` the block may delete the object that is named,
+        and is then decided on what that was. No block deletes another one.
+
+        A statement that writes to the table of the model and does not say to
+        which rows by their keys raises ``RuntimeError`` before it is sent: an
+        ``update()`` of whatever a filter finds, ``bulk_create()``, SQL of your
+        own. With ``allow_bulk=True`` it is sent, and nobody decides what it
+        does to other objects than the one that is named. A statement that
+        would end the transaction raises in any case.
 
         Keep other effects out of the block, or in ``transaction.on_commit()``.
         ``using`` names the database if the routers do not. For synchronous
@@ -334,7 +343,16 @@ class DjangoAuthorizer:
 
         from ._django_writes import writing
 
-        return writing(self, request, action, schema, instance, using)
+        return writing(
+            self,
+            request,
+            action,
+            schema,
+            instance,
+            deletes=deletes,
+            allow_bulk=allow_bulk,
+            using=using,
+        )
 
     def resource_filter(
         self,

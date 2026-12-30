@@ -160,6 +160,22 @@ def client(guard: FastAPIAuthorizer, database: Any, **options: Any) -> TestClien
         db.commit()
         return {}
 
+    @app.patch("/async/papers/{key}/first")
+    async def first(key: int, write: Update, db: Later) -> Any:
+        async with write(db, Paper, key) as paper:
+            paper.title = "first"
+            await db.execute(sa.update(Paper).where(Paper.id != key).values(title="other"))
+        await db.commit()
+        return {}
+
+    @app.patch("/papers/{key}/first")
+    def first_in_a_thread(key: int, write: Update, db: Now) -> Any:
+        with write(db, Paper, key) as paper:
+            paper.title = "first"
+            db.execute(sa.update(Paper).where(Paper.id != key).values(title="other"))
+        db.commit()
+        return {}
+
     @app.patch("/async/friendly/{key}")
     async def friendly(key: int, tenant: str, write: Update, db: Later) -> Any:
         try:
@@ -299,6 +315,24 @@ def test_a_write_deletes_only_where_that_is_what_it_is_for(database: Any) -> Non
     assert app.patch("/own/1", headers=ANN).status_code == 403
     assert stored(database) == AT_FIRST
     assert trail.told == [(False, "access_gate.write", "written")]
+
+
+@BOTH
+def test_a_statement_that_changes_others_too_needs_a_word(database: Any, path: str) -> None:
+    trail = Trail()
+    with pytest.raises(RuntimeError, match="A statement writes to 'paper'.*allow_bulk=True"):
+        client(authorizer(trail), database).patch(f"{path}/1/first", headers=ANN)
+    assert stored(database) == AT_FIRST
+
+    app = client(authorizer(trail), database, allow_bulk=True)
+    assert app.patch(f"{path}/3/first", headers=ANN).status_code == 403
+    assert stored(database) == AT_FIRST
+    assert app.patch(f"{path}/1/first", headers=ANN).status_code == 200
+    assert {key: row[1] for key, row in stored(database).items()} == {
+        key: "first" if key == 1 else "other" for key in AT_FIRST
+    }
+    # The paper alone is decided.
+    assert trail.told[-1] == (True, "editors", "written")
 
 
 def test_actions_that_are_members_of_a_text_enumeration(database: Any) -> None:
@@ -489,10 +523,23 @@ def test_the_route_audit_knows_the_guard() -> None:
     async def create() -> None:
         """Would store what nobody decides."""
 
+    @app.put("/papers")
+    async def replace(
+        write: Annotated[
+            GuardedWrite, Depends(guard.require_write(UPDATE, PAPERS, allow_bulk=True))
+        ],
+    ) -> None:
+        """Changes many."""
+
     found = {tuple(route.methods): route for route in fastapi_routes(app).routes}
-    changing, creating = found["PATCH",], found["POST",]
+    changing, creating, replacing = found["PATCH",], found["POST",], found["PUT",]
     assert (changing.status, changing.actions) == (RouteStatus.GUARDED, (UPDATE,))
     assert changing.note == "a write: the handler stores in a block of the write it is given"
+    assert (replacing.status, replacing.actions) == (RouteStatus.GUARDED, (UPDATE,))
+    assert replacing.note == (
+        "a write: the handler stores in a block of the write it is given, and nobody decides what "
+        "its bulk statements change"
+    )
     assert creating.status is RouteStatus.UNGUARDED
     assert creating.note == f"no parameter takes the write for {CREATE}"
 

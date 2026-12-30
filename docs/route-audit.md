@@ -55,6 +55,10 @@ handler applies the filter it is given`, and one with
 of the write it is given`. Whether it does is for a test to show: one with a
 caller who may see some of the rows and not all, or who names another tenant.
 
+If a write may send bulk statements (`allow_bulk=True`), the note ends with `nobody
+decides what its bulk statements change`. This is so for `require_write()` and for
+the `write_action()` of Django REST Framework. Read the code of these routes first.
+
 ## Saying what the audit cannot see
 
 ```python

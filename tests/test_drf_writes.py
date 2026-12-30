@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,7 +18,7 @@ from django.core.exceptions import PermissionDenied  # noqa: E402
 from django.core.management.color import no_style  # noqa: E402
 from django.db import connection, connections, models, transaction  # noqa: E402
 from django.http import Http404  # noqa: E402
-from django.test import override_settings  # noqa: E402
+from django.test import Client, override_settings  # noqa: E402
 from django.test.utils import CaptureQueriesContext  # noqa: E402
 from django.urls import path  # noqa: E402
 from django.utils.functional import SimpleLazyObject  # noqa: E402
@@ -86,7 +86,29 @@ class Dossier(models.Model):
         ordering = ["id"]
 
 
-MODELS = (Cabinet, Dossier)
+class Sealed(Dossier):
+    """A dossier with a table of its own for the rest."""
+
+    seal = models.CharField(max_length=20, default="")
+
+    class Meta:
+        app_label = "filtering_tests"
+
+
+class Described(Dossier):
+    """A dossier that says itself what the policies are to know of it."""
+
+    class Meta:
+        app_label = "filtering_tests"
+        proxy = True
+
+    def described(self) -> Resource:
+        return Resource(
+            "dossier", str(self.pk), {"tenant_id": self.tenant, "owner_id": str(self.owner)}
+        )
+
+
+MODELS = (Cabinet, Dossier, Sealed)
 DOSSIERS = model_schema(
     Dossier,
     kind="dossier",
@@ -460,23 +482,18 @@ def saved(**values: Any) -> Any:
     ("code", "logger", "message"),
     [
         (lambda self, request: None, LOGGER, "without storing an object"),
+        # Not named by get_object(), although it is one's own.
+        (saved(id=1, tenant="acme", owner=7, title="new"), WRITES_LOGGER, "has changed the"),
         (
             lambda self, request: Dossier.objects.filter(pk=1).update(title="new"),
-            LOGGER,
-            "without storing an object",
-        ),
-        (
-            lambda self, request: Dossier.objects.bulk_create([Dossier(tenant="x", owner=1)]),
-            LOGGER,
-            "without storing an object",
+            WRITES_LOGGER,
+            "has changed the",
         ),
         (
             lambda self, request: Dossier.objects.get(pk=1).delete(),
-            LOGGER,
-            "without storing an object",
+            WRITES_LOGGER,
+            "has removed the",
         ),
-        # Not named by get_object(), although it is one's own.
-        (saved(id=1, tenant="acme", owner=7, title="new"), WRITES_LOGGER, "has changed the"),
         (lambda self, request: self.get_object().delete(), WRITES_LOGGER, "has removed the"),
         (
             lambda self, request: (self.get_object(), saved(tenant="acme", owner=7)(self, request)),
@@ -546,8 +563,195 @@ def test_a_handler_that_goes_on_after_a_refusal_has_nothing_that_was_decided(
 
     assert (response.status_code, response.data) == (403, DENIED)
     assert stored(2) == ("acme", 8, "two")
-    assert trail.lines() == [(UPDATE, "2", "stored", "owner")]
-    assert "without storing an object" in caplog.text
+    assert trail.lines() == [
+        (UPDATE, "2", "written", "access_gate.write"),
+        (UPDATE, "2", "stored", "owner"),
+    ]
+    assert "has changed the Dossier object 2" in caplog.text
+
+
+def test_an_object_that_was_found_in_what_is_undone_has_to_be_found_again() -> None:
+    def twice(self: Any, request: Any) -> None:
+        with suppress(ZeroDivisionError), transaction.atomic():
+            dossier = self.get_object()
+            raise ZeroDivisionError
+        if request.data["again"]:
+            dossier = self.get_object()
+        dossier.title = "new"
+        dossier.save()
+
+    view, trail = traced(**handler(twice))
+
+    # Its row is not locked any more, and somebody else can have changed it.
+    assert ask("post", view, 1, again=False).status_code == 403 and stored() == ("acme", 7, "one")
+    assert ask("post", view, 1, again=True).status_code == 200 and stored() == ("acme", 7, "new")
+    assert [line[2:] for line in trail.lines()] == [
+        ("written", "access_gate.write"),
+        ("written", None),
+    ]
+
+
+@pytest.mark.parametrize("deletes", [True, False])
+def test_a_view_deletes_the_object_that_it_has_found(
+    deletes: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    actions = {"destroy": write_action(DELETE, deletes=deletes)}
+    view, trail = traced(access_gate_actions=actions, access_gate_hidden_without=READ)
+
+    assert [ask("delete", view, key).status_code for key in (2, 3, 99)] == [403, 404, 404]
+    assert ask("delete", view, 1).status_code == (204 if deletes else 403)
+
+    assert Dossier.objects.filter(pk=1).exists() is not deletes and Dossier.objects.count() > 1
+    assert trail.lines() == [
+        (DELETE, "2", "stored", "owner"),
+        (DELETE, "3", "stored", "tenant"),
+        (DELETE, "1", "stored", None)
+        if deletes
+        else (DELETE, None, "written", "access_gate.write"),
+    ]
+    assert ("has removed the Dossier object 1" in caplog.text) is not deletes
+
+
+def test_a_handler_that_sends_bulk_statements(caplog: pytest.LogCaptureFixture) -> None:
+    def several(self: Any, request: Any) -> None:
+        if request.data["named"]:
+            self.get_object()
+        Dossier.objects.bulk_create([Dossier(tenant="globex", owner=9) for _ in range(2)])
+        Dossier.objects.filter(owner=8).update(title="bulk")
+
+    for allow_bulk, named, refused in (
+        (False, True, True),
+        (True, False, True),
+        (True, True, False),
+    ):
+        caplog.clear()
+        actions = {"extra": write_action(UPDATE, allow_bulk=allow_bulk)}
+        view, trail = traced(**handler(several), access_gate_actions=actions)
+        if allow_bulk:
+            assert ask("post", view, 1, named=named).status_code == (403 if refused else 200)
+        else:
+            with pytest.raises(RuntimeError, match="writes to 'filtering_tests_dossier'"):
+                ask("post", view, 1, named=named)
+        assert Dossier.objects.count() == (3 if refused else 5)
+        assert stored(2)[2] == ("two" if refused else "bulk")
+        assert trail.lines() == ([] if refused else [(UPDATE, "1", "written", None)])
+        nothing = "without storing an object that 'dossier:update' could be decided on"
+        assert (nothing in caplog.text) is (allow_bulk and refused)
+
+
+def test_an_object_that_is_named_again_as_the_class_that_it_has() -> None:
+    def seal(self: Any, request: Any) -> None:
+        sealed = Sealed.objects.get(pk=self.get_object().pk)
+        self.check_object_permissions(request, sealed)
+        sealed.seal = "red"
+        sealed.save()
+
+    def seal_by_the_database(self: Any, request: Any) -> None:
+        self.check_object_permissions(request, Sealed.objects.get(pk=self.get_object().pk))
+        # Over the connection of the driver, so that only the row tells of it, as with a trigger.
+        cursor = connection.connection.cursor()
+        cursor.execute("UPDATE filtering_tests_sealed SET seal = 'blue' WHERE dossier_ptr_id = 9")
+        cursor.close()
+
+    Sealed(id=9, tenant="acme", owner=7).save()
+    for code, color in ((seal, "red"), (seal_by_the_database, "blue")):
+        view, trail = traced(**handler(code))
+        assert ask("post", view, 9).status_code == 200 and Sealed.objects.get().seal == color
+        assert trail.lines() == [(UPDATE, "9", "written", None)]
+        assert trail.records[0][0].action_attributes["changed"] == ("seal",)
+
+
+def test_a_view_that_changes_several_objects() -> None:
+    """Each is decided on its own, and nothing remains if one of them may not be stored."""
+
+    def share_out(self: Any, request: Any) -> None:
+        for key, owner in request.data["owners"].items():
+            dossier = Dossier.objects.get(pk=key)
+            self.check_object_permissions(request, dossier)
+            if owner is None:
+                dossier.delete()
+            else:
+                Dossier.objects.filter(pk=key).update(owner=owner, title="new")
+
+    before = [*Dossier.objects.values(), {"id": 4, "tenant": "acme", "owner": 7}]
+    actions = {"extra": write_action(UPDATE, deletes=True)}
+    for owners, refused in (
+        ({1: 8, 4: 7}, "1"),
+        ({1: 7, 4: 8}, "4"),
+        ({1: None, 4: 8}, "4"),
+        ({1: 8, 4: None}, "1"),
+        ({1: 7, 4: 7}, None),
+        ({1: None, 4: None}, None),
+    ):
+        Dossier.objects.all().delete()
+        Dossier.objects.bulk_create([Dossier(**values) for values in before])
+        view, trail = traced(**handler(share_out), access_gate_actions=actions)
+
+        assert ask("post", view, 1, owners=owners).status_code == (403 if refused else 200)
+
+        denied = [(UPDATE, refused, "written", "owner")]
+        allowed = [
+            (UPDATE, str(key), "stored" if owner is None else "written", None)
+            for key, owner in owners.items()
+        ]
+        assert trail.lines() == (denied if refused else allowed), owners
+        titles = dict(Dossier.objects.values_list("pk", "title"))
+        if refused:
+            assert titles == {1: "one", 2: "two", 3: "three", 4: ""}
+        else:
+            left = {key: "new" for key, owner in owners.items() if owner is not None}
+            assert titles == {2: "two", 3: "three", **left}
+
+
+def test_the_resource_is_made_of_the_class_that_the_schema_describes() -> None:
+    def add(self: Any, request: Any) -> None:
+        # What a delete leaves of it is a dossier, and a new one.
+        Sealed.objects.create(tenant="acme", owner=request.data["owner"]).delete(keep_parents=True)
+
+    def touch(self: Any, request: Any) -> None:
+        Dossier.objects.filter(pk=2).update(title="new")
+
+    describing = {
+        "queryset": Described.objects.all(),
+        "access_gate_schema": model_schema(
+            Described, kind="dossier", attributes={"tenant_id": "tenant", "owner_id": "owner"}
+        ),
+        "get_access_gate_resource": lambda self, obj: obj.described(),
+    }
+    view, trail = traced(**describing)
+    assert ask("patch", view, 1, title="new").status_code == 200
+    # The serializer makes a Dossier of it.
+    assert ask("post", view, tenant="acme", owner=7).status_code == 201
+    for code, data, status, policy in (
+        (add, {"owner": 7}, 200, None),
+        (add, {"owner": 8}, 403, "owner"),
+        (touch, {}, 403, "access_gate.write"),
+    ):
+        view, trail = traced(**describing, **handler(code))
+        assert ask("post", view, 1, **data).status_code == status
+        [(_, _, _, denied_by)] = trail.lines()
+        assert denied_by == policy
+    assert trail.lines()[0][1] == "2"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_the_resource_is_made_of_what_a_new_object_has_become(nested: bool) -> None:
+    def seal(self: Any, request: Any) -> None:
+        dossier = Dossier.objects.create(tenant="acme", owner=7)
+        writing = self.access_gate_authorizer.writing(request, UPDATE, DOSSIERS, dossier)
+        with writing if nested else nullcontext():
+            Sealed(dossier_ptr=dossier, tenant="acme", owner=7, seal="red").save()
+
+    def resource(self: Any, obj: Any) -> Resource:
+        made_of.append((type(obj), getattr(obj, "seal", None)))
+        return model_resource(obj, DOSSIERS)
+
+    made_of: list[tuple[type, str | None]] = []
+    view, trail = traced(**handler(seal), get_access_gate_resource=resource)
+
+    assert ask("post", view, 1).status_code == 200
+    assert made_of == [(Sealed, "red")]
+    assert [line[2:] for line in trail.lines()] == [("written", None)] * (1 + nested)
 
 
 def test_an_error_in_the_handler_undoes_it() -> None:
@@ -789,6 +993,32 @@ def test_an_object_that_is_asked_about_when_the_write_is_over() -> None:
     ]
 
 
+def test_an_object_that_is_asked_about_without_a_request_for_a_write() -> None:
+    """As a consumer of a channel or a command does it that has a view and no answer to give."""
+
+    trail = Trail()
+    made: Any = traced(access_gate_authorizer=authorizer(trail))[0]
+    answers = []
+    for user in ("7", None):
+        view = made()
+        headers = {} if user is None else {"HTTP_X_USER": user}
+        view.setup(APIRequestFactory().patch("/dossiers", **headers))
+        view.action_map, view.action = {"patch": "partial_update"}, "partial_update"
+        request = view.initialize_request(view.request)
+        answers += [
+            AccessGatePermission().has_object_permission(request, view, dossier)
+            for dossier in Dossier.objects.all()
+        ]
+    assert answers == [True, False, False, False, False, False]
+    # Whoever is refused whatever there is has not been asked about for one of them.
+    assert trail.lines()[:3] == [
+        (UPDATE, "1", "stored", None),
+        (UPDATE, "2", "stored", "owner"),
+        (UPDATE, "3", "stored", "tenant"),
+    ]
+    assert {line[1:3] for line in trail.lines()[3:]} == {(None, None)}
+
+
 def test_an_object_that_the_view_asks_about_again() -> None:
     def there_and_back(self: Any, request: Any) -> None:
         dossier = self.get_object()
@@ -970,7 +1200,8 @@ def test_a_view_that_forgets_the_permission(caplog: pytest.LogCaptureFixture) ->
 def test_an_action_that_is_none(wrong: Any) -> None:
     with pytest.raises(TypeError, match="write_action requires a non-empty action string"):
         write_action(wrong)
-    assert write_action("x") == WriteAction("x", None)
+    assert write_action("x") == WriteAction("x", None, False, False) == WriteAction("x")
+    assert write_action("x", deletes=True, allow_bulk=True) == WriteAction("x", None, True, True)
 
 
 # -- The route audit ----------------------------------------------------------------------
@@ -980,11 +1211,79 @@ class Audited(Dossiers):
     """For the URL configuration below."""
 
 
-urlpatterns = [path("dossiers/<pk>", Audited.as_view({"patch": "partial_update"}))]
+class Importing(Dossiers):
+    access_gate_actions = {"partial_update": write_action(UPDATE, allow_bulk=True)}
+
+
+class SealedSerializer(DossierSerializer):
+    class Meta:
+        model = Sealed
+        fields = ["id", "title", "tenant", "owner", "seal"]
+
+
+class AllSealed(Dossiers):
+    queryset = Sealed.objects.all()
+    serializer_class = SealedSerializer
+
+
+# As a package has it that brings views of its own.
+PACKAGE: dict[str, Any] = {"__name__": "package.views"}
+exec(
+    compile(
+        "def perform_create(self, serializer):\n    serializer.save()",
+        "/venv/lib/python3/site-packages/package/views.py",
+        "exec",
+    ),
+    PACKAGE,
+)
+
+
+class AllSealedOfPackage(AllSealed):
+    perform_create = PACKAGE["perform_create"]
+
+
+urlpatterns = [
+    path("dossiers/<pk>", Audited.as_view({"patch": "partial_update"})),
+    path("imports/<pk>", Importing.as_view({"patch": "partial_update"})),
+    path("sealed", AllSealed.as_view({"post": "create"})),
+    path("package", AllSealedOfPackage.as_view({"post": "create"})),
+]
+
+
+@override_settings(ROOT_URLCONF=__name__)
+@pytest.mark.parametrize(
+    ("url", "place"),
+    [("/sealed", ""), ("/package", "/venv/lib/python3/site-packages/package/views.py:2")],
+)
+def test_a_client_that_gives_a_new_object_the_key_of_another(
+    url: str, place: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No line of the application has handled it, so the log cannot name one."""
+
+    def send(key: int) -> Any:
+        data = {"id": key, "tenant": "acme", "owner": 7, "title": "mine", "seal": "red"}
+        return Client(headers={"X-User": "7"}).post(url, data, content_type="application/json")
+
+    theirs = stored(3)
+    refused = send(3)
+
+    assert (refused.status_code, refused.json()) == (403, DENIED)
+    assert stored(3) == theirs and not Sealed.objects.exists()
+    [told] = [record.getMessage() for record in caplog.records if record.name == WRITES_LOGGER]
+    assert "'dossier:create' has overwritten the Sealed object 3" in told
+    assert told.partition("It was at ")[2] == (place and f"{place}.")
+    assert send(9).status_code == 201 and Sealed.objects.get().pk == 9
 
 
 def test_the_route_audit_says_what_a_write_action_is() -> None:
-    [route] = [found for found in django_routes(__name__).routes if "PATCH" in found.methods]
+    routes = [found for found in django_routes(__name__).routes if "PATCH" in found.methods]
 
-    assert (route.status, route.actions) == (RouteStatus.GUARDED, (UPDATE,))
-    assert route.note == "decided on what it stores, too"
+    assert [(route.status, route.actions) for route in routes] == [
+        (RouteStatus.GUARDED, (UPDATE,))
+    ] * 2
+    assert {route.path: route.note for route in routes} == {
+        "/dossiers/<pk>": "decided on what it stores, too",
+        "/imports/<pk>": (
+            "decided on what it stores, too, but nobody decides what its bulk statements change"
+        ),
+    }

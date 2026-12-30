@@ -237,17 +237,19 @@ _NOTES = {
     "filter": "a list: the handler applies the filter it is given",
     "write": "a write: the handler stores in a block of the write it is given",
 }
+# With allow_bulk=True, in every framework.
+_BULK_NOTE = "nobody decides what its bulk statements change"
 
 
-def _guard(target: Target, action: str, *, gives: str = "") -> Target:
+def _guard(target: Target, action: str, *, gives: str = "", allow_bulk: bool = False) -> Target:
     """Mark what an adapter's ``require()`` returns. For the adapters.
 
     ``gives`` is "filter" for ``require_filter()``, and "write" for
-    ``require_write()``.
+    ``require_write()``, which has ``allow_bulk``.
     """
 
-    mark = _Mark(RouteStatus.GUARDED, (action,), _NOTES[gives], owner=target, gives=gives)
-    return _mark(target, mark)
+    note = f"{_NOTES[gives]}, and {_BULK_NOTE}" if allow_bulk else _NOTES[gives]
+    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), note, owner=target, gives=gives))
 
 
 def exempt(reason: str) -> Callable[[Target], Target]:

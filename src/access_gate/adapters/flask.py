@@ -328,6 +328,7 @@ class FlaskAuthorizer:
         *,
         argument: str = "write",
         deletes: bool = False,
+        allow_bulk: bool = False,
         hidden_without: str | None = None,
     ) -> Callable[[View], View]:
         """Decorate a view that stores objects of SQLAlchemy, and give it a write for them.
@@ -350,7 +351,8 @@ class FlaskAuthorizer:
         block makes of it. A denial undoes the block, and is answered as in
         :meth:`require`. An object that does not exist is a 404, and so is one
         for which the subject does not have the action ``hidden_without``.
-        ``deletes=True`` is for a view that deletes the object.
+        ``deletes=True`` is for a view that deletes the object, and ``allow_bulk=True``
+        for one that sends bulk statements to its table, too, which nobody decides.
 
         Someone whom the policies refuse whatever is stored is refused before
         the view runs.
@@ -378,13 +380,19 @@ class FlaskAuthorizer:
                     framework.failed = partial(failed, subject=asked.subject, resource=None)
                 try:
                     write = guarded_write(
-                        self.engine, asked, schema, framework, deletes=deletes, hidden=seeing
+                        self.engine,
+                        asked,
+                        schema,
+                        framework,
+                        deletes=deletes,
+                        allow_bulk=allow_bulk,
+                        hidden=seeing,
                     )
                     return current_app.ensure_sync(view)(*args, **kwargs, **{argument: write})
                 except _Denied as refused:
                     return self._refuse(refused.decision)
 
-            return cast(View, _guard(wrapped, action, gives="write"))
+            return cast(View, _guard(wrapped, action, gives="write", allow_bulk=allow_bulk))
 
         return decorator
 

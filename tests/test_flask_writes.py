@@ -135,6 +135,15 @@ def client(guard: FlaskAuthorizer, database: Any, **options: Any) -> Any:
             session.commit()
         return jsonify(title=paper.title)
 
+    @app.patch("/papers/<int:key>/first")
+    @updating
+    def first(key: int, write: GuardedWrite) -> Any:
+        with write(db, Paper, key) as paper:
+            paper.title = "first"
+            db.execute(sa.update(Paper).where(Paper.id != key).values(title="other"))
+        db.commit()
+        return jsonify({})
+
     class Papers(MethodView):
         @updating
         def patch(self, key: int, write: GuardedWrite) -> Any:
@@ -300,6 +309,23 @@ def test_a_write_deletes_only_where_that_is_what_it_is_for(database: Any) -> Non
     assert trail.told == [(False, "access_gate.write", "written")]
 
 
+def test_a_statement_that_changes_others_too_needs_a_word(database: Any) -> None:
+    trail = Trail()
+    with pytest.raises(RuntimeError, match="A statement writes to 'paper'.*allow_bulk=True"):
+        client(authorizer(trail), database).patch("/papers/1/first", headers=ANN)
+    assert stored(database) == AT_FIRST
+
+    app = client(authorizer(trail), database, allow_bulk=True)
+    assert app.patch("/papers/3/first", headers=ANN).status_code == 403
+    assert stored(database) == AT_FIRST
+    assert app.patch("/papers/1/first", headers=ANN).status_code == 200
+    assert {key: row[1] for key, row in stored(database).items()} == {
+        key: "first" if key == 1 else "other" for key in AT_FIRST
+    }
+    # The paper alone is decided.
+    assert trail.told[-1] == (True, "editors", "written")
+
+
 def test_actions_that_are_members_of_a_text_enumeration(database: Any) -> None:
     trail = Trail()
     options = {"action": Action.UPDATE, "hidden_without": Action.READ}
@@ -440,10 +466,17 @@ def test_the_route_audit_knows_the_guard() -> None:
     def create(write: GuardedWrite) -> str:
         return ""
 
+    @app.put("/papers")
+    @guard.require_write(UPDATE, PAPERS, allow_bulk=True)
+    def replace(write: GuardedWrite) -> str:
+        return ""
+
     found = {route.methods[0]: route for route in flask_routes(app).routes if "p" in route.path}
-    guarded, below = found["PATCH"], found["POST"]
+    guarded, below, many = found["PATCH"], found["POST"], found["PUT"]
     note = "a write: the handler stores in a block of the write it is given"
     assert (guarded.status, guarded.actions, guarded.note) == (RouteStatus.GUARDED, (UPDATE,), note)
+    note += ", and nobody decides what its bulk statements change"
+    assert (many.status, many.actions, many.note) == (RouteStatus.GUARDED, (UPDATE,), note)
     # Nobody knows whether the decorator above calls what it wraps.
     assert (below.status, below.actions) == (RouteStatus.DECLARED, (CREATE,))
 

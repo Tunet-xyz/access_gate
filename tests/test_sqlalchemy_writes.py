@@ -15,6 +15,7 @@ import pytest
 
 sa = pytest.importorskip("sqlalchemy")
 
+from sql_texts import ENDING, TEXTS  # noqa: E402
 from sqlalchemy import (  # noqa: E402
     JSON,
     Column,
@@ -1790,6 +1791,9 @@ BULK: dict[str, Callable[[Session], object]] = {
     "in a CTE of a select": lambda db: db.execute(
         select(update(Memo).values(title="all").returning(Memo.id).cte("changed"))
     ),
+    "a text in a CTE of a select": lambda db: db.execute(
+        select(text("DELETE FROM write_memo RETURNING id").columns(id=Integer).cte("gone"))
+    ),
     "columns of it beside those of another": lambda db: db.execute(
         update(Crew).where(Crew.id == Memo.crew_id).values({Crew.name: "x", Memo.title: "all"})
     ),
@@ -1805,66 +1809,6 @@ BULK: dict[str, Callable[[Session], object]] = {
     ),
     "through the connection": lambda db: db.connection().execute(update(Memo).values(title="x")),
 }
-TEXTS = [
-    "UPDATE write_memo SET title = 'all'",
-    "update\n  write_memo set title = 'all'",
-    "UPDATE \"write_memo\" SET title = 'all'",
-    "UPDATE main.write_memo SET title = 'all'",
-    "UPDATE ONLY public . write_memo SET title = 'all'",
-    "UPDATE `write_memo` SET title = 'all'",
-    "UPDATE [dbo].[write_memo] SET title = 'all'",
-    "DELETE FROM write_memo",
-    "DELETE LOW_PRIORITY FROM WRITE_MEMO",
-    "DELETE FROM ONLY write_memo",
-    "INSERT INTO write_memo (id) VALUES (9)",
-    "INSERT OR REPLACE INTO write_memo (id) VALUES (9)",
-    "REPLACE INTO write_memo (id) VALUES (9)",
-    "MERGE INTO write_memo USING write_crew ON 1 = 1 WHEN MATCHED THEN DELETE",
-    "TRUNCATE write_memo",
-    "TRUNCATE TABLE write_memo",
-    "WITH old AS (SELECT 1) UPDATE write_memo SET title = 'all'",
-    "INSERT INTO write_crew (id) VALUES (9); DELETE FROM write_memo",
-    "INSERT write_memo (id) VALUES (9)",
-    "INSERT IGNORE INTO write_memo VALUES (9)",
-    "UPDATE write_crew, write_memo SET write_memo.title = 'all'",
-    "UPDATE write_crew AS c JOIN write_memo AS m ON m.crew_id = c.id SET m.title = 'all'",
-    "DELETE write_memo FROM write_crew JOIN write_memo ON 1 = 1",
-    "TRUNCATE TABLE write_crew, write_memo CASCADE",
-    "UPDATE /* all of */ write_memo SET title = 'all'",
-    "DELETE -- it's all of them\n FROM write_memo",
-    "COPY write_memo FROM STDIN",
-    "LOAD DATA INFILE 'x' INTO TABLE write_memo",
-]
-READING = [
-    "SELECT * FROM write_memo FOR UPDATE",
-    "SELECT * FROM write_memo m, write_crew c FOR UPDATE OF m",
-    "SELECT truncate(score, 2), truncate (score, 1) FROM write_memo",
-    "SELECT replace(title, 'one', 'two'), insert(title, 1, 1, 'x') FROM write_memo",
-    "INSERT INTO write_crew (name) VALUES ('update write_memo set title')",
-    "INSERT INTO write_crew SELECT id, title FROM write_memo",
-    "INSERT INTO write_crew WITH m AS (SELECT * FROM write_memo) SELECT id, title FROM m",
-    "UPDATE write_crew SET name = (SELECT title FROM write_memo LIMIT 1)",
-    "UPDATE write_crew SET name = m.title FROM write_memo m",
-    "DELETE FROM write_crew WHERE id IN (SELECT crew_id FROM write_memo)",
-    "DELETE FROM write_crew USING write_memo WHERE crew_id = write_crew.id",
-    "MERGE INTO write_crew USING write_memo ON 1 = 1 WHEN MATCHED THEN UPDATE SET name = 'x'",
-    "/* delete from write_memo */ SELECT 1",
-    "-- update write_memo set title = 'x'\nSELECT 1",
-    "DO $do$ BEGIN PERFORM 'delete from write_memo'; END $do$",
-    'SELECT "it\'s", 1 AS "isn\'t"',
-    "CREATE TABLE x (a int REFERENCES y ON DELETE CASCADE, b int REFERENCES write_memo)",
-    "UPDATE write_memos SET title = 'all'",
-]
-
-
-def test_which_texts_write_to_a_table() -> None:
-    tables = _sqlalchemy_writes.tables_of(MEMOS)
-
-    def written(sql: str) -> str | None:
-        return _sqlalchemy_writes._written_in(_sqlalchemy_writes._bare(sql), tables)
-
-    assert [sql for sql in TEXTS if (written(sql) or "").lower() != "write_memo"] == []
-    assert [sql for sql in READING if written(sql) is not None] == []
 
 
 @pytest.mark.parametrize(
@@ -1993,110 +1937,260 @@ def test_statements_that_write_nothing_to_the_table(db: Session) -> None:
     db.rollback()
 
 
-ENDING = [
-    "COMMIT",
-    "commit work;",
-    "ROLLBACK",
-    "rollback work",
-    "/* as * the ** others */ -- it's\n COMMIT",
-    "SELECT 1; COMMIT",
-    "SELECT ';' ;ROLLBACK",
-]
-# To PostgreSQL, and most of them to SQLite.
-ENDING_THERE = [
-    "END",
-    "end transaction",
-    "ABORT",
-    "PREPARE TRANSACTION 'x'",
-    "SELECT 1; END",
-    "SELECT $$ it's $$; END",
-]
-# Before each of these MySQL and MariaDB store the transaction.
-STORING = [
-    "BEGIN",
-    "START TRANSACTION",
-    "SET autocommit = 1",
-    "SET @@session.autocommit = ON",
-    "SET PASSWORD = ''",
-    "CREATE TABLE x (id int)",
-    "create or replace table x (id int)",
-    "CREATE INDEX x ON write_memo (id)",
-    "ALTER TABLE x ADD COLUMN y int",
-    "DROP TABLE IF EXISTS x",
-    "TRUNCATE x",
-    "RENAME TABLE x TO y",
-    "GRANT SELECT ON *.* TO x",
-    "REVOKE SELECT ON *.* FROM x",
-    "LOCK TABLES x WRITE",
-    "UNLOCK TABLES",
-    "ANALYZE TABLE x",
-    "ANALYZE LOCAL TABLE x",
-    "CHECK TABLE x",
-    "OPTIMIZE TABLE x",
-    "REPAIR TABLE x",
-    "FLUSH TABLES",
-    "CACHE INDEX x IN y",
-    "LOAD INDEX INTO CACHE x",
-    "RESET MASTER",
-    "INSTALL PLUGIN x SONAME 'x.so'",
-    "UNINSTALL PLUGIN x",
-    "CHANGE MASTER TO MASTER_HOST = 'x'",
-    "START REPLICA",
-    "STOP REPLICA",
-    "SELECT 1; CREATE TABLE x (id int)",
-]
-GOING_ON = [
-    "SELECT 1",
-    "select 'commit'",
-    "SAVEPOINT x",
-    "ROLLBACK TO x",
-    "ROLLBACK TO SAVEPOINT x",
-    "rollback work to savepoint x",
-    "RELEASE SAVEPOINT x",
-    "CREATE TEMPORARY TABLE x (id int)",
-    "create or replace temporary table x (id int)",
-    "DROP TEMPORARY TABLE x",
-    "CHECKSUM TABLE x",
-    "ANALYZE FORMAT=JSON SELECT 1",
-    "SET NAMES utf8mb4",
-    "SET @password = 1",
-    "CALL commit_it()",
-    "INSERT INTO x (id) VALUES ('; commit')",
-    "DO $$ BEGIN PERFORM 1; COMMIT; END $$",
-    "DO 'BEGIN PERFORM 1; END'",
-    "SELECT 1 -- ; commit",
-    "SELECT 1 AS `; commit`",
-    "endpoint",
-]
+# -- Statements that nobody has to decide ----------------------------------------------
 
 
-def test_which_statements_end_a_transaction() -> None:
-    def ending(database: str) -> list[str]:
-        ends, bare = _sqlalchemy_writes._is_ending, _sqlalchemy_writes._bare
-        every = [*ENDING, *ENDING_THERE, *STORING, *GOING_ON, *BLOCKS]
-        return [sql for sql in every if ends(bare(sql), database)]
-
-    # A list of statements of SQL Server and Oracle, of which the last one commits.
-    BLOCKS = ["IF 1 = 1 BEGIN SELECT 1; END", "BEGIN run(); END;", "BEGIN run(); COMMIT; END;"]
-    for database in ("postgresql", "cockroachdb", "sqlite"):
-        assert ending(database) == [*ENDING, *ENDING_THERE, *BLOCKS]
-    for database in ("mysql", "mariadb"):
-        assert ending(database) == [*ENDING, *STORING, *BLOCKS[1:]]
-    assert ending("mssql") == [*ENDING, BLOCKS[-1]]
-    found = ending("oracle")
-    assert {*ENDING, "CREATE TABLE x (id int)", "TRUNCATE x", BLOCKS[-1]} <= {*found}
-    assert {"BEGIN", "END", "LOCK TABLES x WRITE", *BLOCKS[:-1]}.isdisjoint(found)
+NEW = {"tenant": "globex", "form": "memo", "title": "nine", "revision": 1}
 
 
+@pytest.mark.parametrize(
+    ("send", "stored"),
+    [
+        pytest.param(
+            lambda db: db.execute(update(Memo).where(Memo.id < 3).values(title="all")),
+            {1: "all", 2: "all"},
+            id="update()",
+        ),
+        pytest.param(
+            lambda db: db.query(Memo).filter(Memo.id == 2).update({"title": "all"}),
+            {2: "all"},
+            id="a query's update()",
+        ),
+        pytest.param(
+            lambda db: db.execute(sa.delete(Memo).where(Memo.id == 2)), {2: None}, id="delete()"
+        ),
+        pytest.param(
+            lambda db: db.query(Memo).filter(Memo.id == 2).delete(),
+            {2: None},
+            id="a query's delete()",
+        ),
+        pytest.param(
+            lambda db: db.execute(insert(Memo).values(id=9, **NEW)), {9: "nine"}, id="insert()"
+        ),
+        pytest.param(
+            lambda db: db.execute(insert(Memo), [{"id": 9, **NEW}, {"id": 10, **NEW}]),
+            {9: "nine", 10: "nine"},
+            id="insert() of many",
+        ),
+        pytest.param(
+            lambda db: db.bulk_save_objects([Memo(id=9, tenant="globex", title="nine")]),
+            {9: "nine"},
+            id="bulk_save_objects()",
+        ),
+        pytest.param(
+            lambda db: db.connection().execute(
+                update(Memo.__table__).where(Memo.id == 2).values(title="all")
+            ),
+            {2: "all"},
+            id="through the connection",
+        ),
+    ],
+)
+def test_a_statement_that_nobody_has_to_decide(
+    db: Session, send: Callable[[Session], object], stored: dict[int, str | None]
+) -> None:
+    trail = Trail()
+    with guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1) as memo:
+        memo.status = "final"
+        send(db)
+    db.commit()
+
+    expected = {**AT_FIRST, **stored}
+    assert titles(db) == {key: title for key, title in expected.items() if title is not None}
+    assert rows(db)[1][2] == "final"
+    # Only the object that the block names is decided, as it is after that.
+    assert trail.told == [("1", True, "roles", "written")]
+    names = ("status", "title") if 1 in stored else ("status",)
+    assert trail.records[0][0].action_attributes["changed"] == names
+
+
+def test_a_statement_that_deletes_the_object_of_the_block(db: Session) -> None:
+    trail = Trail()
+    gone = sa.delete(Memo).where(Memo.id == 3)
+    with (
+        pytest.raises(AuthorizationDenied),
+        guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 3),
+    ):
+        db.execute(gone)
+    db.commit()
+    assert titles(db) == AT_FIRST
+    # Of what is gone, nothing is known but that.
+    assert trail.told == [("None", False, "access_gate.write", "written")]
+    with guarded(DELETE, trail, deletes=True, allow_bulk=True)(db, Memo, 3):
+        db.execute(gone)
+    db.commit()
+    assert 3 not in titles(db) and trail.told[-1] == ("3", True, "roles", "stored")
+
+
+@pytest.mark.parametrize("how", ["text()", "raw", "of another table"])
+def test_a_text_that_nobody_has_to_decide(db: Session, how: str) -> None:
+    trail = Trail()
+    sql = "UPDATE write_memo SET title = 'all' WHERE tenant = 'acme'"
+    with guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1) as memo:
+        memo.owner = 8
+        db.flush()
+        if how == "raw":
+            db.connection().exec_driver_sql(sql)
+        elif how == "text()":
+            db.execute(text(sql))
+        else:
+            db.execute(text("UPDATE write_crew SET name = 'all'"))
+    db.commit()
+
+    changed = {} if how == "of another table" else dict.fromkeys((1, 2, 3, 5, 6), "all")
+    assert titles(db) == {**AT_FIRST, **changed}
+    names = ("owner_id", "title") if changed else ("owner_id",)
+    assert trail.records[0][0].action_attributes["changed"] == names
+
+
+@pytest.mark.parametrize("is_new", [False, True])
+def test_whatever_a_statement_does_to_the_object_of_the_block_is_decided(
+    db: Session, is_new: bool
+) -> None:
+    trail = Trail()
+    write = guarded(CREATE if is_new else UPDATE, trail, allow_bulk=True)
+    with pytest.raises(AuthorizationDenied), write(db, *([] if is_new else [Memo, 1])) as memo:
+        if is_new:
+            memo = Memo(id=9, tenant="acme", owner=7, title="nine")
+            db.add(memo)
+            db.flush()
+        assert memo is not None
+        db.execute(update(Memo).values(tenant="globex"))
+    db.commit()
+
+    # With it all of what the statement did is undone.
+    assert titles(db) == AT_FIRST and rows(db)[2][0] == "acme"
+    assert trail.told == [("9" if is_new else "1", False, "tenant_boundary", "written")]
+
+
+def test_a_block_that_sends_nothing_but_such_statements_decides_nothing(db: Session) -> None:
+    with (
+        pytest.raises(RuntimeError, match="has stored no new object"),
+        guarded(CREATE, allow_bulk=True)(db),
+    ):
+        db.execute(insert(Memo).values(id=9, tenant="globex", form="memo", revision=1))
+    db.commit()
+    assert titles(db) == AT_FIRST
+
+
+@pytest.mark.parametrize("how", ["evaluate", "fetch", False])
+def test_a_statement_deletes_objects_that_the_session_has(db: Session, how: Any) -> None:
+    """The session tells of these as it does of those that it deletes itself."""
+
+    trail = Trail()
+    with guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1) as memo:
+        other = db.get(Memo, 3)
+        memo.title = "new"
+        db.flush()
+        gone = sa.delete(Memo).where(Memo.id == 3).execution_options(synchronize_session=how)
+        db.execute(gone)
+        assert sa.inspect(other).persistent is (how is False)
+    db.commit()
+    assert titles(db) == {key: value for key, value in AT_FIRST.items() if key != 3} | {1: "new"}
+    assert trail.told == [("1", True, "roles", "written")]
+
+    # What is deleted as an object is one that nobody has decided, as ever.
+    with (
+        pytest.raises(AuthorizationDenied),
+        guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1),
+    ):
+        db.delete(db.get(Memo, 2))
+    db.commit()
+    assert 2 in titles(db) and trail.told[-1] == ("None", False, "access_gate.write", "written")
+    # And so is one that it changes or creates.
+    for change in (
+        lambda: setattr(db.get(Memo, 2), "title", "new"),
+        lambda: db.add(Memo(id=9, tenant="acme", owner=7)),
+    ):
+        with (
+            pytest.raises(AuthorizationDenied),
+            guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1),
+        ):
+            change()
+        db.commit()
+    assert titles(db)[2] == "two" and 9 not in titles(db)
+
+
+def test_a_statement_deletes_an_object_before_the_session_has_stored_any(db: Session) -> None:
+    trail = Trail()
+    with guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 1) as memo:
+        assert db.get(Memo, 3) is not None
+        db.execute(sa.delete(Memo).where(Memo.id == 3))
+        memo.title = "new"
+    db.commit()
+
+    assert 3 not in titles(db) and titles(db)[1] == "new"
+    assert trail.told == [("1", True, "roles", "written")]
+
+
+def test_the_innermost_block_about_a_table_says_who_decides_statements(db: Session) -> None:
+    everything = update(Memo.__table__).values(title="all")
+    refused = pytest.raises(RuntimeError, match="A statement writes to 'write_memo'")
+    strict, free = guarded(), guarded(allow_bulk=True)
+
+    with strict(db, Memo, 1):
+        with free(db, Memo, 3):
+            db.execute(everything)
+        with refused:
+            db.execute(everything)
+    with free(db, Memo, 1):
+        with strict(db, Memo, 3), refused:
+            db.execute(everything)
+        # One about another table says nothing of this one.
+        with guarded(CREATE, schema=FOLDERS)(db):
+            db.add(Folder(id=1, tenant="acme"))
+            db.execute(everything)
+    with (
+        free(db, Memo, 1),
+        guarded(CREATE, schema=FOLDERS)(db),
+        pytest.raises(RuntimeError, match="A statement writes to 'write_folder'"),
+    ):
+        db.add(Folder(id=2, tenant="acme"))
+        # One of the two tables is that of the strict block.
+        db.connection().exec_driver_sql("UPDATE write_memo, write_folder SET title = 'x'")
+    db.commit()
+    assert set(titles(db).values()) == {"all"}
+
+
+@pytest.mark.parametrize("ends", ["the block", "commit()"])
+def test_nothing_changes_what_the_block_has_decided(db: Session, ends: str) -> None:
+    """Not even an event of the application between that and the end of the transaction."""
+
+    def send(session: Session) -> None:
+        if session is db:
+            db.connection().execute(update(Memo.__table__).values(tenant="globex"))
+
+    # After those that the block has.
+    event.listen(Session, "before_commit", send)
+    try:
+        with (
+            pytest.raises(RuntimeError, match="A statement writes to 'write_memo'"),
+            guarded(allow_bulk=True)(db, Memo, 1) as memo,
+        ):
+            memo.title = "new"
+            if ends == "commit()":
+                db.commit()
+    finally:
+        event.remove(Session, "before_commit", send)
+    db.rollback()
+    assert rows(db)[1] == ("acme", 7, "draft", "one") and titles(db) == AT_FIRST
+
+
+# -- Statements that end the transaction ------------------------------------------------
+
+
+@pytest.mark.parametrize("allow_bulk", [False, True])
 @pytest.mark.parametrize("how", ["text()", "raw"])
 @pytest.mark.parametrize("sql", ENDING)
-def test_a_statement_that_ends_the_transaction_is_not_sent(db: Session, sql: str, how: str) -> None:
+def test_a_statement_that_ends_the_transaction_is_not_sent(
+    db: Session, sql: str, how: str, allow_bulk: bool
+) -> None:
     """It would store what the block did until then, and nothing could undo that."""
 
     trail = Trail()
     with (
         pytest.raises(RuntimeError, match="ends the transaction of the block") as refused,
-        guarded(UPDATE, trail)(db, Memo, 1) as memo,
+        guarded(UPDATE, trail, allow_bulk=allow_bulk)(db, Memo, 1) as memo,
     ):
         memo.tenant = "globex"
         db.flush()
@@ -2106,8 +2200,9 @@ def test_a_statement_that_ends_the_transaction_is_not_sent(db: Session, sql: str
             db.execute(text(sql))
     db.commit()
     assert rows(db)[1][0] == "acme" and not trail.records
-    # Which one is told without the values in it.
+    # Which one is told without the values in it, and what to do instead.
     assert "';'" not in str(refused.value) and "it's" not in str(refused.value)
+    assert "call commit() of the session" in str(refused.value)
 
 
 @pytest.mark.parametrize(

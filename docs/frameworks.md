@@ -147,7 +147,7 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
         "retrieve": object_action("document.read"),
         "update": write_action("document.update"),
         "partial_update": write_action("document.update"),
-        "destroy": object_action("document.delete"),
+        "destroy": write_action("document.delete", deletes=True),
     }
 ```
 
@@ -160,11 +160,11 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
   forgets it answers with a 403, and the mistake is logged. So does one whose
   answer comes from a cache (`cache_page()` on `list()`), as nothing says for
   whom it was made.
-- **`write_action("...")`** is for what creates or changes an object. It is
-  decided on the object as it is stored, when the view calls `get_object()`, and
-  once the handler is done on what that has stored. Neither the handler nor the
-  serializer changes, and a denial undoes everything they stored
-  ([deciding what a write stores](writes.md)).
+- **`write_action("...")`** is for what creates, changes or deletes an object. It
+  is decided on the object as it is stored, when the view calls `get_object()`, and
+  once the handler is done on what that has stored. `deletes=True` lets the handler
+  delete the object. Neither the handler nor the serializer changes, and a denial
+  undoes everything they stored ([deciding what a write stores](writes.md)).
 - **`access_gate_schema`** takes the place of `get_access_gate_resource(obj)`. A
   view that has that method too uses it for its objects.
 - **`access_gate_hidden_without`** names the action without which nobody learns

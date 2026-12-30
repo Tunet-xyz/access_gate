@@ -13,7 +13,6 @@ of the objects they change are refused.
 from __future__ import annotations
 
 import logging
-import re
 import sys
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -47,6 +46,7 @@ from ..writes import (
     _written,
 )
 from ._sqlalchemy_objects import _NOT_DESCRIBED, Related, Rows, _owner, ask, name_of, rows_of
+from ._statements import BULK, ENDS, read, shown, word_of
 from .sqlalchemy import ColumnsSchema
 
 if TYPE_CHECKING:
@@ -116,7 +116,10 @@ class GuardedWrite:
     An object that the schema describes and that nobody decided is not stored:
     another one that the block changes or deletes, or a new one in a block that
     names an object. Neither is what a bulk statement does to its table, so an
-    ``update()``, ``insert()`` or ``delete()`` raises ``RuntimeError``.
+    ``update()``, ``insert()`` or ``delete()`` raises ``RuntimeError``. If nobody
+    has to decide what such statements do to other rows, say so with
+    ``allow_bulk=True``: only the objects that the block names or creates are
+    decided then.
 
     ``deletes=True`` is for an action that may delete the object that a block
     names, and is then decided on the object as it is stored. Give
@@ -128,7 +131,16 @@ class GuardedWrite:
     policies. With an ``AsyncSession`` the engine runs on the event loop.
     """
 
-    __slots__ = ("_asked", "_deletes", "_engine", "_framework", "_hidden", "_schema", "_tables")
+    __slots__ = (
+        "_allows_bulk",
+        "_asked",
+        "_deletes",
+        "_engine",
+        "_framework",
+        "_hidden",
+        "_schema",
+        "_tables",
+    )
 
     def __init__(
         self,
@@ -140,13 +152,22 @@ class GuardedWrite:
         context: Mapping[str, object] | None = None,
         action_attributes: Mapping[str, object] | None = None,
         deletes: bool = False,
+        allow_bulk: bool = False,
         hidden_without: str | None = None,
     ) -> None:
         asked = AuthorizationRequest(subject, action, None, context or {}, action_attributes or {})
         hidden = None
         if hidden_without is not None:
             hidden = AuthorizationRequest(subject, hidden_without, None, asked.context)
-        self._start(engine, asked, schema, Framework(), deletes=deletes, hidden=hidden)
+        self._start(
+            engine,
+            asked,
+            schema,
+            Framework(),
+            deletes=deletes,
+            allow_bulk=allow_bulk,
+            hidden=hidden,
+        )
 
     def _start(
         self,
@@ -156,12 +177,13 @@ class GuardedWrite:
         framework: Framework,
         *,
         deletes: bool,
+        allow_bulk: bool,
         hidden: AuthorizationRequest | None,
     ) -> None:
         self._schema, self._tables = schema, tables_of(schema)
         _check_free(asked)
         self._asked, self._framework = asked, framework
-        self._deletes, self._hidden = deletes, hidden
+        self._deletes, self._allows_bulk, self._hidden = deletes, allow_bulk, hidden
         # One release of the policies decides all of the write.
         self._engine, denial = engine._deciding()
         if denial is not None:
@@ -226,8 +248,9 @@ class _Tables:
     """
 
     names: frozenset[str]
-    # As they are written in a text, without the schema of the database.
-    words: frozenset[str]
+    # By the word that each is in a text, which does not have to tell the schema of the
+    # database that it is in.
+    words: Mapping[str, tuple[str, ...]]
     # What tells a session which database that is.
     one: Table
     mapper: Mapper[Any] | None
@@ -247,9 +270,13 @@ def tables_of(schema: object) -> _Tables:
         tables: frozenset[Any] = frozenset().union(*(prepared.tables for prepared in given))
         if tables and all(isinstance(table, Table) for table in tables):
             owners = (_owner(prepared.given) for prepared in given)
+            words: dict[str, tuple[str, ...]] = {}
+            for table in tables:
+                word = word_of(str(table.name))
+                words[word] = (*words.get(word, ()), name_of(table))
             schema._cache[None] = found = _Tables(
                 names=frozenset(map(name_of, tables)),
-                words=frozenset(str(table.name).lower() for table in tables),
+                words=words,
                 one=next(iter(tables)),
                 mapper=next((owner for owner in owners if owner is not None), None),
             )
@@ -266,12 +293,15 @@ def guarded_write(
     framework: Framework,
     *,
     deletes: bool,
+    allow_bulk: bool,
     hidden: AuthorizationRequest | None,
 ) -> GuardedWrite:
     """The write of a request, for the adapter of a framework."""
 
     write = GuardedWrite.__new__(GuardedWrite)
-    write._start(engine, asked, schema, framework, deletes=deletes, hidden=hidden)
+    write._start(
+        engine, asked, schema, framework, deletes=deletes, allow_bulk=allow_bulk, hidden=hidden
+    )
     return write
 
 
@@ -642,17 +672,31 @@ class _Block:
         # The session says so while it stores objects, which the block is told of. Not
         # for what the events of an application send before that, and after it.
         if not getattr(self._session, "_warn_on_events", False):
-            _check_bulk(_written_by(statement, self.write._tables))
+            database = connection.dialect.name
+            self._check_bulk(_written_by(statement, self.write._tables, database))
 
     def _sending(self, connection: Connection, cursor: object, sent: str, *more: Any) -> None:
         values, context, is_many = more
         if context is not None and not context.is_text and not context.isddl:
             return
         # As somebody has written it, which can be an event while objects are flushed.
-        text = _bare(sent)
-        _check_bulk(_written_in(text, self.write._tables))
-        if _is_ending(text, connection.dialect.name):
-            raise RuntimeError(_ENDS.format(text[:60]))
+        database = connection.dialect.name
+        self._check_bulk(_written_in(sent, self.write._tables, database))
+        found = read(sent, database)
+        if found.is_ending:
+            raise RuntimeError(f"{ENDS.format(shown(found.text))} {_STORE}")
+
+    def _check_bulk(self, written: Iterable[str]) -> None:
+        """Refuse a statement that writes to these tables, unless nobody has to decide that.
+
+        That is for the innermost of the blocks about a table to say. After a
+        block has decided what it stores, nothing may change that.
+        """
+
+        for name in written:
+            about = [block for block in self._watch.blocks if name in block.write._tables.names]
+            if not about[-1].write._allows_bulk or (self.is_decided and self.is_open()):
+                raise RuntimeError(BULK.format(name))
 
     def _committing(self, connection: Connection, *_: object) -> None:
         # A commit() of the session has decided the block before, and has ended it.
@@ -786,6 +830,8 @@ class _Watch:
         # The names of what has changed in each row: None for all of it, and for
         # all rows if there are too many.
         self._changed: dict[_Row, frozenset[str] | None] | None = {}
+        # Whether a flush is telling which objects it has deleted.
+        self.is_flushing = False
 
     # -- Before a block -------------------------------------------------------------
 
@@ -829,6 +875,11 @@ class _Watch:
         """The blocks whose schema is about a table of the object, the innermost last."""
 
         return [block for block in self.blocks if block.write._tables.has_any(mapper)]
+
+    def _allows_bulk(self, mapper: Mapper[Any]) -> bool:
+        """Whether statements may change the objects of a class that nobody decides."""
+
+        return self._seeing(mapper)[-1].write._allows_bulk
 
     def _open(self, mapper: Mapper[Any], what: str) -> list[_Block]:
         """The blocks that can decide what happens to an object, the one that has to last."""
@@ -906,7 +957,11 @@ class _Watch:
             blocks[-1].stray("changed", mapper, now)
 
     def deleted(self, session: Session, instance: object) -> None:
-        """An object is deleted. Those that are new were told of before."""
+        """An object is deleted. Those that are new were told of before.
+
+        By a flush, or by a statement that nobody has to decide: the session
+        tells of the objects that it has, and that were deleted with that.
+        """
 
         state: InstanceState[Any] = sqlalchemy.inspect(instance)
         mapper = state.mapper
@@ -919,7 +974,8 @@ class _Watch:
             if self._changed is not None:
                 self._changed[place] = None
         elif not any(block.may_delete(place, instance) for block in blocks):
-            blocks[-1].stray("removed", mapper, place)
+            if self.is_flushing or not self._allows_bulk(mapper):
+                blocks[-1].stray("removed", mapper, place)
         else:
             keys = [mapper.get_property_by_column(column).key for column in mapper.primary_key]
             held = [state.dict.get(key, old) for key, old in zip(keys, place[1], strict=True)]
@@ -938,7 +994,9 @@ def watch_of(session: Session) -> _Watch:
 
 @event.listens_for(Session, "after_flush")
 def _after_flush(session: Session, _: object) -> None:
-    watch_of(session).flushed(session)
+    watch = watch_of(session)
+    watch.flushed(session)
+    watch.is_flushing = True
 
 
 @event.listens_for(Session, "persistent_to_deleted")
@@ -949,7 +1007,9 @@ def _after_delete(session: Session, instance: object) -> None:
 
 @event.listens_for(Session, "after_flush_postexec")
 def _after_flush_postexec(session: Session, _: object) -> None:
-    for block in reversed(watch_of(session).blocks):
+    watch = watch_of(session)
+    watch.is_flushing = False
+    for block in reversed(watch.blocks):
         if block.is_decided and block.is_touched and block.is_open():
             # An event of the application has changed what was decided.
             block.decide()
@@ -990,88 +1050,17 @@ def _is_autocommit(connection: Connection) -> bool:
 
 # -- Statements ----------------------------------------------------------------------------
 
-# Comments, values in quotes, and the functions that PostgreSQL has between two
-# dollar signs. A name in quotes is found so that an apostrophe in it begins no value.
-_SILENT_TEXT = re.compile(
-    r"""--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|\$(\w*)\$.*?\$\1\$|("[^"]*"|`[^`]*`)""", re.DOTALL
-)
-_NAME = re.compile(r"[\w$]+|\"[^\"]+\"|`[^`]+`|\[[^\]]+\]")
-# What a statement writes to is named between these words. MySQL and MariaDB can
-# change several tables with an UPDATE, and name those of a DELETE before FROM.
-_WRITING_TEXT = re.compile(
-    r"\b(?:insert|replace|merge|copy)\b([^;(]*?)"
-    r"(?=\b(?:values|select|using|set|from|to|as|with|on|table|default)\b|[;(]|$)"
-    r"|\binto table\b([^;(]*)"
-    r"|(?<!\bon )\bupdate\b([^;]*?)\bset\b"
-    r"|(?<!\bon )\bdelete\b([^;]*?)(?=\b(?:using|where|returning)\b|;|$)"
-    r"|\btruncate\b(?! ?\()([^;]*)",
-    re.IGNORECASE,
-)
 
+def _written_by(statement: Any, tables: _Tables, database: str) -> Iterator[str]:
+    """Those of the tables that a statement writes to."""
 
-def _ending(*words: str) -> re.Pattern[str]:
-    """What ends a transaction, at the beginning of a statement."""
-
-    ending = "|".join([r"commit", r"rollback(?! (?:work |transaction )?to\b)", *words])
-    return re.compile(rf"(?:^|;) ?(?:{ending})\b", re.IGNORECASE)
-
-
-# MySQL and MariaDB store it before they do any of that, but for a temporary table.
-_STORED_BEFORE = _ending(
-    *("alter", r"analyze (?:\w+ )?table", "begin", "cache", "change", "check", "flush", "grant"),
-    *(r"create(?! (?:or replace )?temporary)", r"drop(?! temporary)", "install", "load index"),
-    *("lock", "optimize", "rename", "repair", "reset", "revoke", r"set [^;]*\bautocommit"),
-    *("set password", "shutdown", "start", "stop", "truncate", "uninstall", "unlock"),
-)
-_ENDING_TEXT = {
-    "mysql": _STORED_BEFORE,
-    "mariadb": _STORED_BEFORE,
-    # Before a change of tables and privileges. BEGIN and END enclose a list of statements.
-    "oracle": _ending(
-        *("alter", "analyze", "audit", "comment", "create", "drop", "flashback", "grant"),
-        *("noaudit", "purge", "rename", "revoke", "truncate"),
-    ),
-    "mssql": _ending(),
-}
-# PostgreSQL's words, and those of what is like it.
-_ENDING_OTHERWISE = _ending("end", "abort", "prepare transaction")
-
-
-def _bare(text: str) -> str:
-    """A text without what only looks like a part of the statement."""
-
-    silent = _SILENT_TEXT.sub(lambda found: (found[2] or " ").replace(";", " "), text)
-    return " ".join(silent.split())
-
-
-def _is_ending(text: str, database: str) -> bool:
-    """Whether a statement ends the transaction that it is in, by itself."""
-
-    return bool(_ENDING_TEXT.get(database, _ENDING_OTHERWISE).search(text))
-
-
-def _check_bulk(table: str | None) -> None:
-    if table is not None:
-        raise RuntimeError(_BULK.format(table))
-
-
-def _written_by(statement: Any, tables: _Tables) -> str | None:
-    """The first of the tables that a statement writes to, if it does."""
-
-    if not isinstance(statement, visitors.ExternallyTraversible):
-        return None
-    for part in visitors.iterate(statement):
-        found = None
-        if isinstance(part, UpdateBase):
-            # In a query too: WITH can have one.
-            found = next(
-                (name for name in map(name_of, _targets(part)) if name in tables.names), None
-            )
-        elif isinstance(part, TextClause):
-            found = _written_in(_bare(part.text), tables)
-        if found is not None:
-            return found
-    return None
+    if isinstance(statement, visitors.ExternallyTraversible):
+        for part in visitors.iterate(statement):
+            if isinstance(part, UpdateBase):
+                # In a query too: WITH can have one.
+                yield from (name for name in map(name_of, _targets(part)) if name in tables.names)
+            elif isinstance(part, TextClause):
+                yield from _written_in(part.text, tables, database)
 
 
 def _targets(statement: UpdateBase) -> Iterator[TableClause]:
@@ -1086,15 +1075,12 @@ def _targets(statement: UpdateBase) -> Iterator[TableClause]:
             yield from (part for part in visitors.iterate(given) if isinstance(part, TableClause))
 
 
-def _written_in(text: str, tables: _Tables) -> str | None:
-    """The first of the tables that a text writes to, if it does."""
+def _written_in(text: str, tables: _Tables, database: str) -> Iterator[str]:
+    """Those of the tables that a text writes to."""
 
-    for written in _WRITING_TEXT.finditer(text):
-        for name in _NAME.findall(written[written.lastindex or 0]):
-            name = name.strip('"`[]')
-            if name.lower() in tables.words:
-                return str(name)
-    return None
+    for writing in read(text, database).writings:
+        for word in writing.names:
+            yield from tables.words.get(word, ())
 
 
 # -- What is wrong -----------------------------------------------------------------------------
@@ -1126,15 +1112,7 @@ _BEHIND = (
     "The session has read this {} from another database than it writes to, which does not have "
     "what is stored now. Give the write a session that reads from where it writes."
 )
-_BULK = (
-    "A statement writes to {!r}, and the block that is open could not tell which rows it changes. "
-    "Change the objects instead, or run the statement outside of the block."
-)
-_ENDS = (
-    "This statement ends the transaction of the block, with what nobody has decided: {!r}. Run it "
-    "before the block or after it. To store what the block did so far, call commit() of the "
-    "session."
-)
+_STORE = "To store what the block did so far, call commit() of the session."
 _COMMITTED = (
     "The connection was to be committed in an open block, with what nobody has decided, and is "
     "given up. Call commit() of the session, which has the block decided first."

@@ -363,6 +363,7 @@ class FastAPIAuthorizer:
         schema: ColumnsSchema,
         *,
         deletes: bool = False,
+        allow_bulk: bool = False,
         hidden_without: str | None = None,
     ) -> WriteDependency:
         """Return a dependency for a route that stores objects of SQLAlchemy: a write.
@@ -385,7 +386,8 @@ class FastAPIAuthorizer:
         block makes of it. A denial undoes the block, and is answered as in
         :meth:`require`. An object that does not exist is a 404, and so is one
         for which the subject does not have the action ``hidden_without``.
-        ``deletes=True`` is for a route that deletes the object.
+        ``deletes=True`` is for a route that deletes the object, and ``allow_bulk=True``
+        for one that sends bulk statements to its table, too, which nobody decides.
 
         Someone whom the policies refuse whatever is stored is refused before
         the handler runs. In a route's ``dependencies=[...]`` nothing would take
@@ -421,6 +423,7 @@ class FastAPIAuthorizer:
                 schema,
                 framework,
                 deletes=deletes,
+                allow_bulk=allow_bulk,
                 hidden=seeing,
             )
             try:
@@ -428,7 +431,7 @@ class FastAPIAuthorizer:
             except _Denied as refused:
                 await self._refuse(request, refused.decision)
 
-        return _guard(dependency, action, gives="write")
+        return _guard(dependency, action, gives="write", allow_bulk=allow_bulk)
 
     async def _refuse(self, request: Request, decision: Decision) -> NoReturn:
         if self.denial_handler is not None:

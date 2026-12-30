@@ -105,18 +105,28 @@ def filtered_action(
 class WriteAction:
     """An action that stores objects, and is decided on what it makes of them, too."""
 
-    note: ClassVar[str] = "decided on what it stores, too"
-
     action: str
     using: str | None = None
+    deletes: bool = False
+    allow_bulk: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.action, str) or not self.action:
             raise TypeError("write_action requires a non-empty action string.")
 
+    @property
+    def note(self) -> str:
+        # Not at the top: whoever serves requests need not import what audits the routes.
+        from ..routes import _BULK_NOTE
 
-def write_action(action: str, *, using: str | None = None) -> WriteAction:
-    """Mark an action in ``access_gate_actions`` as one that creates or changes objects.
+        decided = "decided on what it stores, too"
+        return f"{decided}, but {_BULK_NOTE}" if self.allow_bulk else decided
+
+
+def write_action(
+    action: str, *, deletes: bool = False, allow_bulk: bool = False, using: str | None = None
+) -> WriteAction:
+    """Mark an action in ``access_gate_actions`` as one that creates, changes or deletes objects.
 
     It is decided as ``DjangoAuthorizer.writing()`` does it, with the handler of
     the view as the block: in a transaction, on the object that
@@ -126,10 +136,13 @@ def write_action(action: str, *, using: str | None = None) -> WriteAction:
     serializer changes for that.
 
     ``access_gate_schema`` of the view says what the resource of an object is.
-    ``using`` names the database of the transaction if the routers do not.
+    ``deletes``, ``allow_bulk`` and ``using`` are those of ``writing()``:
+    whether the handler may delete the object, whether it may send statements
+    that do not say which rows they change, and which database the transaction
+    is on if the routers do not say it.
     """
 
-    return WriteAction(action, using)
+    return WriteAction(action, using, deletes, allow_bulk)
 
 
 def _view_name(view: object) -> str:
@@ -200,6 +213,8 @@ class _Requirement:
                 entry.action,
                 view.access_gate_schema,
                 resource_of=_own_resolver(view),
+                deletes=entry.deletes,
+                allow_bulk=entry.allow_bulk,
                 using=entry.using,
             )
             write.refuse_early()
@@ -349,8 +364,8 @@ def _undecided(request: Any, view: Any) -> bool:
         problem = (
             "%s handled %r without storing an object that %r could be decided on, so it is "
             "undone and the response was replaced with 403. Name an object that exists by "
-            "get_object() or check_object_permissions(). What bulk_create() stores and what "
-            "get_or_create() finds is not seen."
+            "get_object() or check_object_permissions(). One that get_or_create() has found is "
+            "not stored by that, and what bulk_create() stores nobody decides."
         )
     else:
         problem = (
@@ -399,7 +414,8 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
           which is decided on the object as it is stored and on what the view
           makes of it: a client who sends another owner or another tenant is
           refused, and what the view has stored is undone. Whoever may do it
-          to no object at all is refused before the view runs.
+          to no object at all is refused before the view runs. With
+          ``deletes=True`` the view may delete the object that it has got.
 
     ``access_gate_schema``
         What the resource of a row is, as

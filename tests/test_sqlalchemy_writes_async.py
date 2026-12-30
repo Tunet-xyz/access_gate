@@ -156,6 +156,28 @@ def test_a_loaded_object_a_new_one_and_a_deleted_one(database: Any) -> None:
     }
 
 
+def test_a_statement_that_nobody_has_to_decide(database: Any) -> None:
+    trail = Trail()
+    others = update(Paper).where(Paper.id != 1).values(title="other")
+
+    async def scenario(engine: AsyncEngine) -> None:
+        async with AsyncSession(engine) as session:
+            with pytest.raises(RuntimeError, match="A statement writes to 'paper'"):
+                async with guarded(UPDATE, trail)(session, Paper, 1):
+                    await session.execute(others)
+            await session.rollback()
+            async with guarded(UPDATE, trail, allow_bulk=True)(session, Paper, 1) as paper:
+                paper.title = "first"
+                await session.execute(others)
+            await session.commit()
+
+    run(database, scenario)
+    assert {key: row[1] for key, row in stored(database).items()} == {
+        key: "first" if key == 1 else "other" for key in AT_FIRST
+    }
+    assert trail.told == [(True, "editors", "written")]
+
+
 def test_the_session_of_a_registry(database: Any) -> None:
     async def scenario(engine: AsyncEngine) -> None:
         scoped = async_scoped_session(async_sessionmaker(engine), scopefunc=asyncio.current_task)
