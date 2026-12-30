@@ -204,6 +204,24 @@ class Reports(AccessGateViewMixin, ViewSet):
     def publish(self, request: Any, pk: str | None = None) -> None: ...
 
 
+class OwnChecks(Reports):
+    def check_permissions(self, request: Any) -> None:
+        return None
+
+
+class ChecksOfABase:
+    def check_permissions(self, request: Any) -> None:
+        return None
+
+
+class BaseChecks(AccessGateViewMixin, ChecksOfABase, APIView):
+    permission_classes = [AccessGatePermission]
+    access_gate_authorizer = authz
+    access_gate_actions = {"get": "api:read"}
+
+    def get(self, request: Any) -> None: ...
+
+
 @api_view(["GET", "POST"])
 @authz.require("function:use")
 def api_function(request: Any) -> None: ...
@@ -252,6 +270,8 @@ urlpatterns = [
     path("negated/", Negated.as_view()),
     path("dynamic/", Dynamic.as_view()),
     path("skips/", SkipsChecks.as_view()),
+    path("own-checks/", OwnChecks.as_view({"get": "list"})),
+    path("base-checks/", BaseChecks.as_view()),
     path("plain/", Plain.as_view()),
     path(
         "configured-in-urls/",
@@ -348,6 +368,11 @@ def test_a_drf_view_that_replaces_the_permission_checks_is_only_declared() -> No
     ]
     assert routes_["/skips/"][0][1] == "declared"
     assert routes_["/skips/"][0][3].startswith("initial() is overridden")
+    # The mixin has a check_permissions() that calls the next one: that one counts.
+    assert routes_["/v1/reports/"][0][1] == "guarded"
+    for path_ in ("/own-checks/", "/base-checks/"):
+        assert routes_[path_][0][1] == "declared"
+        assert routes_[path_][0][3].startswith("check_permissions() is overridden")
 
 
 def test_viewsets_and_function_api_views() -> None:

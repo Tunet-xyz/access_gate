@@ -309,7 +309,7 @@ See [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/b
 ## Filtering lists by policy
 
 A list view asks which resources a subject may read, not whether they may read
-one. `engine.resource_filter()` turns the same policies into a condition on
+one. `engine.enforce_filter()` turns the same policies into a condition on
 stored columns, so the list and the detail view cannot drift apart:
 
 ```python
@@ -324,7 +324,7 @@ DOCUMENTS = model_schema(
 
 
 def list_documents(subject):
-    rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
+    rows = engine.enforce_filter(subject, "document:read", DOCUMENTS)
     return filter_queryset(Document.objects.all(), rows)
 
 
@@ -340,7 +340,16 @@ certainty (a custom policy, a custom operator, a comparison between two stored
 columns) raises `FilterNotSupported`; nothing is approximated. That includes
 text: to MySQL's default collation the tenants `acme` and `ACME` are one, and to
 the filter they are two. `access_gate.adapters.sqlalchemy` does the same for
-SQLAlchemy 2. New after 1.2. See
+SQLAlchemy 2.
+
+A subject who has no access at all, such as one whose session has expired, is
+refused with the denial of the policy that says so, and not shown an empty
+list. Each list is one audited decision. `engine.resource_filter()` gives the
+same filter without either, for the choices of a form field or a count. In a
+view, [`require_filter()`](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md#lists)
+of the Django, FastAPI and Flask adapters does it all, and in Django REST
+Framework `filtered_action()`, which also answers with a 403 when a view forgets
+the filter. New after 1.2. See
 [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md).
 
 ## Application-defined policies
@@ -455,7 +464,7 @@ without policy evaluation through the same audit path.
 
 - [Django REST Framework, FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md):
   a permission class, a dependency and a decorator that refuse a request unless
-  a policy allows it.
+  a policy allows it, and give a list view the rows that the policies allow.
 - [The `accessgate` command](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md): validate, lint, test,
   explain, fingerprint, sign and verify policy files in a terminal or in CI,
   and JSON Schemas that give editors completion and checking for policy files.

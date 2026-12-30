@@ -9,9 +9,13 @@ import importlib.util
 import json
 import logging
 import re
-from collections.abc import Iterator
+import time
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -506,6 +510,109 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     # Dataclasses look their module up by name, so run the recipe as a script.
     code = compile(recipe["code"], f"recipe:{name}", "exec", dont_inherit=True)
     exec(code, {"__name__": "__main__"})  # noqa: S102
+
+
+@pytest.fixture
+def with_table(request: pytest.FixtureRequest) -> Iterator[Callable[[str, str], Any]]:
+    """Runs a recipe that defines a Django model, and creates the model's table."""
+
+    pytest.importorskip("django")
+    from django.db import connection
+
+    made = []
+
+    def ready(recipe: str, model: str) -> Any:
+        names: dict[str, Any] = {"__name__": "__main__"}
+        code = compile(REFERENCE["recipes"][recipe]["code"], recipe, "exec", dont_inherit=True)
+        with warnings.catch_warnings():
+            # The test that runs every recipe has defined the model as well.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            exec(code, names)  # noqa: S102
+        with connection.schema_editor() as editor:
+            editor.create_model(names[model])
+        made.append(names[model])
+        return SimpleNamespace(**names)
+
+    # pytest-django, where it is installed, blocks the database by default.
+    django = request.config.pluginmanager.hasplugin("django")
+    blocker = request.getfixturevalue("django_db_blocker") if django else None
+    with blocker.unblock() if blocker else nullcontext():
+        yield ready
+        for model in made:
+            with connection.schema_editor() as editor:
+                editor.delete_model(model)
+
+
+def test_the_django_recipe_lists_what_is_the_callers(with_table: Callable[[str, str], Any]) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.test import RequestFactory
+
+    page = with_table("django_view_authorization", "Invoice")
+    hers, _, _ = (
+        page.Invoice.objects.create(owner_id=owner, total=total)
+        for owner, total in ((7, 10), (8, 20), (None, 30))
+    )
+
+    def ask(verified: bool) -> Any:
+        now = time.time()
+        evidence = {
+            "schema": "session-armor.assurance/v1",
+            "status": "trusted" if verified else "invalid",
+            "reason": "validated",
+            "subject_identifier": "7",
+            "session_identifier": "session",
+            "established_at": now - 60,
+            "verified_at": now,
+            "last_activity_at": now,
+            "binding_factors": ["user_agent"],
+            "claims_bound": True,
+            "authentication": {},
+        }
+        asked = RequestFactory().get("/invoices")
+        asked.user = SimpleNamespace(pk=7, is_authenticated=True)
+        asked.session_assurance = SimpleNamespace(to_authorization_context=lambda: evidence)
+        return page.invoice_list(asked)
+
+    listed = json.loads(ask(verified=True).content)
+    assert listed == {"invoices": [{"id": hers.pk, "total": "10.00"}]}
+    with pytest.raises(PermissionDenied):
+        ask(verified=False)
+
+
+def test_the_rest_framework_recipe_lists_what_is_the_callers(
+    with_table: Callable[[str, str], Any],
+) -> None:
+    pytest.importorskip("rest_framework")
+    from rest_framework.test import APIRequestFactory, force_authenticate
+
+    page = with_table("drf_filtered_list", "Report")
+    hers, theirs, nobodys = (
+        page.Report.objects.create(owner_id=owner, title=title)
+        for owner, title in ((7, "hers"), (8, "theirs"), (None, "nobody's"))
+    )
+    ann = SimpleNamespace(pk=7, is_authenticated=True)
+    auditor = SimpleNamespace(pk=9, is_authenticated=True, access_gate_roles=["auditor"])
+
+    def ask(user: Any, method: str = "get", pk: int | None = None) -> Any:
+        asked = getattr(APIRequestFactory(), method)("/", {"title": "new"}, format="json")
+        force_authenticate(asked, user)
+        actions = {"get": "list", "post": "create"}
+        if pk is not None:
+            actions = {"get": "retrieve", "patch": "partial_update", "delete": "destroy"}
+        return page.ReportViewSet.as_view(actions)(asked, **({} if pk is None else {"pk": pk}))
+
+    assert [each["title"] for each in ask(ann).data] == ["hers"]
+    assert [each["title"] for each in ask(auditor).data] == ["hers", "theirs", "nobody's"]
+    assert ask(None).status_code in (401, 403)
+    # A hidden report is one that does not exist. One that may be read is not hidden.
+    for method in ("get", "patch"):
+        hidden, missing = ask(ann, method, theirs.pk), ask(ann, method, 0)
+        assert (hidden.status_code, hidden.data) == (404, missing.data)
+    assert ask(auditor, "get", nobodys.pk).status_code == 200
+    assert ask(auditor, "patch", nobodys.pk).status_code == 403
+    assert ask(ann, "patch", hers.pk).data["title"] == "new"
+    # What the recipe says of actions that it does not list.
+    assert [ask(ann, "post").status_code, ask(ann, "delete", hers.pk).status_code] == [403, 403]
 
 
 def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:

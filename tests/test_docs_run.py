@@ -905,11 +905,174 @@ def test_the_guide_to_frameworks_with_django_rest_framework(stored: Any) -> None
     assert ask(stranger, "retrieve", pk=kept.pk) == 403
 
 
+# Whoever owns a document may do everything with it, and everyone read a published one.
+LISTED = [
+    OwnerPolicy(
+        actions={"document.read", "document.update", "document.delete"},
+        on_miss=MissEffect.ABSTAIN,
+    ),
+    AttributePolicy(
+        ResourceAttribute("status").equals("published"),
+        actions={"document.read"},
+        on_no_match=MissEffect.ABSTAIN,
+        name="published",
+    ),
+    AuthenticatedPolicy(actions={"document.create"}),
+    AttributePolicy(
+        ResourceAttribute("tenant_id").equals(SubjectAttribute("tenant_id")),
+        actions={"project.use"},
+        name="own projects",
+    ),
+]
+VISITOR = SimpleNamespace(pk=None, is_authenticated=False)
+
+
+def test_the_guide_to_lists_with_django_rest_framework(stored: Any) -> None:
+    pytest.importorskip("rest_framework")
+    from rest_framework.test import APIRequestFactory, force_authenticate
+
+    reports, view, serializer, *_ = read("docs/frameworks.md")
+    names = {"Document": stored.Document, "Project": stored.Project}
+    page = run(reports, serializer, view, engine=AuthorizationEngine(LISTED), **names)
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada l.", "bob l."))
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    acme, globex = (stored.Project.objects.create(tenant_id=name) for name in ("acme", "globex"))
+    mine, theirs, published = (
+        stored.Document.objects.create(owner=owner, status=status)
+        for owner, status in ((ada, "draft"), (bob, "draft"), (bob, "published"))
+    )
+
+    class Documents(page.DocumentViewSet):  # type: ignore[misc,name-defined]
+        queryset = stored.Document.objects.filter(owner__in=[ada, bob]).order_by("pk")
+
+    one = {"get": "retrieve", "patch": "partial_update", "delete": "destroy"}
+
+    def ask(method: str, pk: int | None = None, user: Any = ada, **fields: object) -> Any:
+        request = getattr(APIRequestFactory(), method)("/", fields, format="json")
+        force_authenticate(request, user)
+        served = Documents.as_view({"get": "list", "post": "create"} if pk is None else one)
+        return served(request, **({} if pk is None else {"pk": pk}))
+
+    assert [each["id"] for each in ask("get").data] == [mine.pk, published.pk]
+    # What is published is for everyone. What is not is for nobody without an account.
+    assert [each["id"] for each in ask("get", user=None).data] == [published.pk]
+    assert ask("post", user=None, status="draft").status_code == 403
+    for method in ("get", "patch", "delete"):
+        hidden, missing = ask(method, theirs.pk), ask(method, 0)
+        assert (hidden.status_code, hidden.data) == (missing.status_code, missing.data)
+        assert hidden.status_code == 404
+    assert ask("patch", published.pk, status="draft").status_code == 403
+    assert ask("patch", mine.pk, status="sent").data["status"] == "sent"
+
+    # A project of another tenant is one that does not exist.
+    assert ask("post", status="draft", project=acme.pk).status_code == 201
+    foreign, missing = (ask("post", status="draft", project=pk) for pk in (globex.pk, 0))
+    assert (foreign.status_code, missing.status_code) == (400, 400)
+    said = [str(answer.data["project"][0]) for answer in (foreign, missing)]
+    assert said[0].replace(str(globex.pk), "0") == said[1]
+
+
+def test_the_guide_to_lists_with_django(stored: Any) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.test import RequestFactory, override_settings
+
+    _, _, _, _, _, listed, *_ = read("docs/frameworks.md")
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada d.", "bob d."))
+    for owner, status in ((ada, "draft"), (bob, "draft"), (bob, "published")):
+        stored.Document.objects.create(owner=owner, status=status)
+    page = run(listed, engine=AuthorizationEngine(LISTED), Document=stored.Document)
+    every = "{% for one in LISTED %}{{ one.owner }}: {{ one.status }}; {% endfor %}"
+    named = {"documents.html": "documents", "filtering_tests/document_list.html": "page_obj"}
+    pages = {name: every.replace("LISTED", rows) for name, rows in named.items()}
+    engine = {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "OPTIONS": {"loaders": [("django.template.loaders.locmem.Loader", pages)]},
+    }
+
+    def ask(view: Any, user: Any) -> str:
+        request = RequestFactory().get("/")
+        request.user = user
+        answer = view(request)
+        return (answer.render() if hasattr(answer, "render") else answer).content.decode()
+
+    with override_settings(TEMPLATES=[engine]):
+        for route in page.urlpatterns:
+            for user, hers in ((ada, True), (bob, False), (VISITOR, False)):
+                shown = ask(route.callback, user)
+                assert "bob d.: published" in shown
+                assert ("ada d.: draft" in shown) is hers
+                assert ("bob d.: draft" in shown) is (user is bob)
+
+    may_change = page.authorizer.require_filter("document.update", page.DOCUMENTS)
+    with pytest.raises(PermissionDenied):
+        ask(may_change(lambda request, rows: pytest.fail("the view ran")), VISITOR)
+
+
+def test_the_guide_to_lists_with_fastapi_and_flask() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("flask")
+    from typing import Annotated
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
+
+    _, _, _, _, _, _, in_fastapi, in_flask, *_ = read("docs/frameworks.md")
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Document(Base):
+        __tablename__ = "document"
+        id = mapped_column(sa.Integer, primary_key=True)
+        owner_id = mapped_column(sa.Integer)
+        status = mapped_column(sa.String(20))
+
+    database = sa.create_engine(
+        "sqlite://", poolclass=sa.pool.StaticPool, connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(database)
+    with Session(database) as session:
+        for owner, status in ((7, "draft"), (8, "draft"), (8, "published")):
+            session.add(Document(owner_id=owner, status=status))
+        session.commit()
+
+        who = SimpleNamespace(subject=person("7"))
+        brought = {
+            "engine": AuthorizationEngine(LISTED),
+            "Document": Document,
+            "Database": Annotated[Session, fastapi.Depends(lambda: session)],
+            "database": session,
+        }
+        page = run(in_fastapi, current_subject=lambda request: who.subject, **brought)
+        flask_names = {"DOCUMENTS": page.DOCUMENTS, "current_subject": lambda: who.subject}
+        other = run(in_flask, **flask_names, **brought)
+        with TestClient(page.app) as client:
+            assert client.get("/documents").json() == [1, 3]
+            assert other.app.test_client().get("/documents").json == [1, 3]
+            who.subject = Subject("", authenticated=False)
+            # What is published is public, so there is a list for everyone.
+            assert client.get("/documents").json() == [3]
+            assert other.app.test_client().get("/documents").json == [3]
+
+    # What the guide warns of: a filter that nothing receives.
+    guard = page.authorizer.require_filter("document.read", page.DOCUMENTS)
+    page.app.get("/every", dependencies=[fastapi.Depends(guard)])(lambda: "every row")
+    [listed, every] = (
+        next(row for row in routes.fastapi_routes(page.app).routes if row.path == path)
+        for path in ("/documents", "/every")
+    )
+    assert (listed.actions, every.actions) == (("document.read",), ())
+    assert every.status is routes.RouteStatus.UNGUARDED
+    [listed] = [row for row in routes.flask_routes(other.app).routes if row.path == "/documents"]
+    assert listed.actions == ("document.read",)
+
+
 def test_the_guide_to_frameworks_with_fastapi() -> None:
     fastapi = pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    _, start, _, challenged, _, _, checked, _ = read("docs/frameworks.md")
+    _, _, _, start, _, _, _, _, challenged, _, _, checked, _ = read("docs/frameworks.md")
     who = SimpleNamespace(user=None, session_assurance=None)
 
     async def load_report(identifier: str) -> Any:
@@ -953,7 +1116,7 @@ def test_the_guide_to_frameworks_with_fastapi() -> None:
 
 def test_the_guide_to_frameworks_with_flask() -> None:
     flask = pytest.importorskip("flask")
-    _, _, start, _, challenged, *_ = read("docs/frameworks.md")
+    _, _, _, _, start, _, _, _, _, challenged, *_ = read("docs/frameworks.md")
     _, managed, *_ = read("docs/policy-source.md")
     who = SimpleNamespace(user=None, session_assurance=None)
 

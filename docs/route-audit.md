@@ -39,7 +39,7 @@ $ echo $?
 
 | Status | Meaning | Fails the check |
 | --- | --- | --- |
-| `guarded` | The framework runs an AccessGate decision before the handler: the route has an authorizer's `require()`, or a DRF view has `AccessGatePermission`. The actions are listed | no |
+| `guarded` | The framework runs an AccessGate decision before the handler: the route has an authorizer's `require()` or `require_filter()`, or a DRF view has `AccessGatePermission`. The actions are listed | no |
 | `declared` | The handler says it asks inside (`@checks_inside`). The audit takes your word; it cannot see the call | only with `strict` |
 | `exempt` | Public on purpose, with the reason: `@exempt("...")` on the view, or a pattern in `exempt=` | no |
 | `unguarded` | None of the above. A route the audit cannot read is unguarded too | yes |
@@ -48,6 +48,10 @@ When a route has several, a guard counts before a declaration and a
 declaration before an exemption.
 
 The method `*` stands for every method the route has no other row for.
+
+A route with [`require_filter()`](frameworks.md#lists) has the note `a list: the
+handler applies the filter it is given`. Whether it does is for a test to show:
+one with a caller who may see some of the rows, and not all.
 
 ## Saying what the audit cannot see
 
@@ -117,7 +121,9 @@ for them, with the method `*`.
 `AccessGatePermission`, alone or combined with `&`. The classes given to
 `as_view(...)` in the URLconf are the ones read. Each method or ViewSet action
 shows the action from `access_gate_actions`; one with no entry is guarded
-too, because the permission denies it, and says so. A ViewSet's own `post()`
+too, because the permission denies it, and says so. An `object_action()` has the
+note `decided for each object`, and a `filtered_action()` the note `only the rows
+that the policies allow`. A ViewSet's own `post()`
 is a row even when the routes map no action to `POST`, because DRF calls it.
 These are not guarded:
 
@@ -139,7 +145,10 @@ reported as `exempt`.
 
 **FastAPI.** A route that depends on `FastAPIAuthorizer.require()`: in its
 parameters, in `dependencies=[...]` of the route, of a router that includes
-it, or of the application, or inside another dependency. The application's
+it, or of the application, or inside another dependency. A `require_filter()`
+counts only where a parameter takes the filter: in `dependencies=[...]` nobody
+gets it, so the handler shows every row, and the route is `unguarded` with a
+note. The application's
 `dependency_overrides` are read as FastAPI reads them: a guard that is
 replaced there when the audit runs, or whose parent is, guards nothing, and
 the route is `unguarded` with a note. A replacement that asks counts. Mounted
@@ -197,6 +206,14 @@ handler is behind it.
 
 **The fix is to put the guard outermost.** A cache under the guard is behind
 the decision.
+
+Not so for a list. A cache of pages under `require_filter()` goes by the
+address, and answers the next caller with the rows of the one before. Such a
+route is `declared` too, with the note `a cache below the filter can answer with
+the rows of another caller`. Leave the page out of the cache, or cache it for each
+user ([lists](frameworks.md#lists)). A cache that goes by the arguments of the
+view, as `memoize()` of Flask-Caching does, has the filter among them: vouch for
+it with `@passes_through`, as shown below.
 
 Known to call through, so a guard under them stays `guarded`: Django's
 `csrf_exempt`, `csrf_protect`, `ensure_csrf_cookie`, `requires_csrf_token`,

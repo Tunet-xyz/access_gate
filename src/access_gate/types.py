@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
 _MAX_VALUE_DEPTH = 64
@@ -225,6 +225,12 @@ def _freeze_mapping(value: Mapping[str, object], *, field_name: str) -> Mapping[
     if not isinstance(frozen, Mapping):  # pragma: no cover - guarded above
         raise TypeError(f"{field_name} could not be snapshotted as a mapping.")
     return cast(Mapping[str, object], frozen)
+
+
+# The policy of a decision that gives a subject a list, whose metadata say how
+# much of it the filter lets through.
+_FILTER_POLICY: Final = "access_gate.filter"
+_EXTENTS: Final = frozenset({"all", "some", "none"})
 
 
 def _plain_text(value: str) -> str:

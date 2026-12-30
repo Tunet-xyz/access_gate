@@ -52,6 +52,14 @@ def action_names(actions: object) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _failed(policy: object, error: Exception) -> Decision:
+    return Decision.deny(
+        "A policy failed during evaluation.",
+        policy=getattr(policy, "name", type(policy).__name__),
+        metadata={"error_type": type(error).__name__},
+    )
+
+
 class ErrorMode(str, Enum):
     """How extension failures are handled."""
 
@@ -182,13 +190,7 @@ class AuthorizationEngine:
                         type(error).__name__,
                     )
                 if self._policy_error_mode is ErrorMode.DENY:
-                    decisions.append(
-                        Decision.deny(
-                            "A policy failed during evaluation.",
-                            policy=getattr(policy, "name", type(policy).__name__),
-                            metadata={"error_type": type(error).__name__},
-                        )
-                    )
+                    decisions.append(_failed(policy, error))
                 else:
                     ignored.append(_as_text(getattr(policy, "name", type(policy).__name__)))
                 continue
@@ -247,12 +249,48 @@ class AuthorizationEngine:
         :func:`access_gate.filtering.resource_filter`.
 
         Building a filter writes no audit event: it is a query, not a decision
-        about one resource.
+        about one resource. To answer a request with the list, use
+        :meth:`enforce_filter`, which decides about the list and is audited.
         """
 
         from .filtering import resource_filter
 
         return resource_filter(
+            self,
+            subject,
+            action,
+            schema,
+            context=context,
+            action_attributes=action_attributes,
+            resource_independent=resource_independent,
+            max_in_values=max_in_values,
+        )
+
+    def enforce_filter(
+        self,
+        subject: Subject,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """Return the filter for a list, or raise :class:`AuthorizationDenied`.
+
+        :meth:`resource_filter` for the endpoint that answers with the list.
+        It is audited as one decision about the list, and it refuses a subject
+        who may see nothing for a reason of their own: a session that is not
+        verified, a missing role, no tenant, no policy that allows the action,
+        nobody signed in. A subject who may see resources and has none yet
+        gets the filter, and with it an empty list. See
+        :func:`access_gate.filtering.enforce_filter`.
+        """
+
+        from .filtering import enforce_filter
+
+        return enforce_filter(
             self,
             subject,
             action,

@@ -229,6 +229,42 @@ def test_attributes_roles_context_and_other_metadata_are_never_logged(
     ]
 
 
+@pytest.mark.parametrize("rows", ["all", "some", "none"])
+def test_a_list_says_how_much_of_it_there_is(rows: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="access_gate.audit")
+    decision = Decision.allow("Listed.", policy="access_gate.filter", metadata={"rows": rows})
+
+    LoggingAuditSink().record(request(resource=Resource("report")), decision)
+
+    ((_, event),) = logged(caplog)
+    assert (event["rows"], event["resource_kind"], event["resource_id"]) == (rows, "report", None)
+
+
+@pytest.mark.parametrize(
+    ("policy", "rows"),
+    [
+        # What another policy calls "rows" is its own affair.
+        ("role", "all"),
+        (None, "all"),
+        ("access_gate.filter", "metadata-secret"),
+        ("access_gate.filter", ("all",)),
+        ("access_gate.filter", {"all": "metadata-secret"}),
+        ("access_gate.filter", None),
+    ],
+)
+def test_other_metadata_named_rows_are_not_logged(
+    policy: str | None, rows: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="access_gate.audit")
+
+    LoggingAuditSink().record(
+        request(), Decision.allow("Listed.", policy=policy, metadata={"rows": rows})
+    )
+
+    assert "rows" not in logged(caplog)[0][1]
+    assert "secret" not in caplog.records[0].getMessage()
+
+
 def test_a_policy_set_id_that_is_not_a_string_is_not_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -151,6 +151,7 @@ logger keeps its text and its traceback.
 | `policy` | `authorizations.policy.name` | `rule.name` |
 | `policy_set_id` | `authorizations.policy.version` | `rule.ruleset` |
 | `reason` | `status_detail` | `event.reason` |
+| `rows`, of [a list](filtering.md#who-gets-a-list) | `unmapped.rows` | `access_gate.rows` |
 
 In an impersonated session the person who acted is `actor.user.uid` (OCSF) and
 `user.id` (ECS), and the user in whose place they acted is `unmapped.subject`
@@ -182,6 +183,7 @@ as Kibana takes it.
 | Someone was refused. Count it by user: many within minutes are someone trying doors, or a broken client | `class_uid = 6003 and disposition_id = 26` | `event.category : "api" and event.type : "denied"` |
 | No policy speaks for the action: a request nobody planned for, or a policy set that lacks a rule | `authorizations.policy.name = "access_gate.default_deny"` | `rule.name : "access_gate.default_deny"` |
 | The application could not tell who asked, or for what | `authorizations.policy.name = "access_gate.resolver"` | `rule.name : "access_gate.resolver"` |
+| Someone was given every resource of a kind. Compare it with those who should be | `authorizations.policy.name = "access_gate.filter" and unmapped.rows = "all"` | `rule.name : "access_gate.filter" and access_gate.rows : "all"` |
 | Someone acted in a user's place | `class_uid = 6003 and unmapped.subject = *` | `event.category : "api" and user.effective.id : *` |
 | A line could not be read | `class_uid = 6008 and activity_id = 2` | `event.module : "access_gate" and event.kind : "pipeline_error"` |
 

@@ -13,6 +13,9 @@ All adapters share these rules:
 - **The client learns nothing.** A denial is a plain 403. The reason and the
   deciding policy go to the audit sink only.
 - **Every decision is audited**, through the engine.
+- **A list is guarded too.** [`require_filter()`](#lists), or in Django REST
+  Framework [`filtered_action()`](#lists-and-objects), refuses who has no
+  access and gives the view the rows that the policies allow.
 - **Resolver failures follow `resolver_error_mode`.** `ErrorMode.RAISE` (the
   default) lets an exception from your subject or resource resolver propagate
   as a server error. `ErrorMode.DENY` turns it into a denial recorded under the
@@ -62,36 +65,133 @@ plain `APIView` the keys are lower-case HTTP methods (`"get"`, `"post"`,
   `get_access_gate_resource(obj)`. DRF asks for that decision when the view
   calls `get_object()` (or `check_object_permissions()` directly).
 
-**The mixin is required for object actions.** DRF only checks object
-permissions when the view asks. A view that handles `retrieve` without calling
-`get_object()` would otherwise answer with no decision at all.
-`AccessGateViewMixin` catches that: if the response is ready and the object
-decision was never made, it logs an error and answers 403. The permission
-class denies an object action on a view without the mixin, before the view
-runs. List the mixin before the DRF class; the other order raises `TypeError`
-when the class is created.
+**Use the mixin on every view.** It refuses what nobody decided, and logs the
+mistake:
 
-The mixin is a safety net, not the control: by the time it acts the view has
-run, so anything the view did besides database writes under `ATOMIC_REQUESTS`
-has happened. Call `get_object()` before acting on an object.
+- **The permission class is missing.** `access_gate_actions` lists an action and
+  `AccessGatePermission` did not decide it, or denied it and another permission
+  let the request through. The mixin answers 403 before the view runs. An action
+  that is not listed stays as public as its own permission makes it, as with
+  `@action(permission_classes=[AllowAny])`.
+- **The view never asked about the object.** DRF only checks object permissions
+  when the view asks. A view that handles `retrieve` without calling
+  `get_object()` would otherwise answer with no decision at all. The mixin
+  replaces that answer with a 403.
+
+The second is a safety net, not the control: by then the view has run, so
+anything it did besides database writes under `ATOMIC_REQUESTS` has happened. Call
+`get_object()` before acting on an object. The permission class denies an object
+action on a view without the mixin, before the view runs.
+
+List the mixin before the DRF class; the other order raises `TypeError` when the
+class is created.
 
 Things to know:
 
 - If a report can be without an owner, pass `None` for it. `str(None)` is the
   text `None`, which is an owner like any other.
 - The object is loaded before it is decided, so a caller who would be denied
-  can tell a missing object (404) from a forbidden one (403). Filter the
-  queryset when that matters.
+  can tell a missing object (404) from a forbidden one (403), unless the view
+  says that [some objects are hidden](#lists-and-objects).
 - One allowed object decision settles the request. A view that loads a second
   object must call `check_object_permissions()` for it too.
 - Do not combine `AccessGatePermission` with another permission using `|`. DRF
-  would let the other one grant what AccessGate denied.
+  would let the other one grant what AccessGate denied. The mixin refuses that,
+  and nothing does on a view without it.
 - DRF's `OPTIONS` metadata and the browsable API ask whether the caller could
   use the view's other methods. On a generic view those probes are decided and
   audited like real requests, so the audit trail can show decisions for actions
   the caller did not attempt.
 - A misconfigured view (no authorizer, no mapping, no resource method) is
   denied and logged at ERROR on `access_gate.adapters.drf`.
+
+### Lists and objects
+
+In AccessGate 1.3 or later. One schema says what the resource of a row is
+([the schema](filtering.md#the-schema)), and the view uses it for its lists and
+for its objects:
+
+```python
+from rest_framework.viewsets import ModelViewSet
+
+from access_gate.adapters.django_orm import model_schema
+from access_gate.adapters.drf import (
+    AccessGatePermission,
+    AccessGateViewMixin,
+    filtered_action,
+    object_action,
+)
+
+DOCUMENTS = model_schema(
+    Document,
+    kind="document",
+    attributes={"owner_id": "owner", "status": "status"},
+    text=["owner_id"],
+)
+
+
+class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
+    queryset = Document.objects.all()
+    serializer_class = DocumentSerializer
+    permission_classes = [AccessGatePermission]
+    access_gate_authorizer = authorizer
+    access_gate_schema = DOCUMENTS
+    access_gate_hidden_without = "document.read"
+    access_gate_actions = {
+        "list": filtered_action("document.read"),
+        "create": "document.create",
+        "retrieve": object_action("document.read"),
+        "update": object_action("document.update"),
+        "partial_update": object_action("document.update"),
+        "destroy": object_action("document.delete"),
+    }
+```
+
+- **`filtered_action("...")`** is for a list. A caller who has no access is
+  refused before the view runs ([who gets a list](filtering.md#who-gets-a-list)).
+  For the others the mixin's `filter_queryset()`, which DRF's `list()` calls,
+  leaves the rows for which the policies allow the action. Search, ordering, the
+  pages and their count see only these. A `list()` of your own calls
+  `self.filter_queryset(...)` as DRF's does, also in a plain `APIView`. One that
+  forgets it answers with a 403, and the mistake is logged. So does one whose
+  answer comes from a cache (`cache_page()` on `list()`), as nothing says for
+  whom it was made.
+- **`access_gate_schema`** takes the place of `get_access_gate_resource(obj)`. A
+  view that has that method too uses it for its objects.
+- **`access_gate_hidden_without`** names the action without which nobody learns
+  that an object exists. An object that the caller may not read is answered like
+  one that does not exist, whatever the request wanted with it: a 404 with the
+  same body. Someone who may read it and not change it gets the 403. The audit
+  sink sees the denial in both cases.
+
+**What a request refers to needs a filter as well.** A serializer looks up
+`{"project": 12}` among all projects. A caller could put a document into another
+tenant's project, or find out which ones there are. Leave the field the rows that
+the caller may use:
+
+```python
+from rest_framework.serializers import ModelSerializer
+
+from access_gate.adapters.django_orm import filter_queryset, model_schema
+
+PROJECTS = model_schema(Project, kind="project", attributes=["tenant_id"])
+
+
+class DocumentSerializer(ModelSerializer):
+    class Meta:
+        model = Document
+        fields = ["id", "status", "project"]
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context["request"]
+        rows = authorizer.resource_filter(request, "project.use", PROJECTS)
+        fields["project"].queryset = filter_queryset(Project.objects.all(), rows)
+        return fields
+```
+
+Another tenant's project is now the same validation error as one that does not
+exist.
 
 ## FastAPI and Starlette
 
@@ -193,6 +293,131 @@ registers the guarded view. A denial calls `abort(403)`. The resource resolver
 receives the view's URL arguments by keyword. `authorizer.check(action,
 resource=...)` returns the decision inside a view. Resolvers are synchronous;
 async views are supported.
+
+## Lists
+
+In AccessGate 1.3 or later. `require_filter(action, schema)` guards a view that
+answers with a list. It makes one audited decision, refuses a caller who has no
+access as `require()` does, and gives the view the
+[filter](filtering.md) of the rows that the policies allow. The view has to apply
+it: nothing else can.
+
+In Django the view gets it as the keyword argument `rows`, and a class-based view
+finds it in `self.kwargs`:
+
+```python
+from django.shortcuts import render
+from django.urls import path
+from django.views.generic import ListView
+
+from access_gate.adapters.django import DjangoAuthorizer
+from access_gate.adapters.django_orm import filter_queryset, model_schema
+
+DOCUMENTS = model_schema(
+    Document,
+    kind="document",
+    attributes={"owner_id": "owner", "status": "status"},
+    text=["owner_id"],
+)
+authorizer = DjangoAuthorizer(engine)
+
+
+@authorizer.require_filter("document.read", DOCUMENTS)
+def document_list(request, rows):
+    documents = filter_queryset(Document.objects.all(), rows)
+    return render(request, "documents.html", {"documents": documents})
+
+
+class DocumentList(ListView):
+    model = Document
+    ordering = ["pk"]
+    paginate_by = 50
+
+    def get_queryset(self):
+        return filter_queryset(super().get_queryset(), self.kwargs["rows"])
+
+
+may_list = authorizer.require_filter("document.read", DOCUMENTS)
+urlpatterns = [
+    path("documents/", document_list),
+    path("documents/pages/", may_list(DocumentList.as_view())),
+]
+```
+
+In FastAPI it is a dependency that returns the filter, here for SQLAlchemy:
+
+```python
+from typing import Annotated
+
+from fastapi import Depends, FastAPI
+from sqlalchemy import select
+
+from access_gate import ResourceFilter
+from access_gate.adapters.fastapi import FastAPIAuthorizer
+from access_gate.adapters.sqlalchemy import columns_schema, filter_select
+
+DOCUMENTS = columns_schema(
+    {"owner_id": Document.owner_id, "status": Document.status},
+    kind="document",
+    identifier=Document.id,
+    text=["owner_id"],
+)
+authorizer = FastAPIAuthorizer(engine, current_subject)
+app = FastAPI()
+VisibleDocuments = Annotated[
+    ResourceFilter, Depends(authorizer.require_filter("document.read", DOCUMENTS))
+]
+
+
+@app.get("/documents")
+def list_documents(rows: VisibleDocuments, database: Database) -> list[int]:
+    return list(database.scalars(filter_select(select(Document.id), rows)))
+```
+
+Take it as a parameter, of the handler or of another dependency. In a route's
+`dependencies=[...]` nothing receives the filter, and the handler answers with
+every row; the [route audit](route-audit.md) reports such a route as unguarded.
+In plain Starlette, await the dependency with the request.
+
+In Flask it goes below the route decorator, as `require()` does:
+
+```python
+from flask import Flask, jsonify
+from sqlalchemy import select
+
+from access_gate.adapters.flask import FlaskAuthorizer
+from access_gate.adapters.sqlalchemy import filter_select
+
+authorizer = FlaskAuthorizer(engine, current_subject)
+app = Flask(__name__)
+
+
+@app.get("/documents")
+@authorizer.require_filter("document.read", DOCUMENTS)
+def list_documents(rows):
+    return jsonify(list(database.scalars(filter_select(select(Document.id), rows))))
+```
+
+In Django and Flask, `argument="visible"` gives the keyword argument another
+name. Everywhere, `resource_independent=` and `max_in_values=` are those of
+[`enforce_filter()`](filtering.md#what-can-be-filtered).
+
+**Keep a cache of pages away from such a view.** `cache_page()` in Django and
+`cached()` of Flask-Caching keep one answer for an address. Above the decorator or
+below it, the next caller gets the rows of the one before. Cache per user
+(`vary_on_cookie` under `cache_page()`), or by the arguments of the view, with the
+filter among them (`memoize()` of Flask-Caching, below the decorator). The
+[route audit](route-audit.md) names such a cache.
+
+For a list that is not the answer (the choices of a form field, a count beside
+the page) `resource_filter()` gives the filter inside a view, refuses nobody and
+is not audited:
+
+| | Inside a view |
+| --- | --- |
+| Django, Django REST Framework | `authorizer.resource_filter(request, "project.use", PROJECTS)`, in asynchronous views `await authorizer.aresource_filter(...)` |
+| FastAPI, Starlette | `await authorizer.resource_filter(request, "project.use", PROJECTS)` |
+| Flask | `authorizer.resource_filter("project.use", PROJECTS)` |
 
 ## With SessionArmor
 

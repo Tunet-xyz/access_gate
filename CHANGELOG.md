@@ -296,6 +296,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compared by its characters, as the engine does, also where a collation takes
   `ACME` for `acme`: by default in MySQL and MariaDB, and in a column of
   PostgreSQL or SQLite that declares one. An index still finds the rows.
+- Lists as decisions. `AuthorizationEngine.enforce_filter()` gives the same
+  filter as `resource_filter()`, as one audited decision. A subject who may see
+  no resource at all (their session is not verified, they lack the role, they
+  belong to no tenant, no policy allows the action, they are not signed in) is
+  refused with `AuthorizationDenied` and the denial of the policy that says so,
+  and not shown an empty list. `ManagedPolicySet.enforce_filter()` also refuses
+  once the release has expired. An allowed list is recorded with the policy
+  `access_gate.filter`, and `LoggingAuditSink` adds `rows`: whether the filter
+  lets through `all`, `some` or `none` of the resources.
+- Lists in the framework adapters:
+  - `require_filter(action, schema)` of `DjangoAuthorizer`, `FastAPIAuthorizer`
+    and `FlaskAuthorizer` guards a list view and gives it the filter, as the
+    argument `rows` in Django and Flask and as a dependency's value in FastAPI.
+    `resource_filter()` (`aresource_filter()` in asynchronous Django views)
+    gives it inside a view, unaudited, for the choices of a field or a count.
+  - `access_gate.adapters.drf.filtered_action()`: a list action of a Django REST
+    framework view answers with the rows that the policies allow, and its pages,
+    counts and searches see no others. A view that leaves the filter out answers
+    with a 403, and the mistake is logged.
+  - `access_gate_schema` on a REST framework view says what the resource of a
+    row is, for its lists and its objects. `access_gate_hidden_without` names
+    the action without which an object is answered like one that does not exist.
+  - The route audit knows both. A FastAPI route whose filter no parameter takes
+    is `unguarded`, and a Django or Flask view with a cache of pages below its
+    filter is `declared`: the cache gives one caller's rows to the next.
+- `AccessGateViewMixin` refuses an action of `access_gate_actions` that
+  `AccessGatePermission` did not decide, because `permission_classes` does not
+  have it, or denied while another permission combined with it by `|` let the
+  request through. That is before the view runs, and it is logged. Such a view
+  answered everyone before.
 - `lint_policies()` (`access_gate.analysis`) and `accessgate lint`: mistakes in
   a policy set that hold for every request, found without one. Warnings:
   `unresolvable-path`, `constant-comparison`, `self-comparison`,
@@ -310,7 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the engine, of `AttributePolicy`, `ManagedPolicySet`, the adapters and the
   decision point included.
 - MCP recipes `role_inheritance`, `managed_policy_set`,
-  `filter_list_by_policy`, `filter_sqlalchemy_query`, `lint_policy_set` and
+  `filter_list_by_policy`, `filter_sqlalchemy_query`, `drf_filtered_list`,
+  `fastapi_filtered_list`, `lint_policy_set` and
   `declare_request_schema`, and the workflows `inherit_roles`,
   `reload_policy_set`, `filter_lists`, `lint_policy_set` and
   `declare_request_schema`.

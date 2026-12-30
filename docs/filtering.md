@@ -8,7 +8,7 @@ subject do this to?". Loading every row and deciding each one does not scale,
 and a hand-written `WHERE` clause drifts away from the policies until the list
 shows a row the detail view refuses, or the other way round.
 
-`engine.resource_filter()` evaluates the same policies with the subject, the
+A resource filter comes from the same policies, evaluated with the subject, the
 action and the context known and the resource unknown. What is left is a
 condition on the resource's stored attributes, which a database applies:
 
@@ -29,7 +29,7 @@ DOCUMENTS = model_schema(
 
 
 def list_documents(request):
-    rows = engine.resource_filter(subject_for(request), "document:read", DOCUMENTS)
+    rows = engine.enforce_filter(subject_for(request), "document:read", DOCUMENTS)
     return filter_queryset(Document.objects.all(), rows)
 
 
@@ -42,6 +42,38 @@ The filter matches a resource exactly when `decide()` would allow it, for
 every resource that fits the schema. Where AccessGate cannot be certain of
 that, it raises `FilterNotSupported` and produces no filter. Nothing is
 approximated, widened or narrowed.
+
+The adapters do this for a view: `require_filter()` for
+[Django, FastAPI and Flask](frameworks.md#lists), and `filtered_action()` for
+[Django REST Framework](frameworks.md#lists-and-objects).
+
+## Who gets a list
+
+An empty list says "there is nothing here". That is the wrong answer for
+someone whose session has expired or who lacks a role, and an access that
+nobody recorded is hard to investigate. So there are two calls for the same
+filter:
+
+| | `engine.enforce_filter()` | `engine.resource_filter()` |
+| --- | --- | --- |
+| For | a view that answers with the list | the choices of a form field, a count, a search inside a view |
+| A subject who has no access | `AuthorizationDenied`, with the decision | a filter that matches nothing |
+| The audit sink | one decision about the list | nothing |
+
+`enforce_filter()` refuses a subject who may see nothing for a reason of their
+own, and nobody else:
+
+| The subject | What they get |
+| --- | --- |
+| is denied by a policy whatever the resource is: their session is not verified, a required role is missing, they belong to no tenant | the denial of that policy, with its reason and its metadata, so a [challenge](frameworks.md#with-sessionarmor) works as it does for one resource |
+| asks for an action that no policy allows on any resource of this kind | `access_gate.default_deny` |
+| is not signed in, and nothing is public | `access_gate.default_deny` |
+| may see resources and has none yet, as in a group that shares nothing | the filter, and with it an empty list |
+
+The audited request has the resource's `kind` and no identifier. When the
+subject gets the list, the decision is an allow of the policy
+`access_gate.filter`, and its metadata say under `rows` whether the filter lets
+through `"all"`, `"some"` or `"none"` of the resources.
 
 ## The schema
 
@@ -448,9 +480,12 @@ condition is needed.
 
 ## What a filter does not do
 
-- **It is not a decision.** Building a filter writes nothing to the audit sink.
-  A view that acts on one resource still calls `authorize()` for it; the filter
-  only selects what a list shows.
+- **It does not apply itself.** `enforce_filter()` records that a subject got a
+  list, not which rows a view read. A view that forgets the filter shows them
+  all; only the Django REST Framework adapter can notice that and refuse the
+  answer.
+- **It is not a decision about a resource.** A view that acts on one still calls
+  `authorize()` for it; the filter only selects what a list shows.
 - **It answers for one subject, action and context.** Build it for each
   request. Do not cache it across subjects, or beyond a change of roles,
   attributes or policies.
@@ -472,5 +507,8 @@ condition is needed.
 - **Values in the filter come from the subject and the context.** They reach
   the database as bound parameters through the ORM, never as SQL text.
 
-With a `ManagedPolicySet`, `managed.resource_filter()` uses the release that is
-serving, and matches nothing once that release has expired.
+With a `ManagedPolicySet`, both calls use the release that is serving. Once that
+release has expired, `managed.resource_filter()` matches nothing and
+`managed.enforce_filter()` refuses the list. A `ShadowAuthorizationEngine`
+makes the filter from its own policies and does not compare it with the
+candidate's: two filters can differ and select the same rows.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
@@ -198,6 +199,28 @@ def test_policies_for_other_actions_do_not_take_part() -> None:
 
     assert agrees(engine).is_always
     assert matched(agrees(engine, action="document:write")) == []
+
+
+@pytest.mark.parametrize(
+    ("policy", "remain"),
+    [
+        (OwnerPolicy(actions={READ, "document:write"}), ["1", "6"]),
+        (TenantBoundaryPolicy(actions={READ, "document:write"}), ["1", "2", "3", "6", "8"]),
+        (
+            AttributePolicy(
+                Comparison(ResourceAttribute("status"), "eq", Literal("draft")),
+                actions={READ, "document:write"},
+                name="drafts",
+            ),
+            ["3", "8"],
+        ),
+    ],
+)
+def test_a_policy_for_this_action_among_others_takes_part(policy: Any, remain: list[str]) -> None:
+    engine = AuthorizationEngine([policy, AuthenticatedPolicy()])
+
+    assert matched(agrees(engine)) == remain
+    assert agrees(engine, action="document:delete").is_always
 
 
 def test_roles_are_expanded_through_the_policys_hierarchy() -> None:

@@ -30,6 +30,8 @@ extension failures, abstention, and ambiguous results must not create access.
 | --- | --- | --- |
 | Missing, null, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | A misspelled or mistyped name makes a deny rule that never denies, or a resolver stops supplying what a rule reads | A `RequestSchema` declares what a request holds: `lint_policies(schema=...)` reports every name, value and type in the policies that no request has, and `RequestSchemaPolicy` denies a request that lacks an attribute, holds another type or a value that is not listed. The logged messages hold names and types, never the value of an attribute, and stop after 1,000 | Write the schema from the code that builds the requests, not from the policies, and enforce it. It says nothing about whether a value is true |
+| A list, a count, a page number or a search shows what the policies refuse one by one | `enforce_filter()` makes the condition of a list from the same policies, refuses who has no access, and raises where it cannot be certain; the adapters give it to the view | Apply it before anything counts, orders or searches. Filter what a request refers to as well: the choices of a related field |
+| An answer tells a caller that an object exists, which they may not know | With `access_gate_hidden_without`, a Django REST Framework view answers for a hidden object as for a missing one: a 404 with the same body, whatever the request wanted with it | Elsewhere, answer both alike yourself. Response times, and errors of unique fields when something is created, can still tell |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
 | Role inheritance grants more than intended, or changes policies that were not written for it | `RoleHierarchy` is immutable, bounded and refuses cycles; inherited roles exist only inside a `RolePolicy` that was given the hierarchy, never in the subject, the engine, a deny policy or an ABAC condition | Review a hierarchy like a policy and keep it in trusted configuration; check every policy before expanding roles in a resolver |
 | Policy tampering or stale policy deployment | Canonical fingerprints, signed envelopes, engine-owned `policy_set_id` | Trusted key management, approval and distribution |
@@ -114,9 +116,18 @@ a key-management or cryptography policy.
   of PostgreSQL or SQLite whose model does not declare it. A list of related rows
   has all of them: a share that is
   only marked as deleted, or that has expired, counts until the schema says
-  that it does not. Building a filter is not audited, and a filter does not
-  replace the decision for a resource that is acted on
-  ([filtering lists by policy](filtering.md)).
+  that it does not. A filter does not replace the decision for a resource that
+  is acted on ([filtering lists by policy](filtering.md)).
+- Nothing applies a filter for a view. `enforce_filter()` and `require_filter()`
+  refuse and audit, and hand the filter over; a view that does not use it shows
+  every row to a caller who may see one. In Django REST Framework the answer of
+  such a view becomes a 403. In FastAPI the [route audit](route-audit.md) finds
+  a filter that no parameter takes. Otherwise nobody notices, so test each list
+  with a caller who may see some of its rows. `resource_filter()` is not audited.
+- A cache of pages goes by the address, so it gives the list of one caller to the
+  next. The route audit names Django's `cache_page()` and Flask-Caching's
+  `cached()` around a view with `require_filter()`; it does not see a cache in
+  middleware, in a proxy or in a content delivery network.
 - `ManagedPolicySet` resists rollback only as far as its sequence store does. A
   sequence file that the policy file's writer can write, replace or delete
   defeats it after a restart; with no store the protection lasts one process

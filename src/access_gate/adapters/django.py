@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from functools import partial, wraps
 from inspect import isawaitable
@@ -14,6 +14,7 @@ from django.http import Http404, HttpRequest, JsonResponse
 
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
+from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
@@ -139,6 +140,10 @@ async def _async_value(value: Resolved | Awaitable[Resolved]) -> Resolved:
 class DjangoAuthorizer:
     """Create authorization decorators from a configured engine and resolvers.
 
+    ``require()`` guards a view, and ``require_filter()`` one that answers with
+    a list, which gets the filter of the rows to show. ``check()`` and
+    ``resource_filter()`` are for the inside of a view.
+
     ``resolver_error_mode`` controls exceptions raised while resolving the
     resource, subject, context, or action attributes, or while building the
     authorization request. ``RAISE`` (the default) propagates them. ``DENY``
@@ -214,6 +219,127 @@ class DjangoAuthorizer:
 
         return await self._adecide(request, action, None if resource is None else lambda: resource)
 
+    def resource_filter(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """Return the filter of what this request's subject may ``action``.
+
+        ``AuthorizationEngine.resource_filter()`` with the subject, context and
+        action attributes of the request, inside a synchronous view: for the
+        choices of a form field, a count, a search. It refuses nobody, and
+        whoever may see nothing gets a filter that matches nothing. It is not
+        audited either, so a view that answers with the list itself uses
+        :meth:`require_filter`.
+
+        When a resolver fails under ``ErrorMode.DENY``, the denial is audited
+        and the filter matches nothing.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+        resolved = self._inputs(request, action, listing.resource)
+        if isinstance(resolved, Decision):
+            return listing.nothing()
+        return listing.rows(self.engine, resolved)
+
+    async def aresource_filter(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """:meth:`resource_filter` for an asynchronous view."""
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+        resolved = await self._ainputs(request, action, listing.resource)
+        if isinstance(resolved, Decision):
+            return listing.nothing()
+        return await self._run_engine(partial(listing.rows, self.engine, resolved))
+
+    def require_filter(
+        self,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        argument: str = "rows",
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> Callable[[View], View]:
+        """Decorate a view that answers with a list, and give it the filter of its rows.
+
+        The view gets the :class:`~access_gate.filtering.ResourceFilter` as the
+        keyword argument ``rows``, or under the name given as ``argument``, and
+        has to apply it::
+
+            @authorizer.require_filter("document:read", DOCUMENTS)
+            def document_list(request, rows):
+                documents = filter_queryset(Document.objects.all(), rows)
+                return render(request, "documents.html", {"documents": documents})
+
+        It is one audited decision about the list. A subject who may see
+        nothing for a reason of their own (an unverified session, a missing
+        role) is refused through ``denial_handler``, as in :meth:`require`; see
+        ``AuthorizationEngine.enforce_filter()``. Policies that cannot be
+        turned into a filter raise
+        :class:`~access_gate.filtering.FilterNotSupported`.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+
+        def decorator(view: View) -> View:
+            if iscoroutinefunction(view):
+
+                @wraps(view)
+                async def async_wrapped(
+                    request: HttpRequest,
+                    *args: object,
+                    **kwargs: object,
+                ) -> object:
+                    resolved = await self._ainputs(request, action, listing.resource)
+                    rows = (
+                        resolved
+                        if isinstance(resolved, Decision)
+                        else await self._run_engine(
+                            partial(listing.enforced, self.engine, resolved)
+                        )
+                    )
+                    if isinstance(rows, Decision):
+                        return await _async_value(self.denial_handler(request, rows))
+                    async_view = cast(Callable[..., Awaitable[object]], view)
+                    return await async_view(request, *args, **kwargs, **{argument: rows})
+
+                return cast(View, _guard(async_wrapped, action, filters=True))
+
+            @wraps(view)
+            def wrapped(request: HttpRequest, *args: object, **kwargs: object) -> object:
+                rows = self._enforced(request, listing)
+                if isinstance(rows, Decision):
+                    return _sync_value(
+                        self.denial_handler(request, rows),
+                        resolver="denial_handler",
+                    )
+                return view(request, *args, **kwargs, **{argument: rows})
+
+            return cast(View, _guard(wrapped, action, filters=True))
+
+        return decorator
+
+    def _enforced(self, request: HttpRequest, listing: _Listing) -> ResourceFilter | Decision:
+        """The filter of a list, or the audited denial."""
+
+        resolved = self._inputs(request, listing.action, listing.resource)
+        if isinstance(resolved, Decision):
+            return resolved
+        return listing.enforced(self.engine, resolved)
+
     def require(
         self,
         action: str,
@@ -271,6 +397,28 @@ class DjangoAuthorizer:
         action: str,
         resource_resolver: _BoundResourceResolver | None,
     ) -> Decision:
+        resolved = self._inputs(request, action, resource_resolver)
+        return resolved if isinstance(resolved, Decision) else self.engine.decide(resolved)
+
+    async def _adecide(
+        self,
+        request: HttpRequest,
+        action: str,
+        resource_resolver: _BoundResourceResolver | None,
+    ) -> Decision:
+        resolved = await self._ainputs(request, action, resource_resolver)
+        if isinstance(resolved, Decision):
+            return resolved
+        return await self._run_engine(partial(self.engine.decide, resolved))
+
+    def _inputs(
+        self,
+        request: HttpRequest,
+        action: str,
+        resource_resolver: _BoundResourceResolver | None,
+    ) -> AuthorizationRequest | Decision:
+        """What to decide, or the audited denial if that cannot be resolved."""
+
         stage = "resource_resolver"
         resource: Resource | None = None
         subject: Subject | None = None
@@ -287,7 +435,7 @@ class DjangoAuthorizer:
                 resolver=stage,
             )
             stage = "authorization_request"
-            authorization_request = AuthorizationRequest(
+            return AuthorizationRequest(
                 subject=subject,
                 action=action,
                 resource=resource,
@@ -300,14 +448,13 @@ class DjangoAuthorizer:
             if self.resolver_error_mode is ErrorMode.RAISE:
                 raise
             return self._unresolved(request, action, stage, error, subject, resource)
-        return self.engine.decide(authorization_request)
 
-    async def _adecide(
+    async def _ainputs(
         self,
         request: HttpRequest,
         action: str,
         resource_resolver: _BoundResourceResolver | None,
-    ) -> Decision:
+    ) -> AuthorizationRequest | Decision:
         stage = "resource_resolver"
         resource: Resource | None = None
         subject: Subject | None = None
@@ -325,7 +472,7 @@ class DjangoAuthorizer:
             stage = "action_attributes_resolver"
             action_attributes = await _async_value(self.action_attributes_resolver(request, action))
             stage = "authorization_request"
-            authorization_request = AuthorizationRequest(
+            return AuthorizationRequest(
                 subject=subject,
                 action=action,
                 resource=resource,
@@ -340,9 +487,8 @@ class DjangoAuthorizer:
             return await self._run_engine(
                 partial(self._unresolved, request, action, stage, error, subject, resource)
             )
-        return await self._run_engine(partial(self.engine.decide, authorization_request))
 
-    async def _run_engine(self, call: Callable[[], Decision]) -> Decision:
+    async def _run_engine(self, call: Callable[[], Resolved]) -> Resolved:
         # Policies and audit sinks are synchronous and may use the ORM.
         if self.async_engine_in_thread:
             return await sync_to_async(call)()

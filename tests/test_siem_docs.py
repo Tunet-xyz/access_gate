@@ -13,7 +13,16 @@ from typing import Any
 import pytest
 from test_siem import ALLOWED, DENIED, EVENTS, NOW, line, record
 
-from access_gate import AuthorizationEngine, Resource, RolePolicy, Subject, __version__, siem
+from access_gate import (
+    AuthenticatedPolicy,
+    AuthorizationEngine,
+    Resource,
+    ResourceSchema,
+    RolePolicy,
+    Subject,
+    __version__,
+    siem,
+)
 from access_gate.observability import LoggingAuditSink
 from access_gate.siem import ECSFormatter, OCSFFormatter, to_ecs, to_ocsf
 
@@ -94,13 +103,14 @@ def test_the_versions_named_are_those_of_the_code() -> None:
 def test_the_table_of_fields_is_complete_and_right() -> None:
     fields, _verbs = tables("Where the fields go")
     # The text has the impersonator, and "event" is the name of every decision.
-    assert {CELL.findall(row[0])[0] for row in fields} == ALLOWED.keys() - {"event"}
+    listed = EVENTS["a list"]
+    assert {CELL.findall(row[0])[0] for row in fields} == listed.keys() - {"event"}
 
     words = {"allow": {"allowed", "Success", "Allowed", "success"}}
     words["deny"] = {"denied", "Failure", "Denied", "Unauthorized", "failure"}
     for name, *columns in fields:
         field = CELL.findall(name)[0]
-        for event in (ALLOWED, DENIED):
+        for event in (listed,) if field == "rows" else (ALLOWED, DENIED):
             for document, column in zip(both(event), columns, strict=True):
                 for path in CELL.findall(column):
                     values = at(document, path)
@@ -150,6 +160,8 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
     yield "allowed", *both(ALLOWED)
     yield "denied", *both(DENIED, logging.WARNING)
     yield "impersonated", *both(EVENTS["impersonated"])
+    yield "every row", *both(EVENTS["a list"])
+    yield "some rows", *both({**EVENTS["a list"], "rows": "some"})
     yield "own", *both(EVENTS["the application's own"])
     for policy in ("access_gate.default_deny", "access_gate.resolver"):
         yield policy, *both({**DENIED, "policy": policy}, logging.WARNING)
@@ -166,6 +178,7 @@ def test_each_rule_finds_what_it_says_and_nothing_else() -> None:
         {"denied", "access_gate.default_deny", "access_gate.resolver"},
         {"access_gate.default_deny"},
         {"access_gate.resolver"},
+        {"every row"},
         {"impersonated"},
         {"unreadable"},
     ]
@@ -183,6 +196,10 @@ def test_the_rules_name_policies_that_the_engine_uses(caplog: pytest.LogCaptureF
     engine = AuthorizationEngine([], audit_sink=LoggingAuditSink())
     engine.authorize(Subject("user-1"), "report.read")
     assert '"policy":"access_gate.default_deny"' in caplog.text
+    caplog.set_level(logging.INFO, logger="access_gate.audit")
+    engine = AuthorizationEngine([AuthenticatedPolicy()], audit_sink=LoggingAuditSink())
+    engine.enforce_filter(Subject("user-1"), "report.list", ResourceSchema("report", {}))
+    assert '"policy":"access_gate.filter"' in caplog.text and '"rows":"all"' in caplog.text
 
     flask = pytest.importorskip("access_gate.adapters.flask")
     assert flask._RESOLVER_POLICY == "access_gate.resolver"

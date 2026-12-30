@@ -42,6 +42,7 @@ from access_gate import (
     PolicySourceError,
     RefreshResult,
     RefreshStatus,
+    Resource,
     RolePolicy,
     SequenceStoreError,
     StepOutcome,
@@ -1554,8 +1555,10 @@ def test_permitted_actions_come_from_the_serving_engine_and_stop_at_expiry(
 
 def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -> None:
     flask = pytest.importorskip("flask")
+    from access_gate import FieldType, ResourceField, ResourceSchema
     from access_gate.adapters.flask import FlaskAuthorizer
 
+    schema = ResourceSchema("document", {"status": ResourceField("status", FieldType.STRING)})
     harness.source.document = release(1, expires_at=ISSUED + 100)
     managed = harness.managed()
     authorizer = FlaskAuthorizer(
@@ -1570,11 +1573,26 @@ def test_a_framework_adapter_decides_through_the_managed_set(harness: Harness) -
     def read_document() -> dict[str, bool]:
         return {"ok": True}
 
+    @app.get("/documents")
+    @authorizer.require_filter(READ, schema)
+    def list_documents(rows: Any) -> dict[str, bool]:
+        return {"every": rows.is_always}
+
+    @app.get("/count")
+    def count_documents() -> dict[str, bool]:
+        return {"every": authorizer.resource_filter(READ, schema).is_always}
+
     client = app.test_client()
     assert client.get("/document").status_code == 200
+    assert client.get("/documents").json == {"every": True}
+    assert client.get("/count").json == {"every": True}
+    assert len(harness.sink.records) == 2
     harness.clock.now = ISSUED + 500
-    assert client.get("/document").status_code == 403
-    assert harness.sink.records[-1][1].policy == "access_gate.policy_source"
+    for path in ("/document", "/documents"):
+        assert client.get(path).status_code == 403
+        assert harness.sink.records[-1][1].policy == "access_gate.policy_source"
+    assert client.get("/count").json == {"every": False}
+    assert len(harness.sink.records) == 4
 
 
 # --- ManagedPolicySet: expiry ----------------------------------------------
@@ -1666,6 +1684,63 @@ def test_a_resource_filter_follows_the_serving_release_and_matches_nothing_once_
     assert managed.is_expired() and expired.is_never
     assert expired.schema is schema and expired.action == READ
     # A filter is a query, not a decision: nothing was audited.
+    assert harness.sink.records == []
+
+
+def test_a_list_is_decided_by_the_serving_release_and_refused_once_expired(
+    harness: Harness,
+) -> None:
+    from access_gate import FieldType, ResourceField, ResourceSchema
+
+    schema = ResourceSchema("document", {"status": ResourceField("status", FieldType.STRING)})
+    managed = expiring(harness)
+    subject = Subject("user-1")
+    asked = AuthorizationRequest(
+        subject,
+        READ,
+        Resource("document"),
+        REQUEST.context,
+        {"export": False},
+    )
+
+    rows = managed.enforce_filter(
+        subject, READ, schema, context=REQUEST.context, action_attributes={"export": False}
+    )
+
+    assert rows.is_always
+    [(request, allowed)] = harness.sink.records
+    assert request == asked and allowed.policy == "access_gate.filter"
+    assert allowed.metadata["policy_set_id"] == managed.release.fingerprint
+    with pytest.raises(AuthorizationDenied) as refused:
+        managed.enforce_filter(subject, READ, schema, context=UNTRUSTED.context)
+    assert refused.value.decision == harness.sink.records[-1][1]
+    assert refused.value.decision.policy != "access_gate.policy_source"
+
+    harness.clock.now = ISSUED + 500
+    with pytest.raises(AuthorizationDenied) as expired:
+        managed.enforce_filter(
+            subject, READ, schema, context=REQUEST.context, action_attributes={"export": False}
+        )
+
+    assert harness.sink.records[-1] == (asked, expired.value.decision)
+    assert expired.value.decision == managed.decide(REQUEST)
+    assert len(harness.sink.records) == 4
+    # What cannot be asked is a mistake then too, and no denial.
+    with pytest.raises(TypeError, match="ResourceSchema"):
+        managed.enforce_filter(subject, READ, "document")  # type: ignore[arg-type]
+    assert len(harness.sink.records) == 4
+
+
+def test_the_options_of_a_list_reach_the_serving_engine(harness: Harness) -> None:
+    from access_gate import FieldType, ResourceField, ResourceSchema
+
+    schema = ResourceSchema("document", {"status": ResourceField("status", FieldType.STRING)})
+    managed = expiring(harness)
+
+    with pytest.raises(ValueError, match="max_in_values"):
+        managed.enforce_filter(Subject("1"), READ, schema, max_in_values=0)
+    with pytest.raises(ValueError, match="elsewhere"):
+        managed.enforce_filter(Subject("1"), READ, schema, resource_independent={"elsewhere"})
     assert harness.sink.records == []
 
 

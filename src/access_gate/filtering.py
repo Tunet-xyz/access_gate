@@ -22,7 +22,7 @@ import re
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import islice
 from types import MappingProxyType
@@ -49,7 +49,8 @@ from .abac import (
     _exact_key_set,
     _rests_on_null,
 )
-from .engine import AuthorizationEngine, ErrorMode
+from .engine import AuthorizationEngine, ErrorMode, _failed
+from .exceptions import AuthorizationDenied
 from .policies import (
     AuthenticatedPolicy,
     MissEffect,
@@ -58,6 +59,7 @@ from .policies import (
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
 )
+from .protocols import Policy
 from .request_schema import (
     _NOT_DESCRIBED,
     RequestSchemaPolicy,
@@ -66,7 +68,16 @@ from .request_schema import (
     _Declared,
 )
 from .strategies import DenyOverrides
-from .types import AuthorizationRequest, Decision, Effect, Resource, Subject, _plain_text
+from .types import (
+    _FILTER_POLICY,
+    AuthorizationRequest,
+    Decision,
+    Effect,
+    Resource,
+    Subject,
+    _as_text,
+    _plain_text,
+)
 
 __all__ = [
     "ALWAYS",
@@ -81,6 +92,7 @@ __all__ = [
     "ResourceField",
     "ResourceFilter",
     "ResourceSchema",
+    "enforce_filter",
     "resource_filter",
 ]
 
@@ -697,6 +709,22 @@ def _sample_attribute(column_type: FieldType, number: int) -> object:
     return str(number)
 
 
+def _sample_value(column: ResourceField) -> object:
+    value = _sample_attribute(column.type, 0)
+    return (value,) if column.many else value
+
+
+def _sample_resource(schema: ResourceSchema) -> Resource:
+    """A resource that has everything, whatever it is."""
+
+    identifier = None if schema.identifier is None else _sample_value(schema.identifier)
+    return Resource(
+        schema.kind,
+        cast("str | None", identifier),
+        {name: _sample_value(column) for name, column in schema.attributes.items()},
+    )
+
+
 class _Evaluator:
     def __init__(
         self,
@@ -835,9 +863,8 @@ class _Evaluator:
         # Whether a built-in operator fails never depends on which non-null
         # scalar it is given, only on its type and on the other operand; nor on
         # which list, if _list_rows() lets that other operand pass.
-        sample = _sample_attribute(column.type, 0)
         if (
-            self._state(operator, (sample,) if column.many else sample, known, stored_on_left)
+            self._state(operator, _sample_value(column), known, stored_on_left)
             is ConditionState.INDETERMINATE
         ):
             return _Tri(
@@ -1001,6 +1028,34 @@ def _missing() -> _Known:
     return _Known(MISSING, False)
 
 
+# Stands for the text that a resource holds where a policy asks for that text.
+_WANTED: Final = object()
+
+
+def _either_way(attribute: str | None, column: ResourceField) -> Predicate:
+    """A test of its own that some resources pass, and others do not."""
+
+    return FieldTest(attribute, column, "eq", object(), False)
+
+
+class _Hopeful(_Evaluator):
+    """What the conditions come to if a resource can hold whatever they ask for."""
+
+    def _stored_comparison(
+        self, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
+    ) -> _Tri:
+        if super()._stored_comparison(operator, stored, known, stored_on_left) == _INDETERMINATE:
+            # What it is compared with is no value for this operator at all.
+            return _INDETERMINATE
+        test = _either_way(stored.attribute, stored.column)
+        return _Tri(test, _negate(test))
+
+    def _cross_check(
+        self, result: _Tri, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
+    ) -> None:
+        """Nothing to check: this is no filter."""
+
+
 # -- policies -----------------------------------------------------------------
 
 
@@ -1010,20 +1065,34 @@ class _PolicyPart:
 
     allows: Predicate
     permits: Predicate
+    # Whether it would say the same of any other resource.
+    final: bool = False
+    # What it said, if it denied them all without looking at one.
+    denial: Decision | None = None
 
 
-_ABSTAINS: Final = _PolicyPart(NEVER, ALWAYS)
-_ALLOWS: Final = _PolicyPart(ALWAYS, ALWAYS)
-_DENIES: Final = _PolicyPart(NEVER, NEVER)
+def _denies(denial: Decision) -> _PolicyPart:
+    return _PolicyPart(NEVER, NEVER, final=True, denial=denial)
+
+
+_ABSTAINS: Final = _PolicyPart(NEVER, ALWAYS, final=True)
+_ALLOWS: Final = _PolicyPart(ALWAYS, ALWAYS, final=True)
+# It failed, and ErrorMode.IGNORE makes that an abstention that is reported.
+_IGNORED: Final = _PolicyPart(NEVER, ALWAYS, final=True)
 _RESOURCE_INDEPENDENT: Final = (RolePolicy, AuthenticatedPolicy, SessionAssurancePolicy)
 
 
 def _attribute_policy(
-    policy: AttributePolicy, schema: ResourceSchema, probe: AuthorizationRequest, max_in: int
+    policy: AttributePolicy,
+    schema: ResourceSchema,
+    probe: AuthorizationRequest,
+    max_in: int,
+    hopeful: bool,
 ) -> _PolicyPart:
     if policy.actions is not None and probe.action not in policy.actions:
         return _ABSTAINS
-    outcome = _Evaluator(schema, probe, policy.operators, max_in).condition(policy.condition)
+    evaluator = (_Hopeful if hopeful else _Evaluator)(schema, probe, policy.operators, max_in)
+    outcome = evaluator.condition(policy.condition)
     no_match_denies = policy.on_no_match is MissEffect.DENY
     indeterminate_denies = policy.on_indeterminate is MissEffect.DENY
     determinate = _any(outcome.match, outcome.no_match)
@@ -1053,14 +1122,19 @@ def _text_equals(
     if column.many or column.type not in _TEXT_TYPES:
         # The policy requires a string attribute; this one never is.
         return NEVER
+    if value is _WANTED:
+        return _either_way(attribute, column)
     target = _equal_target(column.type, value)
     return NEVER if target is _NOTHING else _test(attribute, column, "eq", target, False)
 
 
-def _owner_policy(policy: OwnerPolicy, schema: ResourceSchema, subject: Subject) -> _PolicyPart:
+def _owner_policy(
+    policy: OwnerPolicy, schema: ResourceSchema, subject: Subject, hopeful: bool
+) -> _PolicyPart:
     owned: Predicate = NEVER
     if subject.authenticated and subject.identifier:
-        owned = _text_equals(schema, policy.owner_attribute, subject.identifier, policy.name)
+        value = _WANTED if hopeful else subject.identifier
+        owned = _text_equals(schema, policy.owner_attribute, value, policy.name)
     elif policy.owner_attribute not in schema.attributes and (
         policy.owner_attribute not in schema.absent
     ):
@@ -1069,13 +1143,14 @@ def _owner_policy(policy: OwnerPolicy, schema: ResourceSchema, subject: Subject)
 
 
 def _tenant_policy(
-    policy: TenantBoundaryPolicy, schema: ResourceSchema, subject: Subject
+    policy: TenantBoundaryPolicy, schema: ResourceSchema, subject: Subject, hopeful: bool
 ) -> _PolicyPart:
     tenant = subject.attributes.get(policy.subject_attribute)
     if not isinstance(tenant, str) or not tenant:
         _text_equals(schema, policy.resource_attribute, "", policy.name)
-        return _DENIES
-    same = _text_equals(schema, policy.resource_attribute, tenant, policy.name)
+        return _PolicyPart(NEVER, NEVER)
+    value = _WANTED if hopeful else tenant
+    same = _text_equals(schema, policy.resource_attribute, value, policy.name)
     return _PolicyPart(NEVER, same)
 
 
@@ -1129,8 +1204,7 @@ def _request_schema_policy(
         else:
             part = _conforming(name, column, declared, max_in)
         if part == NEVER:
-            sample = _sample_attribute(column.type, 0)
-            wrong[name] = (sample,) if column.many else sample
+            wrong[name] = _sample_value(column)
         parts.append(part)
 
     def violations(suggest: bool) -> list[SchemaViolation]:
@@ -1150,25 +1224,27 @@ def _request_schema_policy(
         policy._log(probe.action, found, lambda: violations(True))
     if not policy.enforce:
         return _ABSTAINS
-    return _PolicyPart(NEVER, NEVER if found else _all(*parts))
+    return _denies(policy._denial(found)) if found else _PolicyPart(NEVER, _all(*parts))
 
 
 def _constant_policy(
-    engine: AuthorizationEngine, policy: object, probe: AuthorizationRequest
+    engine: AuthorizationEngine, policy: Policy, probe: AuthorizationRequest
 ) -> _PolicyPart:
     """A policy that does not read the resource decides once for every row."""
 
     try:
-        decision = policy.evaluate(probe)  # type: ignore[attr-defined]
+        decision = policy.evaluate(probe)
         if decision is not None and not isinstance(decision, Decision):
             raise TypeError("A policy returned an invalid decision value.")
-    except Exception:
+    except Exception as error:
         if engine._policy_error_mode is ErrorMode.RAISE:
             raise
-        return _DENIES if engine._policy_error_mode is ErrorMode.DENY else _ABSTAINS
+        if engine._policy_error_mode is ErrorMode.IGNORE:
+            return _IGNORED
+        decision = _failed(policy, error)
     if decision is None:
         return _ABSTAINS
-    return _ALLOWS if decision.effect is Effect.ALLOW else _DENIES
+    return _ALLOWS if decision.effect is Effect.ALLOW else _denies(decision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1288,10 +1364,103 @@ def resource_filter(
     wrong, the filter is wrong.
     """
 
-    if not isinstance(engine, AuthorizationEngine):
-        raise TypeError("resource_filter requires an AuthorizationEngine.")
+    rows, _, _ = _build(
+        engine,
+        subject,
+        action,
+        schema,
+        context,
+        action_attributes,
+        resource_independent,
+        max_in_values,
+    )
+    return rows
+
+
+def enforce_filter(
+    engine: AuthorizationEngine,
+    subject: Subject,
+    action: str,
+    schema: ResourceSchema,
+    *,
+    context: Mapping[str, object] | None = None,
+    action_attributes: Mapping[str, object] | None = None,
+    resource_independent: Collection[str] = (),
+    max_in_values: int = MAX_IN_VALUES,
+) -> ResourceFilter:
+    """Decide whether the subject gets a list at all, and return its filter.
+
+    The filter is that of :func:`resource_filter`. What this adds is the
+    decision that belongs to an attempt to list: it is audited, and a subject
+    who is refused the list gets no empty one instead, but an
+    :class:`~access_gate.AuthorizationDenied`. That is a subject who may see
+    nothing, and not for what the resources hold:
+
+    - a policy denies the subject whatever the resource is: the session is not
+      verified, a role is missing, the subject belongs to no tenant. The denial
+      is that policy's own, with its reason and its metadata;
+    - or no policy allows the action on any resource;
+    - or nobody is signed in.
+
+    Someone who may see resources and has none yet, such as a member of a
+    group that shares nothing, gets the filter, and with it an empty list.
+
+    The audited request has a resource with the schema's kind and nothing
+    else. When the subject gets the list, the decision is an allow of the
+    policy ``access_gate.filter``, and its metadata say under ``rows`` whether
+    the filter lets through ``"all"``, ``"some"`` or ``"none"`` of the
+    resources. It cannot say that the filter was applied: that is up to the
+    caller.
+    """
+
+    rows, probe, parts = _build(
+        engine,
+        subject,
+        action,
+        schema,
+        context,
+        action_attributes,
+        resource_independent,
+        max_in_values,
+    )
+    decision = None
+    if rows.is_never:
+        decision = _refusal(engine, probe, schema, parts, max_in_values)
+    if decision is None:
+        extent = "all" if rows.is_always else "none" if rows.is_never else "some"
+        decision = Decision.allow(
+            "The policies decide which resources are listed.",
+            policy=_FILTER_POLICY,
+            metadata={"rows": extent},
+        )
+    ignored = [_as_text(policy.name) for policy, part in parts if part is _IGNORED]
+    decision = engine._record(probe, engine._annotate(decision, ignored_policy_errors=ignored))
+    if not decision.allowed:
+        raise AuthorizationDenied(decision)
+    return rows
+
+
+def _request(
+    subject: Subject,
+    action: str,
+    schema: ResourceSchema,
+    context: Mapping[str, object] | None,
+    action_attributes: Mapping[str, object] | None,
+) -> AuthorizationRequest:
+    """The question a filter answers: of the resource only the kind is known."""
+
     if not isinstance(schema, ResourceSchema):
         raise TypeError("schema must be a ResourceSchema.")
+    return AuthorizationRequest(
+        subject=subject,
+        action=action,
+        resource=Resource(kind=schema.kind),
+        context=context or {},
+        action_attributes=action_attributes or {},
+    )
+
+
+def _check_options(resource_independent: Collection[str], max_in_values: int) -> None:
     if (
         isinstance(max_in_values, bool)
         or not isinstance(max_in_values, int)
@@ -1300,59 +1469,159 @@ def resource_filter(
         raise ValueError("max_in_values must be an integer from 1 to 10000.")
     if isinstance(resource_independent, str):
         raise TypeError("resource_independent must be a collection of policy names.")
+
+
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    """A list that a framework adapter asks the engine about, for whoever asks for it."""
+
+    action: str
+    schema: ResourceSchema
+    resource_independent: Collection[str] = ()
+    max_in_values: int = MAX_IN_VALUES
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, str) or not self.action:
+            raise TypeError("A filter needs a non-empty action string.")
+        if not isinstance(self.schema, ResourceSchema):
+            raise TypeError("schema must be a ResourceSchema.")
+        _check_options(self.resource_independent, self.max_in_values)
+
+    def resource(self) -> Resource:
+        return Resource(self.schema.kind)
+
+    def nothing(self) -> ResourceFilter:
+        return ResourceFilter(self.schema, self.action, NEVER)
+
+    def rows(
+        self, engine: AuthorizationEngine, request: AuthorizationRequest
+    ) -> ResourceFilter:
+        return engine.resource_filter(
+            request.subject,
+            self.action,
+            self.schema,
+            context=request.context,
+            action_attributes=request.action_attributes,
+            resource_independent=self.resource_independent,
+            max_in_values=self.max_in_values,
+        )
+
+    def enforced(
+        self, engine: AuthorizationEngine, request: AuthorizationRequest
+    ) -> ResourceFilter | Decision:
+        """The filter, or the audited denial."""
+
+        try:
+            return engine.enforce_filter(
+                request.subject,
+                self.action,
+                self.schema,
+                context=request.context,
+                action_attributes=request.action_attributes,
+                resource_independent=self.resource_independent,
+                max_in_values=self.max_in_values,
+            )
+        except AuthorizationDenied as refused:
+            return refused.decision
+
+
+def _build(
+    engine: AuthorizationEngine,
+    subject: Subject,
+    action: str,
+    schema: ResourceSchema,
+    context: Mapping[str, object] | None,
+    action_attributes: Mapping[str, object] | None,
+    resource_independent: Collection[str],
+    max_in_values: int,
+) -> tuple[ResourceFilter, AuthorizationRequest, list[tuple[Policy, _PolicyPart]]]:
+    """The filter, the request it answers and what each policy has to do with it."""
+
+    if not isinstance(engine, AuthorizationEngine):
+        raise TypeError("A filter requires an AuthorizationEngine.")
+    probe = _request(subject, action, schema, context, action_attributes)
+    _check_options(resource_independent, max_in_values)
     independent = frozenset(resource_independent)
     unknown = independent - {_plain_text(policy.name) for policy in engine.policies}
     if unknown:
         raise ValueError(f"resource_independent names no policy of this engine: {sorted(unknown)}")
     if type(engine._strategy) is not DenyOverrides:
         raise FilterNotSupported("only the default deny-overrides strategy can be filtered.")
-    probe = AuthorizationRequest(
-        subject=subject,
-        action=action,
-        resource=Resource(kind=schema.kind),
-        context=context or {},
-        action_attributes=action_attributes or {},
-    )
-    allows: list[Predicate] = []
-    permits: list[Predicate] = []
+    parts: list[tuple[Policy, _PolicyPart]] = []
     for policy in engine._policies_for_action(action):
         name = _plain_text(policy.name)
-        kind = type(policy)
         try:
-            if name in independent or kind in _RESOURCE_INDEPENDENT:
+            if name in independent or type(policy) in _RESOURCE_INDEPENDENT:
                 part = _constant_policy(engine, policy, probe)
-            elif kind is AttributePolicy:
-                part = _attribute_policy(
-                    cast(AttributePolicy, policy), schema, probe, max_in_values
-                )
-            elif kind is RequestSchemaPolicy:
-                part = _request_schema_policy(
-                    cast(RequestSchemaPolicy, policy), schema, probe, max_in_values
-                )
-            elif kind is OwnerPolicy:
-                owner = cast(OwnerPolicy, policy)
-                part = (
-                    _owner_policy(owner, schema, subject)
-                    if owner.actions is None or action in owner.actions
-                    else _ABSTAINS
-                )
-            elif kind is TenantBoundaryPolicy:
-                tenant = cast(TenantBoundaryPolicy, policy)
-                part = (
-                    _tenant_policy(tenant, schema, subject)
-                    if tenant.actions is None or action in tenant.actions
-                    else _ABSTAINS
-                )
             else:
-                raise FilterNotSupported(
-                    f"a {kind.__name__} cannot be turned into a filter. If it never reads "
-                    "the resource, name it in resource_independent."
-                )
+                part = _policy(policy, schema, probe, max_in_values)
         except FilterNotSupported as error:
             if error.policy is not None:
                 raise
             raise FilterNotSupported(str(error), policy=name) from None
-        allows.append(part.allows)
-        permits.append(part.permits)
+        parts.append((policy, part))
     # Deny-overrides: no policy denies, and at least one allows.
-    return ResourceFilter(schema, action, _all(*permits, _any(*allows)))
+    permits = [part.permits for _, part in parts]
+    predicate = _all(*permits, _any(*(part.allows for _, part in parts)))
+    return ResourceFilter(schema, action, predicate), probe, parts
+
+
+def _policy(
+    policy: Policy,
+    schema: ResourceSchema,
+    probe: AuthorizationRequest,
+    max_in_values: int,
+    hopeful: bool = False,
+) -> _PolicyPart:
+    kind = type(policy)
+    if kind is AttributePolicy:
+        return _attribute_policy(
+            cast(AttributePolicy, policy), schema, probe, max_in_values, hopeful
+        )
+    if kind is RequestSchemaPolicy:
+        return _request_schema_policy(
+            cast(RequestSchemaPolicy, policy), schema, probe, max_in_values
+        )
+    if kind is OwnerPolicy:
+        owner = cast(OwnerPolicy, policy)
+        asked = owner.actions is None or probe.action in owner.actions
+        return _owner_policy(owner, schema, probe.subject, hopeful) if asked else _ABSTAINS
+    if kind is TenantBoundaryPolicy:
+        tenant = cast(TenantBoundaryPolicy, policy)
+        asked = tenant.actions is None or probe.action in tenant.actions
+        return _tenant_policy(tenant, schema, probe.subject, hopeful) if asked else _ABSTAINS
+    raise FilterNotSupported(
+        f"a {kind.__name__} cannot be turned into a filter. If it never reads "
+        "the resource, name it in resource_independent."
+    )
+
+
+def _refusal(
+    engine: AuthorizationEngine,
+    probe: AuthorizationRequest,
+    schema: ResourceSchema,
+    parts: Iterable[tuple[Policy, _PolicyPart]],
+    max_in_values: int,
+) -> Decision | None:
+    """Why a subject may see nothing, or ``None`` if that is for what the resources hold.
+
+    Each policy is asked again, as if a resource could hold whatever that
+    policy wants of one. If it denies even that, it has something against the
+    subject; and if no policy allows that, none allows the action.
+    """
+
+    allowed = False
+    for policy, part in parts:
+        if not part.final:
+            part = _policy(policy, schema, probe, max_in_values, hopeful=True)
+        if part.permits == NEVER:
+            # Asked about a resource that lacks nothing, a policy tells what
+            # the subject lacks.
+            denial = part.denial
+            if denial is None:
+                denial = policy.evaluate(replace(probe, resource=_sample_resource(schema)))
+            return denial
+        allowed = allowed or part.allows != NEVER
+    if allowed and probe.subject.authenticated:
+        return None
+    return engine._strategy.combine(probe, ())

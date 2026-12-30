@@ -123,9 +123,11 @@ from working code:
 | `hybrid_post_quantum_signing` | Ed25519 and ML-DSA-65 signing one envelope together |
 | `test_policies` | Table-driven policy tests with `access_gate.testing`, and a decision trace |
 | `shadow_rollout` | A candidate policy set evaluated in shadow, with its differences counted |
-| `django_view_authorization` | `DjangoAuthorizer.require()` and `check()` |
+| `django_view_authorization` | `DjangoAuthorizer.require()`, `require_filter()` for a list, and `check()` |
 | `drf_permission` | `AccessGatePermission` on a ViewSet, with object-level actions |
+| `drf_filtered_list` | `filtered_action()` on a ViewSet: the rows that the policies allow, and a 404 for an object that a caller may not know of |
 | `fastapi_authorizer` | `FastAPIAuthorizer.require()` as a dependency, with a resource resolver |
+| `fastapi_filtered_list` | `FastAPIAuthorizer.require_filter()` with SQLAlchemy: a list as one audited decision, and a test that no route leaves its filter unused |
 | `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |
 | `audit_log_and_metrics` | A log line and a counter for every decision |
 | `decisions_for_a_siem` | Decisions written as OCSF or ECS with a logging formatter, and a stored line translated |
@@ -139,7 +141,7 @@ from working code:
 | `lint_policy_set` | `lint_policies()`: mistakes that hold for every request, and keeping a set clean in a test |
 | `declare_request_schema` | `RequestSchema` and `RequestSchemaPolicy`: finding a misspelled attribute and a value that does not exist, and denying a request that lacks what the policies read |
 | `prove_policy_invariants` | `access_gate.proofs.prove()`: rules that hold for every request, and the request that breaks one that does not |
-| `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see, shared ones included, as a filter that agrees with `decide()`, and what is refused |
+| `filter_list_by_policy` | `engine.enforce_filter()`: the rows a subject may see, shared ones included, as a filter that agrees with `decide()`, who is refused the list, and what cannot be filtered |
 | `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query over documents and their shares, checked against `authorize()` row by row |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
 

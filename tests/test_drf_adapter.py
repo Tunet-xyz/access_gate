@@ -14,13 +14,17 @@ if not settings.configured:
     settings.configure()
 django.setup()
 
-from django.http import Http404  # noqa: E402
+from django.http import Http404, JsonResponse, StreamingHttpResponse  # noqa: E402
 from rest_framework.authentication import BaseAuthentication  # noqa: E402
-from rest_framework.renderers import JSONRenderer  # noqa: E402
+from rest_framework.decorators import action  # noqa: E402
+from rest_framework.permissions import AllowAny  # noqa: E402
+from rest_framework.renderers import BrowsableAPIRenderer, JSONRenderer  # noqa: E402
+from rest_framework.request import override_method  # noqa: E402
 from rest_framework.response import Response  # noqa: E402
+from rest_framework.serializers import CharField, Serializer  # noqa: E402
 from rest_framework.test import APIRequestFactory  # noqa: E402
 from rest_framework.views import APIView  # noqa: E402
-from rest_framework.viewsets import ViewSet  # noqa: E402
+from rest_framework.viewsets import GenericViewSet, ViewSet  # noqa: E402
 
 from access_gate import (  # noqa: E402
     AuthorizationEngine,
@@ -498,6 +502,22 @@ def test_a_view_that_skips_the_object_decision_gets_a_403_from_the_mixin(
     assert "8" not in message
 
 
+@pytest.mark.parametrize("answer", [JsonResponse, StreamingHttpResponse])
+def test_the_mixin_looks_at_djangos_own_responses_too(
+    answer: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As a view has them for a file, or for a body that is JSON already."""
+
+    calls: list[str] = []
+    view = _guarded_by([AccessGatePermission], calls, _Sink())
+    view.retrieve = lambda self, request, pk: answer({"secret": pk})
+
+    response = view.as_view({"get": "retrieve"})(_get(), pk="R-1").render()
+
+    assert (response.status_code, response.data) == (403, DENIED_BODY)
+    assert "without the object decision for 'report.read'" in caplog.text
+
+
 def test_the_mixin_leaves_an_error_response_alone(caplog: pytest.LogCaptureFixture) -> None:
     sink = _Sink()
     calls: list[str] = []
@@ -523,6 +543,240 @@ def test_the_mixin_must_be_listed_before_the_drf_view_class() -> None:
         pass
 
     assert Placed.finalize_response is AccessGateViewMixin.finalize_response
+
+
+# --- the mixin and the permissions of the view --------------------------------------------
+
+
+class _Bypassed(AccessGatePermission):
+    """A subclass that decides on its own."""
+
+    def has_permission(self, request: Any, view: Any) -> bool:
+        return True
+
+
+class _Extended(AccessGatePermission):
+    def has_permission(self, request: Any, view: Any) -> bool:
+        return bool(super().has_permission(request, view))
+
+
+def _guarded_by(permissions: list[Any], calls: list[str], sink: _Sink, **changes: Any) -> Any:
+    class Reports(AccessGateViewMixin, ViewSet):  # type: ignore[misc]
+        authentication_classes = [_HeaderAuthentication]
+        permission_classes = permissions
+        renderer_classes = [JSONRenderer]
+        access_gate_authorizer = _authorizer(sink)
+        access_gate_actions = {
+            "list": "report.list",
+            "retrieve": object_action("report.read"),
+        }
+
+        def get_access_gate_resource(self, obj: str) -> Resource:
+            return Resource("report", obj, {"owner_id": "7"})
+
+        def list(self, request: Any) -> Response:
+            calls.append("list")
+            return Response({"reports": []})
+
+        def retrieve(self, request: Any, pk: str) -> Response:
+            calls.append("retrieve")
+            self.check_object_permissions(request, pk)
+            return Response({"id": pk})
+
+        @action(detail=False)
+        def about(self, request: Any) -> Response:
+            calls.append("about")
+            return Response({"about": "reports"})
+
+    for name, value in changes.items():
+        setattr(Reports, name, value)
+    return Reports
+
+
+def _answer(view: Any, handler: str, *, user: str = "7", role: str | None = None) -> int:
+    given = {"pk": "R-1"} if handler == "retrieve" else {}
+    response = view.as_view({"get": handler})(_get(user=user, role=role), **given).render()
+    assert response.status_code == 200 or response.data == DENIED_BODY
+    return int(response.status_code)
+
+
+@pytest.mark.parametrize("handler", ["list", "retrieve"])
+@pytest.mark.parametrize(
+    "permissions",
+    [[AllowAny], [], [AllowAny | AccessGatePermission], [_Bypassed]],
+    ids=["another", "none", "another or it", "a subclass"],
+)
+def test_the_mixin_refuses_a_listed_action_that_the_permission_did_not_decide(
+    permissions: list[Any], handler: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+    sink = _Sink()
+    view = _guarded_by(permissions, calls, sink)
+
+    # Also a caller whom the policies would allow: nobody asked them.
+    assert _answer(view, handler, role="manager") == 403
+    assert calls == [] and sink.records == []
+    assert caplog.messages == [
+        f"Reports has '{handler}' in access_gate_actions, but AccessGatePermission did not decide "
+        "it; the request is denied. It belongs in permission_classes, and a subclass has to call "
+        "its has_permission()."
+    ]
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [[AccessGatePermission | AllowAny], [~AccessGatePermission]],
+    ids=["it or another", "not it"],
+)
+def test_the_mixin_refuses_what_the_permission_denied(
+    permissions: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+    sink = _Sink()
+    view = _guarded_by(permissions, calls, sink)
+
+    assert _answer(view, "list") == 403
+    # An action with no entry is denied as well.
+    assert _answer(view, "about") == 403
+    assert calls == []
+    assert [decision.allowed for _, decision in sink.records] == [False]
+    assert caplog.messages == [
+        "Reports let a request through that AccessGatePermission denied; the request is denied. "
+        "Do not combine it with another permission using |."
+    ] * len(caplog.messages)
+    assert len(caplog.messages) == 2
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        [AccessGatePermission],
+        [_Extended],
+        [AllowAny, AccessGatePermission],
+        [AccessGatePermission & AllowAny],
+        [AccessGatePermission | AllowAny],
+    ],
+    ids=["alone", "a subclass", "beside another", "and another", "or another"],
+)
+def test_the_mixin_lets_through_what_the_permission_allowed(
+    permissions: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+    view = _guarded_by(permissions, calls, _Sink())
+
+    assert _answer(view, "list", role="manager") == 200
+    assert _answer(view, "retrieve") == 200
+    assert calls == ["list", "retrieve"]
+    assert caplog.messages == []
+
+
+def test_an_action_that_is_not_listed_can_be_public(caplog: pytest.LogCaptureFixture) -> None:
+    """As ``@action(permission_classes=[AllowAny])`` makes it."""
+
+    calls: list[str] = []
+    view = _guarded_by([AllowAny], calls, _Sink())
+
+    assert _answer(view, "about") == 200
+    assert calls == ["about"] and caplog.messages == []
+
+
+@pytest.mark.parametrize("handler", ["list", "retrieve"])
+def test_a_view_that_never_checks_its_permissions_is_refused_afterwards(
+    handler: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+    view = _guarded_by(
+        [AccessGatePermission],
+        calls,
+        _Sink(),
+        check_permissions=lambda self, request: None,
+        check_object_permissions=lambda self, request, obj: None,
+    )
+
+    assert _answer(view, handler, role="manager") == 403
+    assert calls == [handler]
+    assert "AccessGatePermission did not decide it" in caplog.text
+
+
+@pytest.mark.parametrize("handler", ["list", "retrieve", "about"])
+def test_a_project_that_answers_errors_with_200_keeps_its_answers(
+    handler: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It puts an error code into the body. That answer is a refusal like any other."""
+
+    calls: list[str] = []
+    sink = _Sink()
+    view = _guarded_by(
+        [AccessGatePermission],
+        calls,
+        sink,
+        get_exception_handler=lambda self: lambda exc, context: Response(
+            {"error": exc.status_code}, status=200
+        ),
+    )
+    given = {"pk": "R-1"} if handler == "retrieve" else {}
+
+    response = view.as_view({"get": handler})(_get(user="8"), **given).render()
+
+    assert (response.status_code, response.data) == (200, {"error": 403})
+    assert calls == (["retrieve"] if handler == "retrieve" else [])
+    assert caplog.messages == []
+    # What the view itself answers with is looked at as ever.
+    view.check_object_permissions = lambda self, request, obj: None
+    if handler == "retrieve":
+        response = view.as_view({"get": handler})(_get(user="8"), **given).render()
+        assert (response.status_code, response.data) == (403, DENIED_BODY)
+        assert "without the object decision for 'report.read'" in caplog.text
+
+
+def test_the_browsable_api_and_options_see_what_a_request_would_get(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both ask with a request of their own whether the caller may use another method."""
+
+    class Form(Serializer):  # type: ignore[misc]
+        title = CharField()
+
+    def view(permissions: list[Any], **more: str) -> Any:
+        class Reports(AccessGateViewMixin, GenericViewSet):  # type: ignore[misc]
+            authentication_classes = [_HeaderAuthentication]
+            permission_classes = permissions
+            renderer_classes = [JSONRenderer]
+            serializer_class = Form
+            access_gate_authorizer = _authorizer(_Sink())
+            access_gate_actions = {"create": "report.create", "metadata": "report.list"} | more
+
+            def list(self, request: Any) -> Response:
+                return Response([])
+
+            def create(self, request: Any) -> Response:
+                return pytest.fail("the view ran")
+
+        return Reports.as_view({"get": "list", "post": "create"})
+
+    def offered(asked: Any) -> bool:
+        """Whether a page of the browsable API would have a form for a new report."""
+
+        shown = asked.renderer_context["view"]
+        with override_method(shown, shown.request, "POST") as request:
+            form = BrowsableAPIRenderer().show_form_for_method(shown, "POST", request, None)
+            return bool(form)
+
+    listed = {"list": "report.list"}
+    for permissions in ([AccessGatePermission], [AccessGatePermission | AllowAny]):
+        assert offered(view(permissions, **listed)(_get(role="manager"))) is True
+    assert caplog.messages == []
+    # This list is public, and nobody decided who may create.
+    public = view([AllowAny])(_get(role="manager"))
+    assert public.status_code == 200 and caplog.messages == []
+    assert offered(public) is False
+    [message] = caplog.messages
+    assert message.startswith("Reports has 'create' in access_gate_actions, but")
+
+    options = view([AccessGatePermission])(_request("options", role="manager"))
+    assert options.status_code == 200 and "POST" in options.data["actions"]
+    assert view([AccessGatePermission])(_request("options")).status_code == 403
+    assert view([AllowAny])(_request("options", role="manager")).status_code == 403
 
 
 def test_a_plain_action_is_not_decided_again_for_an_object() -> None:
@@ -560,7 +814,7 @@ def test_an_object_action_stays_pending_until_a_decision_allows_it() -> None:
         path="/reports/R-1",
         user=SimpleNamespace(pk=7, is_authenticated=True),
     )
-    pending = "_access_gate_pending_object_decision"
+    pending = "_access_gate_state"
 
     assert permission.has_permission(request, view) is True
     assert sink.records == []

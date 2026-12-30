@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING
 
 from .policies import SESSION_ASSURANCE_CONTEXT_KEY, impersonator
 from .protocols import AuditSink
-from .types import AuthorizationRequest, Decision, _plain_text
+from .types import _EXTENTS, _FILTER_POLICY, AuthorizationRequest, Decision, _plain_text
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
@@ -118,6 +118,10 @@ class LoggingAuditSink:
     keys are sorted. Roles, attributes, context and all other metadata are never
     logged. With ``include_subject=False`` the subject identifier is left out.
 
+    For a list that a subject gets (``engine.enforce_filter()``) the object also
+    holds ``rows``: whether the filter lets through ``all``, ``some`` or
+    ``none`` of the resources.
+
     When SessionArmor's evidence in the request context says the session is
     impersonated, the object also holds ``impersonator``: the subject of the
     person who made the request in the user's place. It follows
@@ -179,6 +183,9 @@ class LoggingAuditSink:
         policy_set_id = decision.metadata.get("policy_set_id")
         if isinstance(policy_set_id, str):
             event["policy_set_id"] = _loggable(policy_set_id)
+        rows = decision.metadata.get("rows") if decision.policy == _FILTER_POLICY else None
+        if isinstance(rows, str) and rows in _EXTENTS:
+            event["rows"] = rows
         self._logger.log(level, "%s%s", LOG_PREFIX, _ENCODER.encode(event))
 
 

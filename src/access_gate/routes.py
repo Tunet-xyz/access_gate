@@ -32,7 +32,7 @@ import os
 import sys
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from fnmatch import fnmatchcase
 from functools import partial, partialmethod, update_wrapper
@@ -77,6 +77,8 @@ class _Mark:
     # What a guard's mark was put on. functools.wraps copies the mark onto
     # whatever is wrapped around the guard, and this tells the guard from those.
     owner: object = field(default=None, compare=False, repr=False)
+    # Whether the guard hands over a filter, which the handler has to apply.
+    filters: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,10 +223,17 @@ def _mark(target: Target, mark: _Mark) -> Target:
     return target
 
 
-def _guard(target: Target, action: str) -> Target:
-    """Mark what an adapter's ``require()`` returns. For the adapters."""
+_FILTER_NOTE = "a list: the handler applies the filter it is given"
 
-    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), owner=target))
+
+def _guard(target: Target, action: str, *, filters: bool = False) -> Target:
+    """Mark what an adapter's ``require()`` returns. For the adapters.
+
+    ``filters`` is for ``require_filter()``.
+    """
+
+    note = _FILTER_NOTE if filters else ""
+    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), note, owner=target, filters=filters))
 
 
 def exempt(reason: str) -> Callable[[Target], Target]:
@@ -263,6 +272,7 @@ def _own_marks(target: object) -> tuple[_Mark, ...]:
 
 
 _CACHED_NOTE = "a caching decorator outside the guard can answer without it"
+_CACHED_ROWS_NOTE = "a cache below the filter can answer with the rows of another caller"
 _PASSES = "__access_gate_passes_through__"
 
 # Modules whose wrappers call what they wrap or refuse the request: they
@@ -569,6 +579,8 @@ def _read(links: Sequence[object]) -> tuple[_Mark, ...]:
     the one object the mark was put on, and everything outside it runs first.
     Unless all of that is known to call through, the guard is not verified:
     it counts as a declared check, with a note that names what is in the way.
+    So does one that hands over a filter to a cache: the guard has decided for
+    this caller, and the rows are those of another.
     """
 
     links = list(links)
@@ -603,9 +615,13 @@ def _read(links: Sequence[object]) -> tuple[_Mark, ...]:
                     if mark.actions in guards:
                         continue  # That guard is in the chain itself.
                     # Something that carries the mark and does not say what it wraps.
-                    mark = _Mark(RouteStatus.DECLARED, mark.actions, _unknown(each))
+                    mark = replace(mark, status=RouteStatus.DECLARED, note=_unknown(each))
                 elif before[index]:
-                    mark = _Mark(RouteStatus.DECLARED, mark.actions, before[index])
+                    mark = replace(mark, status=RouteStatus.DECLARED, note=before[index])
+                elif mark.filters and any(
+                    _stops(link) == _CACHED_NOTE for link in links[index + 1 : -1]
+                ):
+                    mark = replace(mark, status=RouteStatus.DECLARED, note=_CACHED_ROWS_NOTE)
             if mark not in found:
                 found.append(mark)
     return tuple(found)
@@ -1066,8 +1082,10 @@ def _drf_rows(route: str, name: str, callback: Any) -> Iterator[_Row]:
             entry = mapping.get(key) if isinstance(mapping, Mapping) else None
             action = entry if isinstance(entry, str) else getattr(entry, "action", None)
             if isinstance(action, str) and action:
-                per_object = "" if isinstance(entry, str) else "decided for each object"
-                marks = (*marks, _Mark(RouteStatus.GUARDED, (action,), per_object))
+                marks = (
+                    *marks,
+                    _Mark(RouteStatus.GUARDED, (action,), str(getattr(entry, "note", ""))),
+                )
             else:
                 marks = (
                     *marks,
@@ -1102,9 +1120,18 @@ _PERMISSION_METHODS = (
 
 
 def _overrides(cls: type, method: str) -> bool:
+    """Whether a view has a method of its own in place of the framework's.
+
+    AccessGate's mixin calls the next one, so it is that one which counts.
+    """
+
     from rest_framework.views import APIView
 
-    return getattr(cls, method, None) is not getattr(APIView, method, None)
+    from .adapters.drf import AccessGateViewMixin
+
+    classes = (each for each in cls.__mro__ if each is not AccessGateViewMixin)
+    found = next(vars(each)[method] for each in classes if method in vars(each))
+    return found is not getattr(APIView, method)
 
 
 def _is_gate(permission: object) -> bool:
@@ -1237,13 +1264,14 @@ def fastapi_routes(app: Any, *, exempt: Mapping[str, str] | None = None) -> Rout
     A FastAPI route is guarded when it depends on ``FastAPIAuthorizer.require()``:
     in its own parameters or ``dependencies=[...]``, in those of a router that
     includes it, in the application's, or inside another dependency. One that
-    ``dependency_overrides`` replaces at the time guards nothing. A plain
-    Starlette endpoint awaits the dependency itself, so mark it with
-    :func:`checks_inside`. Mounted applications are followed; a mounted
-    application with no routes to read (static files, another framework) is
-    one unguarded row. FastAPI's documentation routes (``/docs``,
-    ``/openapi.json``) are routes like any other: exempt them or turn them
-    off. Middleware is not visible here.
+    ``dependency_overrides`` replaces at the time guards nothing, and neither
+    does a ``require_filter()`` in ``dependencies=[...]``: no parameter takes
+    the filter there, so nothing applies it. A plain Starlette endpoint awaits
+    the dependency itself, so mark it with :func:`checks_inside`. Mounted
+    applications are followed; a mounted application with no routes to read
+    (static files, another framework) is one unguarded row. FastAPI's
+    documentation routes (``/docs``, ``/openapi.json``) are routes like any
+    other: exempt them or turn them off. Middleware is not visible here.
     """
 
     if not hasattr(app, "routes"):
@@ -1400,10 +1428,14 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
     ``overrides`` is the application's ``dependency_overrides``: FastAPI calls
     the replacement, with the replacement's own dependencies, and never what
     it replaces or what that one depends on.
+
+    A filter that no parameter takes, as in ``dependencies=[...]``, is applied
+    by nobody, so its guard does not count.
     """
 
     found: list[_Mark] = []
     replaced: list[_Mark] = []
+    dropped: list[_Mark] = []
     pending = list(getattr(dependant, "dependencies", None) or ())
     seen: set[int] = set()
     kept: list[object] = []  # so that no id() in seen is used again
@@ -1414,12 +1446,13 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
         seen.add(id(current))
         kept.append(current)
         call = getattr(current, "call", None)
+        taken = getattr(current, "name", None) is not None
         if isinstance(overrides, Mapping) and call is not None and call in overrides:
             replaced.extend(_all_marks(current))
             current = _replacement(overrides[call])
-            found.extend(_marks(overrides[call]))
-        else:
-            found.extend(_marks(call))
+            call = overrides[call]
+        for mark in _marks(call):
+            (found if taken or not mark.filters else dropped).append(mark)
         pending.extend(getattr(current, "dependencies", None) or ())
     guards = {mark.actions for mark in found if mark.status is RouteStatus.GUARDED}
     lost = [
@@ -1427,7 +1460,11 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
         for mark in replaced
         if mark.status is RouteStatus.GUARDED and mark.actions not in guards
     ]
-    return tuple(found), "dependency_overrides replaces the guard" if lost else ""
+    notes = ["dependency_overrides replaces the guard"] if lost else []
+    notes += dict.fromkeys(
+        f"no parameter takes the filter for {', '.join(mark.actions)}" for mark in dropped
+    )
+    return tuple(found), "; ".join(notes)
 
 
 def _all_marks(dependant: object) -> tuple[_Mark, ...]:

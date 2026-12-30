@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import KW_ONLY, dataclass
 from functools import partial
 from inspect import isawaitable
-from typing import TypeVar
+from typing import NoReturn, TypeVar
 
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -20,6 +20,7 @@ from starlette.requests import Request
 
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
+from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
@@ -38,6 +39,7 @@ ActionAttributesResolverFunction = Callable[
     Mapping[str, object] | Awaitable[Mapping[str, object]],
 ]
 Dependency = Callable[[Request], Awaitable[Decision]]
+FilterDependency = Callable[[Request], Awaitable[ResourceFilter]]
 DenialHandler = Callable[[Request, Decision], object | Awaitable[object]]
 _BoundResourceResolver = Callable[[], Resource | None | Awaitable[Resource | None]]
 
@@ -112,6 +114,10 @@ async def _resolved(value: Resolved | Awaitable[Resolved]) -> Resolved:
 @dataclass(slots=True)
 class FastAPIAuthorizer:
     """Create authorization dependencies from a configured engine and resolvers.
+
+    ``require()`` guards a route, and ``require_filter()`` one that answers
+    with a list: it returns the filter of the rows to show. ``check()`` and
+    ``resource_filter()`` are for the inside of a handler.
 
     ``subject_resolver(request)`` returns the :class:`~access_gate.Subject`
     making the request; return ``Subject("", authenticated=False)`` for an
@@ -212,14 +218,93 @@ class FastAPIAuthorizer:
                 None if resource_resolver is None else partial(resource_resolver, request),
             )
             if not decision.allowed:
-                if self.denial_handler is not None:
-                    await _resolved(self.denial_handler(request, decision))
-                # The reason and policy stay in the audit record. A handler
-                # that returned has not answered, and cannot admit the request.
-                raise HTTPException(status_code=403, detail="Forbidden")
+                await self._refuse(request, decision)
             return decision
 
         return _guard(dependency, action)
+
+    async def resource_filter(
+        self,
+        request: Request,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """Return the filter of what this request's subject may ``action``.
+
+        ``AuthorizationEngine.resource_filter()`` with the subject, context and
+        action attributes of the request, inside a handler: for a count, a
+        search, a list beside the one the route answers with. It refuses
+        nobody, and whoever may see nothing gets a filter that matches nothing.
+        It is not audited either, so a route that answers with the list itself
+        depends on :meth:`require_filter`.
+
+        When a resolver fails under ``ErrorMode.DENY``, the denial is audited
+        and the filter matches nothing.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+        resolved = await self._inputs(request, action, listing.resource)
+        if isinstance(resolved, Decision):
+            return listing.nothing()
+        return await self._run_engine(partial(listing.rows, self.engine, resolved))
+
+    def require_filter(
+        self,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> FilterDependency:
+        """Return a dependency for a route that answers with a list: the filter of its rows.
+
+        The handler has to take the
+        :class:`~access_gate.filtering.ResourceFilter` and to apply it::
+
+            Visible = Annotated[
+                ResourceFilter, Depends(authorizer.require_filter("document:read", DOCUMENTS))
+            ]
+
+            @app.get("/documents")
+            def list_documents(rows: Visible, session: DatabaseSession):
+                return session.scalars(filter_select(select(Document), rows)).all()
+
+        In a route's ``dependencies=[...]`` nothing would take it, and the
+        handler would answer with every row. In plain Starlette, await the
+        dependency with the request.
+
+        It is one audited decision about the list. A subject who may see
+        nothing for a reason of their own (an unverified session, a missing
+        role) is refused as in :meth:`require`; see
+        ``AuthorizationEngine.enforce_filter()``. Policies that cannot be
+        turned into a filter raise
+        :class:`~access_gate.filtering.FilterNotSupported`.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+
+        async def dependency(request: Request) -> ResourceFilter:
+            resolved = await self._inputs(request, action, listing.resource)
+            rows = (
+                resolved
+                if isinstance(resolved, Decision)
+                else await self._run_engine(partial(listing.enforced, self.engine, resolved))
+            )
+            if isinstance(rows, Decision):
+                await self._refuse(request, rows)
+            return rows
+
+        return _guard(dependency, action, filters=True)
+
+    async def _refuse(self, request: Request, decision: Decision) -> NoReturn:
+        if self.denial_handler is not None:
+            await _resolved(self.denial_handler(request, decision))
+        # The reason and policy stay in the audit record. A handler that
+        # returned has not answered, and cannot admit the request.
+        raise HTTPException(status_code=403, detail="Forbidden")
 
     async def _decide(
         self,
@@ -227,6 +312,19 @@ class FastAPIAuthorizer:
         action: str,
         resource_resolver: _BoundResourceResolver | None,
     ) -> Decision:
+        resolved = await self._inputs(request, action, resource_resolver)
+        if isinstance(resolved, Decision):
+            return resolved
+        return await self._run_engine(partial(self.engine.decide, resolved))
+
+    async def _inputs(
+        self,
+        request: Request,
+        action: str,
+        resource_resolver: _BoundResourceResolver | None,
+    ) -> AuthorizationRequest | Decision:
+        """What to decide, or the audited denial if that cannot be resolved."""
+
         stage = "resource_resolver"
         resource: Resource | None = None
         subject: Subject | None = None
@@ -244,7 +342,7 @@ class FastAPIAuthorizer:
                     self.action_attributes_resolver(request, action)
                 )
             stage = "authorization_request"
-            authorization_request = AuthorizationRequest(
+            return AuthorizationRequest(
                 subject=subject,
                 action=action,
                 resource=resource,
@@ -260,9 +358,8 @@ class FastAPIAuthorizer:
             return await self._run_engine(
                 partial(self._unresolved, request, action, stage, error, subject, resource)
             )
-        return await self._run_engine(partial(self.engine.decide, authorization_request))
 
-    async def _run_engine(self, call: Callable[[], Decision]) -> Decision:
+    async def _run_engine(self, call: Callable[[], Resolved]) -> Resolved:
         # Policies and audit sinks are synchronous and may block.
         if self.engine_in_thread:
             return await run_in_threadpool(call)

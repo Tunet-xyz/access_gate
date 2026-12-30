@@ -78,8 +78,8 @@ names must be non-empty and unique within an engine so evidence is unambiguous.
 RBAC is represented by exact `RolePolicy` rules. A `RolePolicy` that is given a
 `RoleHierarchy` also accepts a role that inherits a required one; inheritance
 applies inside that policy only ([role inheritance](roles.md)). For a list
-view, `engine.resource_filter()` evaluates the same policies with the resource
-unknown and returns a condition on stored columns
+view, `engine.enforce_filter()` evaluates the same policies with the resource
+unknown and returns a condition on stored columns, or refuses the list
 ([filtering lists by policy](filtering.md)). ABAC uses an
 `AttributePolicy` condition tree over subject, resource, action, and context
 namespaces. `OwnerPolicy` and `TenantBoundaryPolicy` cover common relationship

@@ -1115,8 +1115,9 @@ class RequestSchemaPolicy:
         if not found:
             return None
         self._log(request.action, found, lambda: self.schema.violations(request))
-        if not self.enforce:
-            return None
+        return self._denial(found) if self.enforce else None
+
+    def _denial(self, found: Iterable[SchemaViolation]) -> Decision:
         return Decision.deny(
             "The request does not conform to the request schema.",
             policy=self.name,

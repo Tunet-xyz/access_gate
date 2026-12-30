@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import KW_ONLY, dataclass
 from functools import partial, wraps
 from inspect import isawaitable
@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
+from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject
@@ -89,6 +90,10 @@ def challenge_denial(decision: Decision) -> object:
 @dataclass(slots=True)
 class FlaskAuthorizer:
     """Create authorization decorators from a configured engine and resolvers.
+
+    ``require()`` guards a view, and ``require_filter()`` one that answers with
+    a list, which gets the filter of the rows to show. ``check()`` and
+    ``resource_filter()`` are for the inside of a view.
 
     Resolvers take no request argument and read ``flask.request`` and
     ``flask.g`` themselves. ``subject_resolver()`` returns the
@@ -180,25 +185,112 @@ class FlaskAuthorizer:
                     None if resource_resolver is None else partial(resource_resolver, **kwargs),
                 )
                 if not decision.allowed:
-                    if self.denial_handler is not None:
-                        answer = _sync_value(
-                            self.denial_handler(decision), resolver="denial_handler"
-                        )
-                        if answer is not None:
-                            return answer
-                    # The reason and policy stay in the audit record.
-                    abort(403)
+                    return self._refuse(decision)
                 return current_app.ensure_sync(view)(*args, **kwargs)
 
             return cast(View, _guard(wrapped, action))
 
         return decorator
 
+    def resource_filter(
+        self,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> ResourceFilter:
+        """Return the filter of what this request's subject may ``action``.
+
+        ``AuthorizationEngine.resource_filter()`` with the subject, context and
+        action attributes of the request, inside a view: for the choices of a
+        form field, a count, a search. It refuses nobody, and whoever may see
+        nothing gets a filter that matches nothing. It is not audited either,
+        so a view that answers with the list itself uses
+        :meth:`require_filter`.
+
+        When a resolver fails under ``ErrorMode.DENY``, the denial is audited
+        and the filter matches nothing.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+        resolved = self._inputs(action, listing.resource)
+        if isinstance(resolved, Decision):
+            return listing.nothing()
+        return listing.rows(self.engine, resolved)
+
+    def require_filter(
+        self,
+        action: str,
+        schema: ResourceSchema,
+        *,
+        argument: str = "rows",
+        resource_independent: Collection[str] = (),
+        max_in_values: int = 1000,
+    ) -> Callable[[View], View]:
+        """Decorate a view that answers with a list, and give it the filter of its rows.
+
+        Put it below the route decorator. The view gets the
+        :class:`~access_gate.filtering.ResourceFilter` as the keyword argument
+        ``rows``, or under the name given as ``argument``, and has to apply
+        it::
+
+            @app.get("/documents")
+            @authorizer.require_filter("document:read", DOCUMENTS)
+            def list_documents(rows):
+                documents = db.session.scalars(filter_select(select(Document), rows))
+                return render_template("documents.html", documents=documents)
+
+        It is one audited decision about the list. A subject who may see
+        nothing for a reason of their own (an unverified session, a missing
+        role) is refused as in :meth:`require`; see
+        ``AuthorizationEngine.enforce_filter()``. Policies that cannot be
+        turned into a filter raise
+        :class:`~access_gate.filtering.FilterNotSupported`.
+        """
+
+        listing = _Listing(action, schema, resource_independent, max_in_values)
+
+        def decorator(view: View) -> View:
+            @wraps(view)
+            def wrapped(*args: object, **kwargs: object) -> object:
+                resolved = self._inputs(action, listing.resource)
+                rows = (
+                    resolved
+                    if isinstance(resolved, Decision)
+                    else listing.enforced(self.engine, resolved)
+                )
+                if isinstance(rows, Decision):
+                    return self._refuse(rows)
+                return current_app.ensure_sync(view)(*args, **kwargs, **{argument: rows})
+
+            return cast(View, _guard(wrapped, action, filters=True))
+
+        return decorator
+
+    def _refuse(self, decision: Decision) -> object:
+        if self.denial_handler is not None:
+            answer = _sync_value(self.denial_handler(decision), resolver="denial_handler")
+            if answer is not None:
+                return answer
+        # The reason and policy stay in the audit record.
+        abort(403)
+
     def _decide(
         self,
         action: str,
         resource_resolver: _BoundResourceResolver | None,
     ) -> Decision:
+        resolved = self._inputs(action, resource_resolver)
+        return resolved if isinstance(resolved, Decision) else self.engine.decide(resolved)
+
+    def _inputs(
+        self,
+        action: str,
+        resource_resolver: _BoundResourceResolver | None,
+    ) -> AuthorizationRequest | Decision:
+        """What to decide, or the audited denial if that cannot be resolved."""
+
         stage = "resource_resolver"
         resource: Resource | None = None
         subject: Subject | None = None
@@ -217,7 +309,7 @@ class FlaskAuthorizer:
                     resolver=stage,
                 )
             stage = "authorization_request"
-            authorization_request = AuthorizationRequest(
+            return AuthorizationRequest(
                 subject=subject,
                 action=action,
                 resource=resource,
@@ -231,7 +323,6 @@ class FlaskAuthorizer:
             if self.resolver_error_mode is ErrorMode.RAISE:
                 raise
             return self._unresolved(action, stage, error, subject, resource)
-        return self.engine.decide(authorization_request)
 
     def _unresolved(
         self,
