@@ -366,8 +366,14 @@ def test_a_class_that_says_what_it_equals_is_not_asked() -> None:
         def __eq__(self, other: object) -> bool:
             return True
 
+        def __ne__(self, other: object) -> bool:
+            return False
+
         def __hash__(self) -> int:
             return 1
+
+        def __int__(self) -> int:
+            return 5
 
     for operator, one, other, expected in (
         ("eq", Loose("a"), "b", False),
@@ -391,12 +397,20 @@ def test_a_class_that_says_what_it_equals_is_not_asked() -> None:
         ("eq", {"k": "b"}, {"k": Loose("a")}, False),
     ):
         assert OPERATORS.evaluate(operator, one, other) is expected, (operator, one, other)
-    theirs = Resource("d", None, {"owner_id": Loose("you"), "tenant_id": Loose("theirs")})
-    subject = Subject("me", attributes={"tenant_id": "ours"})
-    assert not AuthorizationEngine([OwnerPolicy()]).authorize(subject, "x", theirs).allowed
+    owned = AuthorizationEngine([OwnerPolicy()])
     walled = AuthorizationEngine([AuthenticatedPolicy(), TenantBoundaryPolicy()])
-    assert not walled.authorize(subject, "x", theirs).allowed
+    for mine, yours in ((str, Loose), (Loose, str), (Loose, Loose)):
+        subject = Subject(mine("me"), attributes={"tenant_id": mine("ours")})
+        for owner, tenant in (("me", "ours"), ("you", "theirs")):
+            held = {"owner_id": yours(owner), "tenant_id": yours(tenant)}
+            document = Resource("d", None, held)
+            assert owned.authorize(subject, "x", document).allowed is (owner == "me")
+            assert walled.authorize(subject, "x", document).allowed is (tenant == "ours")
 
+    rows = owned.resource_filter(Subject(Loose("7")), "x", ROWS)
+    assert rows.predicate == owned.resource_filter(Subject("7"), "x", ROWS).predicate
+
+    subject = Subject("me")
     drafts = AuthorizationEngine(
         [AttributePolicy(ResourceAttribute("status").equals("draft"), name="drafts")]
     )
@@ -533,6 +547,32 @@ def test_a_name_that_is_not_declared_is_shown_as_its_text() -> None:
     assert [item.message for item in found] == [
         "The schema declares no action 'document.read'. Did you mean 'document.reed'?",
         "The schema declares no role 'editor'.",
+    ]
+
+
+def test_a_name_that_is_no_text_is_shown_as_well_as_can_be() -> None:
+    """Inside a value, a mapping of the application can have any keys."""
+
+    schema = RequestSchema(
+        {
+            "schema_version": "access_gate.request_schema.v1",
+            "context": {
+                "attributes": {
+                    "sizes": {"type": "object", "attributes": {"10": "number", "admin": "number"}}
+                }
+            },
+        }
+    )
+    names = ["10", 1, ("a", 2), None, Role.ADMIN, Role.EDITOR]
+    sizes = dict.fromkeys(names, 1)
+
+    found = schema.violations(AuthorizationRequest(Subject("u"), "x", context={"sizes": sizes}))
+
+    assert [item.message for item in found] == [
+        "The schema declares no context.sizes.1. Did you mean context.sizes.10?",
+        """The schema declares no context.sizes."('a', 2)".""",
+        "The schema declares no context.sizes.None.",
+        "The schema declares no context.sizes.editor.",
     ]
 
 
@@ -688,10 +728,15 @@ def said_about(make: Callable[[str], str]) -> list[object]:
     traces = [each.explain(case.request) for each in engines for case in cases]
     reports = [run_policy_cases(each, cases) for each in engines]
     before = AuthorizationEngine([signed_in])
+    closed = AuthorizationEngine([AuthenticatedPolicy(name="signed in", actions=["out"])])
     comparisons = [
         compare_policy_sets(old, new, cases)
-        for old, new in ((before, engine), (engine, before), (failing, engine))
+        for old, new in ((before, engine), (engine, before), (failing, engine), (engine, closed))
     ]
+    choosy.actions = frozenset({make("inn")})
+    declared = RequestSchema(
+        {"schema_version": "access_gate.request_schema.v1", "actions": {"in": {}, "out": {}}}
+    )
     rows = engine.resource_filter(user, "in", ROWS, resource_independent=[make("office hours")])
     nobody = Invariant("nobody leaves", expect="deny", actions=["out"])
     (proof,) = prove(engine, [nobody]).results
@@ -701,7 +746,9 @@ def said_about(make: Callable[[str], str]) -> list[object]:
         [json.dumps(trace.to_dict()) for trace in traces],
         [trace.decision.metadata.get("ignored_policy_errors") for trace in traces],
         [(report.describe(), report.unexercised, report.outcomes) for report in reports],
+        [policy_coverage(each, cases).to_dict() for each in engines],
         policy_coverage(engine, cases).describe(),
+        lint_policies([choosy], schema=declared),
         [json.dumps(comparison.to_dict()) for comparison in comparisons],
         [comparison.describe() for comparison in comparisons],
         (rows.predicate, rows.describe()),
@@ -723,6 +770,8 @@ def test_a_policy_of_ones_own_goes_by_its_text(make: Callable[[str], str]) -> No
     assert "Policy 'office hours'" in str(said[-1])
     outcomes = {step.outcome for steps in cast(list[Any], said[0]) for step in steps}
     assert StepOutcome.NOT_APPLICABLE in outcomes and StepOutcome.ERROR in outcomes
+    assert "was allowed (office hours: The office is open.), now denied" in str(said)
+    assert "The request schema declares no action 'inn'. Did you mean 'in'?" in str(said)
 
 
 def test_two_policies_that_go_by_one_text_are_refused() -> None:
