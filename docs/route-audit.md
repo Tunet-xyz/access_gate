@@ -52,6 +52,8 @@ The method `*` stands for every method the route has no other row for.
 ## Saying what the audit cannot see
 
 ```python
+from flask import abort
+
 from access_gate.routes import checks_inside, exempt
 
 
@@ -80,6 +82,8 @@ For routes you do not own, such as the Django admin or another package's
 URLs, pass patterns. They are matched like shell globs against the whole path:
 
 ```python
+from access_gate.routes import assert_routes_guarded, django_routes
+
 audit = django_routes(exempt={
     "/admin/*": "the admin site has its own permissions",
     "/static/*": "public files",
@@ -210,7 +214,10 @@ For a decorator of your own that belongs above the guard and always calls
 the view, vouch for the function it returns:
 
 ```python
+from functools import wraps
+
 from access_gate.routes import passes_through
+
 
 def timed(view):
     @wraps(view)

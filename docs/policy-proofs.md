@@ -122,9 +122,15 @@ $ accessgate prove --invariants invariants.json policies/*.json
 'admins always delete': VIOLATED by this request:
 {
   "action": "document.delete",
-  "resource": null,
-  "subject": {"attributes": {}, "authenticated": true, "identifier": "other-5", "roles": ["admin"]},
   ...
+  "subject": {
+    "attributes": {},
+    "authenticated": true,
+    "identifier": "other-5",
+    "roles": [
+      "admin"
+    ]
+  }
 }
   decided deny by 'tenant wall'; the invariant expects allow.
 2 invariant(s) over 2 policy(ies): 1 proved, 1 violated, 0 unknown

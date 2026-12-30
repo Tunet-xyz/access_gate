@@ -12,6 +12,8 @@ reaches for that request, plus one `PolicyStep` for every policy in the engine,
 in evaluation order.
 
 ```python
+from access_gate import AuthorizationRequest
+
 trace = engine.explain(AuthorizationRequest(subject, "report.read", report))
 
 trace.decision            # the Decision decide() would return
@@ -20,8 +22,8 @@ print(trace.describe())
 ```
 
 ```text
-DENY report.read: The resource belongs to a different tenant. [tenant_boundary]
-  deny           tenant_boundary: The resource belongs to a different tenant.
+DENY report.read: Cross-tenant access is forbidden. [tenant_boundary]
+  deny           tenant_boundary: Cross-tenant access is forbidden.
   allow          role: The subject has a required role.
   not_applicable editors_write
 ```
@@ -91,7 +93,7 @@ in any case. A rule nobody tested is a rule nobody has seen work.
 `require_exercised=True` turns that into a failure:
 
 ```text
-AssertionError: 2 case(s), 0 failure(s).
+AssertionError: 3 case(s), 0 failure(s).
 No case made these policies allow or deny: editors_write.
 ```
 

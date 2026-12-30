@@ -44,7 +44,7 @@ back. `dumps_signed_policy_set()` signs the whole ordered set as one release
 | `policies` | The policies, in evaluation order | Unique names, 1 to 256 policies |
 
 ```python
-from access_gate import dumps_signed_policy_set, loads_signed_policy_set
+from access_gate import AuthorizationEngine, dumps_signed_policy_set, loads_signed_policy_set
 
 document = dumps_signed_policy_set(
     policies,
@@ -60,7 +60,7 @@ release = loads_signed_policy_set(
     minimum_sequence=last_accepted_sequence,
     audience="prod",
     algorithms={"ed25519+ml-dsa-65"},
-    key_ids={"policy-2026-ed+policy-2026-pq"},
+    key_ids={"policy-2026-ed25519+policy-2026-ml-dsa-65"},
 )
 engine = AuthorizationEngine(release.policies, policy_set_id=release.fingerprint)
 save_last_accepted_sequence(release.sequence)
@@ -124,7 +124,7 @@ verifier = HybridPolicySignatureVerifier({
     "ed25519": KeyVerifier({"policy-2026-ed25519": ed25519_public_key}),
     "ml-dsa-65": KeyVerifier({"policy-2026-ml-dsa-65": ml_dsa_public_key}),
 })
-policy = loads_signed_policy(document, verifier, algorithms={"ed25519+ml-dsa-65"})
+restored = loads_signed_policy(document, verifier, algorithms={"ed25519+ml-dsa-65"})
 ```
 
 `KeySigner` and `KeyVerifier` are the application's own implementations of the

@@ -77,6 +77,8 @@ has happened. Call `get_object()` before acting on an object.
 
 Things to know:
 
+- If a report can be without an owner, pass `None` for it. `str(None)` is the
+  text `None`, which is an owner like any other.
 - The object is loaded before it is decided, so a caller who would be denied
   can tell a missing object (404) from a forbidden one (403). Filter the
   queryset when that matters.
@@ -243,24 +245,43 @@ can never admit the request: the handler or view does not run, and a FastAPI
 or Flask handler that answers nothing leaves the plain 403.
 
 Inside a handler, `check()` returns the decision in every adapter, and
-`session_challenge()` reads the challenge:
+`session_challenge()` reads the challenge. In FastAPI:
 
 ```python
-from access_gate import session_challenge
+from fastapi import FastAPI, HTTPException, Request
 
-# FastAPI
-decision = await authorizer.check(request, "payout.approve")
-if not decision.allowed:
-    challenge = session_challenge(decision)
-    if challenge is None:
-        raise HTTPException(403, "Forbidden")
-    status = 401 if challenge.action == "sign_in" else 403
-    raise HTTPException(status, detail=challenge.to_dict())
+from access_gate import session_challenge
+from access_gate.adapters.fastapi import FastAPIAuthorizer
+
+authorizer = FastAPIAuthorizer(engine, current_subject)
+app = FastAPI()
+
+
+@app.post("/payouts/{payout_id}/approval")
+async def approve_payout(request: Request, payout_id: str):
+    decision = await authorizer.check(request, "payout.approve")
+    if not decision.allowed:
+        challenge = session_challenge(decision)
+        if challenge is None:
+            raise HTTPException(403, "Forbidden")
+        status = 401 if challenge.action == "sign_in" else 403
+        raise HTTPException(status, detail=challenge.to_dict())
+    ...
 ```
 
 For pages in Django, a `denial_handler` of your own redirects instead:
 
 ```python
+from urllib.parse import quote
+
+from django.contrib.auth.views import redirect_to_login
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import redirect
+
+from access_gate import session_challenge
+from access_gate.adapters.django import DjangoAuthorizer
+
+
 def challenge_or_forbid(request, decision):
     challenge = session_challenge(decision)
     if challenge is not None and challenge.action == "step_up":
@@ -268,6 +289,7 @@ def challenge_or_forbid(request, decision):
     if challenge is not None:
         return redirect_to_login(request.get_full_path())
     raise PermissionDenied
+
 
 authorizer = DjangoAuthorizer(engine, denial_handler=challenge_or_forbid)
 ```

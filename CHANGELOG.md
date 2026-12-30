@@ -343,6 +343,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Only a `frozenset` was declared, so `Subject("ada", roles={"admin"})` worked
   and was reported as an error.
 
+### Documentation
+
+- The examples of the README and the guides are run and type-checked by the
+  tests, and the commands they show are run and compared with the output below
+  them. That corrected:
+  - the README's policies for a session in a user's place, two of which had one
+    name, which an engine refuses;
+  - the guide to resource filters, which gave a document without an owner the
+    owner `None`, as text. `str(None)` is an owner like any other: a subject
+    made with `str(user.pk)` for a visitor whose key is null would have owned
+    all of them. Pass `None` for an owner that is not set;
+  - an explanation with a reason that no policy gives, and a table of cases
+    with the result of another;
+  - many examples that used names without importing them.
+
 ### Security
 
 - A null that two attributes have in common is no relationship in lists either.

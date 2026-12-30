@@ -1,0 +1,1045 @@
+"""The examples in the documentation run, with what a reader brings to them.
+
+``test_docs_code.py`` compares them with the package's types. Those do not show
+that two policies of an engine have one name, or that a policy denies what the
+text beside it says it allows. Each test here takes the examples of a document
+by name, so one that is added to the document has to be added here as well.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import hmac
+import io
+import json
+import re
+import signal
+import sys
+import time
+import urllib.request
+from collections.abc import Iterator
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+from test_authzen import call
+from test_docs_code import DOCUMENTS, ROOT, Example, examples
+
+from access_gate import (
+    SESSION_ASSURANCE_CONTEXT_KEY,
+    SESSION_ASSURANCE_SCHEMA,
+    AllOf,
+    AnyOf,
+    AttributePolicy,
+    AttributeRef,
+    AttributeSource,
+    AuthenticatedPolicy,
+    AuthorizationEngine,
+    AuthorizationRequest,
+    Decision,
+    FilePolicySource,
+    ManagedPolicySet,
+    MissEffect,
+    OwnerPolicy,
+    PolicyInvariantError,
+    RefreshStatus,
+    Resource,
+    ResourceAttribute,
+    RolePolicy,
+    SessionAssurancePolicy,
+    Subject,
+    SubjectAttribute,
+    TenantBoundaryPolicy,
+    dumps_signed_policy_set,
+    routes,
+    time_facts,
+)
+from access_gate.testing import PolicyCase
+
+README = "README.md"
+
+
+def read(document: str) -> list[Example]:
+    return list(examples([ROOT / document]))
+
+
+def printed_in(document: str) -> list[str]:
+    """The blocks of plain text, which show what an example prints."""
+
+    text = (ROOT / document).read_text(encoding="utf-8")
+    return [block.rstrip("\n") for block in re.findall(r"(?ms)^```text\n(.*?)^```", text)]
+
+
+def run(*found: Example, replace: dict[str, str] | None = None, **brought: object) -> Any:
+    """Run the examples one after the other, as one module, and return its names."""
+
+    names: dict[str, Any] = {"__name__": "an_example", "print": str, **brought}
+    for example in found:
+        source = example.source
+        for old, new in (replace or {}).items():
+            assert old in source, old
+            source = source.replace(old, new)
+        # The lines before it are empty, so an error names the document's line.
+        source = "\n" * (example.line - 1) + source
+        exec(compile(source, example.document, "exec", dont_inherit=True), names)  # noqa: S102
+    return SimpleNamespace(**names)
+
+
+def value(example: Example, **brought: object) -> Any:
+    """What the last line of an example is, which is an expression."""
+
+    *lines, last = ast.parse(example.source).body
+    assert isinstance(last, ast.Expr)
+    names = dict(brought)
+    exec(compile(ast.Module(lines, []), example.document, "exec"), names)  # noqa: S102
+    return eval(compile(ast.Expression(last.value), example.document, "eval"), names)  # noqa: S307
+
+
+class Key:
+    """Signs and verifies, as a reader's own key would."""
+
+    def __init__(self, key_id: str = "release-2027", algorithm: str = "ed25519") -> None:
+        self.key_id, self.algorithm = key_id, algorithm
+
+    def sign(self, payload: bytes) -> bytes:
+        return hmac.digest(b"a key", payload, "sha256")
+
+    def verify(self, payload: bytes, signature: bytes, *, key_id: str, algorithm: str) -> bool:
+        named = (key_id, algorithm) == (self.key_id, self.algorithm)
+        return named and hmac.compare_digest(signature, self.sign(payload))
+
+
+def person(identifier: str, *roles: str, **attributes: object) -> Subject:
+    return Subject(identifier, roles=roles, attributes=attributes)
+
+
+def report(identifier: str, **attributes: object) -> Resource:
+    return Resource("report", identifier, attributes)
+
+
+REPORTS = [TenantBoundaryPolicy(), RolePolicy({"analyst"}, actions={"report.read"})]
+ROLES = AttributeRef(AttributeSource.SUBJECT, "roles")
+# Only a policy without code can be signed.
+ANALYSTS = AttributePolicy(ROLES.contains("analyst"), actions={"report.read"}, name="analysts")
+ADA, GUEST = person("ada", "analyst", tenant_id="acme"), person("guest", tenant_id="acme")
+OWN, FOREIGN = report("r-1", tenant_id="acme"), report("r-2", tenant_id="globex")
+
+
+class MemorySink:
+    def __init__(self) -> None:
+        self.records: list[tuple[AuthorizationRequest, Decision]] = []
+
+    def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+        self.records.append((request, decision))
+
+
+class Evidence:
+    """What SessionArmor says of a session that began so many seconds ago."""
+
+    def __init__(self, began: float = 60, **changes: object) -> None:
+        now = time.time()
+        self.said = {
+            "schema": SESSION_ASSURANCE_SCHEMA,
+            "status": "trusted",
+            "reason": "validated",
+            "subject_identifier": "7",
+            "session_identifier": "a-session",
+            "established_at": now - began,
+            "verified_at": now,
+            "last_activity_at": now,
+            "binding_factors": ["ip", "user_agent"],
+            "claims_bound": True,
+            "authentication": {"otp": now - began},
+            **changes,
+        }
+
+    def to_authorization_context(self) -> dict[str, object]:
+        return self.said
+
+
+def decide(engine: Any, action: str, *roles: str, **session: Any) -> bool:
+    context = {SESSION_ASSURANCE_CONTEXT_KEY: Evidence(**session).said}
+    return engine.authorize(person("7", *roles), action, context=context).allowed
+
+
+def test_each_document_with_examples_has_a_test_that_runs_them() -> None:
+    tests = "".join(
+        (ROOT / "tests" / name).read_text(encoding="utf-8")
+        for name in ("test_docs_run.py", "test_request_schema_docs.py", "test_siem_docs.py")
+    )
+    documents = {example.document for example in examples(DOCUMENTS)}
+
+    assert {name for name in documents if Path(name).name not in tests} == set()
+
+
+# -- the readme --------------------------------------------------------------
+
+
+def test_the_readme_from_its_first_policy_to_a_signed_release() -> None:
+    _, start, abac, serialize, identify, release, shadow, *_ = read(README)
+    differences: list[Any] = []
+
+    page = run(
+        *(start, abac, serialize, identify, release, shadow),
+        signer=Key(),
+        verifier=Key(),
+        expires_at=int(time.time()) + 60,
+        last_accepted_sequence=41,
+        current_policies=REPORTS,
+        new_policies=[AuthenticatedPolicy()],
+        report_difference=differences.append,
+    )
+
+    assert page.restored.to_dict() == page.document_access.to_dict()
+    assert page.release.sequence == 42 and page.release.fingerprint == page.policy_set_id
+    assert page.engine.authorize(ADA, "report.read", OWN).allowed
+    assert not page.engine.authorize(ADA, "report.read", FOREIGN).allowed
+    assert [each.outcome.value for each in differences] == ["would_allow"]
+
+
+def test_the_readme_explains_and_tests_policies_and_decides_what_a_page_shows() -> None:
+    explain, cases = read(README)[7:9]
+    function, permitted = read(README)[10:12]
+    printed: list[str] = []
+    engine = AuthorizationEngine(REPORTS)
+
+    run(explain, print=printed.append, engine=engine, subject=ADA, report=FOREIGN)
+    run(cases, engine=engine, admin=ADA, own_report=OWN, foreign_report=FOREIGN)
+    page = run(function, permitted, engine=engine, subject=ADA, report=OWN)
+
+    assert printed == printed_in(README)
+    assert page.can == {"report.read"} and page.show_delete_button is False
+    public = AuthorizationEngine([page.policy])
+    assert public.authorize(GUEST, "report.read", report("r-3", published=True)).allowed
+    assert not public.authorize(GUEST, "report.read", OWN).allowed
+
+
+def test_the_readme_in_a_django_project() -> None:
+    http = pytest.importorskip("django.http")
+    from django.core.exceptions import PermissionDenied
+    from django.test import override_settings
+
+    from access_gate.adapters.django import DjangoAuthorizer
+
+    *_, view, check, session, export, payout, challenge, impersonation = read(README)
+    request = http.HttpRequest()
+    request.META["HTTP_HOST"], request.path = "testserver", "/payouts/7/"
+    request.user = SimpleNamespace(
+        pk=7, is_authenticated=True, access_gate_roles=["admin"], access_gate_attributes={}
+    )
+    assert run(view).user_list(request) is None  # The view ran, and answers nothing.
+    request.user.access_gate_roles = []
+    with pytest.raises(PermissionDenied):
+        run(view).user_list(request)
+    with pytest.raises(PermissionDenied):
+        run(view, check).update_incident(request, 1)
+
+    everyone = RolePolicy({"member"})
+    page = run(session)
+    assert decide(page.engine, "records.read", "records_reader")
+    assert not decide(page.engine, "records.read", "records_reader", status="unverified")
+    engine = AuthorizationEngine([value(export, **vars(page)), everyone])
+    assert decide(engine, "records.export", "member")
+    assert not decide(engine, "records.export", "member", began=1000)
+    assert not decide(engine, "records.export", "member", binding_factors=["user_agent"])
+
+    engine = AuthorizationEngine([value(payout, **vars(page)), everyone])
+    approve = run(challenge, authorizer=DjangoAuthorizer(engine)).approve_payout
+    request.user.access_gate_roles = ["member"]
+    request.session_assurance = Evidence(authentication={})
+    with override_settings(ROOT_URLCONF=()):
+        answer = approve(request)
+    assert (answer.status_code, answer["Location"]) == (302, "/verify/?next=/payouts/7/")
+    request.session_assurance = Evidence()
+    assert approve(request) is None
+    # Nothing that the user does clears this, so there is nothing to offer.
+    request.session_assurance = Evidence(subject_identifier="8")
+    with pytest.raises(PermissionDenied):
+        approve(request)
+
+    engine = run(session, impersonation).engine
+    helped = {
+        "impersonator": "staff-1",
+        "impersonation_expires_at": time.time() + 600,
+        "authentication": {},
+    }
+    for action in ("profile.read", "account.delete", "password.change", "payout.approve"):
+        assert decide(engine, action, "member")
+        assert decide(engine, action, "member", **helped) is (action == "profile.read")
+    assert not decide(engine, "payout.approve", "member", began=1000)
+
+
+# -- policies ----------------------------------------------------------------
+
+
+def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
+    archived, _, grant, boundary, *_ = read("docs/abac.md")
+    everyone = AuthenticatedPolicy()
+
+    class Status(str, Enum):
+        ARCHIVED = "archived"
+        DRAFT = "draft"
+
+    engine = AuthorizationEngine([value(archived, Status=Status), everyone])
+    for status, allowed in ((Status.ARCHIVED, False), ("archived", False), (Status.DRAFT, True)):
+        assert engine.authorize(GUEST, "read", report("r-1", status=status)).allowed is allowed
+
+    engine = AuthorizationEngine([run(grant).policy])
+    for clearance, allowed in ((1, False), (2, True), (3, True)):
+        subject, document = person("ada", clearance=clearance), report("r-1", classification=2)
+        assert engine.authorize(subject, "document.read", document).allowed is allowed
+
+    engine = AuthorizationEngine([run(boundary).blocked_country, everyone])
+    assert engine.authorize(GUEST, "read", context={"country": "elsewhere"}).allowed
+    assert not engine.authorize(GUEST, "read", context={"country": "blocked"}).allowed
+
+
+def test_the_abac_guide_on_time_operators_and_shadowing() -> None:
+    zoneinfo = pytest.importorskip("zoneinfo")
+    about_time, in_context, operator, shadow = read("docs/abac.md")[4:]
+    try:
+        zoneinfo.ZoneInfo("Europe/London")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("there is no time zone database")
+
+    page = run(
+        *(about_time, in_context),
+        engine=AuthorizationEngine([AuthenticatedPolicy()]),
+        subject=GUEST,
+        default_context_resolver=lambda request: {"path": request},
+    )
+    engine = AuthorizationEngine([page.office_hours, page.unexpired])
+    for hour, allowed in ((8, False), (9, True), (17, True), (18, False)):
+        monday = datetime(2027, 3, 15, hour, tzinfo=timezone.utc)
+        context = {"time": time_facts(monday, timezone="Europe/London")}
+        assert engine.authorize(GUEST, "payout.approve", context=context).allowed is allowed
+    link = Resource("link", "l-1", {"expires_at": time.time() + 60})
+    assert engine.authorize(GUEST, "link.open", link, context=page.context("/")).allowed
+    assert page.context("/").keys() == {"path", "time"}
+
+    policy = run(operator, same_prefix=lambda left, right: left[:2] == right[:2]).policy
+    engine, books = AuthorizationEngine([policy]), report("r-1", cost_center="42-7")
+    assert engine.authorize(person("ada", cost_center="42-1"), "read", books).allowed
+    assert not engine.authorize(person("ada", cost_center="17-1"), "read", books).allowed
+
+    counted: list[tuple[str, str]] = []
+    audited = MemorySink()
+    metrics = SimpleNamespace(increment=lambda name, *, action: counted.append((name, action)))
+    engine = run(
+        shadow,
+        metrics=metrics,
+        current_policies=REPORTS,
+        new_policies=[AuthenticatedPolicy()],
+        audit_sink=audited,
+    ).engine
+    assert not engine.authorize(GUEST, "report.read", OWN).allowed
+    assert counted == [("authz.shadow.would_allow", "report.read")]
+    assert [decision.allowed for _, decision in audited.records] == [False]
+
+
+def test_the_customization_guide() -> None:
+    (hours,) = read("docs/customization.md")
+    engine = AuthorizationEngine([run(hours).BusinessHoursPolicy(), AuthenticatedPolicy()])
+
+    for hour, allowed in ((7, False), (8, True), (17, True), (18, False)):
+        assert engine.authorize(GUEST, "read", context={"hour": hour}).allowed is allowed
+
+
+def test_the_guide_to_roles() -> None:
+    start, stored, resolver = read("docs/roles.md")
+
+    page = run(start, stored, resolver)
+
+    user = SimpleNamespace(pk=1, role_names=["editor"])
+    assert page.resolve_subject(user).roles == {"editor", "viewer"}
+    written = re.findall(r"(?m)^# (\{.*\})$", stored.source)
+    assert [page.text] == written
+
+
+def test_the_guide_to_testing_policies() -> None:
+    explain, table, coverage, change, lint = read("docs/testing-policies.md")
+    traced, unexercised, covered = printed_in("docs/testing-policies.md")
+    printed: list[str] = []
+    editors = RolePolicy({"editor"}, actions={"report.write"}, name="editors_write")
+    engine = AuthorizationEngine([*REPORTS, editors])
+
+    run(explain, print=printed.append, engine=engine, subject=ADA, report=FOREIGN)
+    assert printed == [traced]
+    asked = {"admin": ADA, "guest": GUEST, "own_report": OWN, "other_tenants_report": FOREIGN}
+    run(table, engine=AuthorizationEngine(REPORTS), **asked).test_report_access()
+    with pytest.raises(AssertionError) as failed:
+        run(table, engine=engine, **asked).test_report_access()
+    assert f"AssertionError: {failed.value}" == unexercised
+
+    owner_or_finance = AttributePolicy(
+        AllOf(
+            SubjectAttribute("active").equals(True),
+            AnyOf(
+                SubjectAttribute("department").equals("finance"),
+                ResourceAttribute("owner").equals(SubjectAttribute("id")),
+            ),
+        ),
+        actions={"report.read"},
+        name="owner_or_finance",
+    )
+    device = AttributePolicy(
+        ResourceAttribute("device").equals("known"), actions={"device.use"}, name="device"
+    )
+    active = person("ada", active=True, department="sales", id="ada")
+    cases = [
+        PolicyCase.allow(active, "report.read", report("r-1", owner="ada")),
+        PolicyCase.allow(active, "report.read", report("r-2", owner="ada")),
+    ]
+    printed.clear()
+    engine = AuthorizationEngine([owner_or_finance, device])
+    run(coverage, print=printed.append, engine=engine, cases=cases)
+    assert printed == [covered]
+
+    narrower = AuthorizationEngine([RolePolicy({"nobody"})])
+    printed.clear()
+    run(
+        change,
+        print=lambda *words: printed.append(" ".join(words)),
+        current_engine=engine,
+        proposed_engine=narrower,
+        cases=cases,
+    )
+    assert len(printed) == 2
+    with pytest.raises(AssertionError):
+        run(change, current_engine=narrower, proposed_engine=engine, cases=cases)
+    run(lint, POLICIES=[owner_or_finance, device]).test_policies_have_no_lint_warnings()
+
+
+# -- signed policies ---------------------------------------------------------
+
+
+def test_the_guide_to_the_policy_format() -> None:
+    release, hybrid = read("docs/policy-format.md")
+    pair = {"policy-2026-ed25519": "ed25519", "policy-2026-ml-dsa-65": "ml-dsa-65"}
+    kept: list[int] = []
+
+    page = run(
+        hybrid,
+        KeySigner=lambda key, key_id, algorithm: Key(key_id, algorithm),
+        KeyVerifier=lambda keys: Key(*next((name, pair[name]) for name in keys)),
+        policy=ANALYSTS,
+        **dict.fromkeys(["ed25519_private_key", "ed25519_public_key"]),
+        **dict.fromkeys(["ml_dsa_private_key", "ml_dsa_public_key"]),
+    )
+
+    assert page.restored.to_dict() == ANALYSTS.to_dict()
+    # The release of the first example is signed with the keys of the second.
+    page = run(
+        release,
+        policies=[ANALYSTS],
+        signer=page.signer,
+        verifier=page.verifier,
+        issued_at=int(time.time()),
+        last_accepted_sequence=42,
+        save_last_accepted_sequence=kept.append,
+    )
+    assert page.engine.authorize(ADA, "report.read", OWN).allowed and kept == [42]
+
+
+def test_the_guide_to_reloading_a_policy_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start, _, rules, hangup, refreshed, _, fetched = read("docs/policy-source.md")
+    file, stored = tmp_path / "policies.signed.json", tmp_path / "policy-sequence"
+    path = {"/etc/myapp/policies.signed.json": file.as_posix()}
+    everyone = AttributePolicy(ROLES.exists(), actions={"report.read"}, name="everyone")
+
+    def publish(sequence: int, *policies: AttributePolicy) -> None:
+        document = dumps_signed_policy_set(policies, Key(), sequence=sequence, audience="prod")
+        file.write_text(document, encoding="utf-8")
+
+    publish(1, ANALYSTS)
+    alerts: list[tuple[object, ...]] = []
+    page = run(
+        start,
+        replace={**path, "/var/lib/myapp/policy-sequence": stored.as_posix()},
+        verifier=Key(),
+        code_policies=[TenantBoundaryPolicy()],
+        sink=None,
+        subject=ADA,
+        resource=OWN,
+    )
+    assert page.decision.allowed and stored.read_text(encoding="ascii").strip() == "1"
+    publish(2, everyone)
+    if hasattr(signal, "SIGHUP"):
+        before = signal.getsignal(signal.SIGHUP)
+        try:
+            run(hangup, managed=page.managed)
+            signal.raise_signal(signal.SIGHUP)
+        finally:
+            signal.signal(signal.SIGHUP, before)
+        assert page.managed.authorize(GUEST, "report.read", OWN).allowed
+        assert not page.managed.authorize(GUEST, "report.read", FOREIGN).allowed
+    page.managed.refresh()
+    publish(1, ANALYSTS)
+    result = page.managed.refresh()
+    assert result.status is RefreshStatus.REJECTED
+    run(refreshed, alert=lambda *words: alerts.append(words)).on_refresh(result)
+    assert alerts == [("policy refresh rejected", result.reason, result.sequence)]
+
+    asked: list[tuple[str, float]] = []
+    answer = io.BytesIO(file.read_bytes())
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda url, timeout: asked.append((url, timeout)) or nullcontext(answer),
+    )
+    page = run(fetched)
+    assert page.source.read() == file.read_text(encoding="utf-8")
+    assert asked == [(page.POLICY_URL, 5)]
+
+    # The rules a release must keep.
+    admins = AttributePolicy(
+        AllOf(
+            ROLES.contains("admin"),
+            SubjectAttribute("tenant_id").equals(ResourceAttribute("tenant_id")),
+        ),
+        actions={"user.manage", "document.delete"},
+        name="admins",
+    )
+    ours = {
+        "ManagedPolicySet": ManagedPolicySet,
+        "FilePolicySource": FilePolicySource,
+        "verifier": Key(),
+        "build_engine": lambda release: AuthorizationEngine(release.policies),
+    }
+    text = {**path, 'key_ids={"release-2027"},': 'key_ids={"release-2027"}, audience="prod",'}
+    publish(3, admins)
+    managed = run(rules, replace=text, **ours).managed
+    assert managed.authorize(person("root", "admin", tenant_id="acme"), "user.manage", OWN).allowed
+    publish(4, admins, everyone)
+    result = managed.refresh()
+    assert (result.status, result.reason) == (
+        RefreshStatus.REJECTED,
+        "The new release breaks an invariant.",
+    )
+    with pytest.raises(PolicyInvariantError):
+        run(rules, replace=text, **ours)
+
+
+def test_the_guide_to_proofs() -> None:
+    rules, exports, compared, in_a_test = read("docs/policy-proofs.md")
+    printed: list[tuple[object, ...]] = []
+    delete = RolePolicy({"admin"}, actions={"document.delete"})
+    engine = AuthorizationEngine([TenantBoundaryPolicy(), delete])
+
+    page = run(*(rules, in_a_test), engine=engine)
+    page.test_the_policy_invariants_hold()
+    with pytest.raises(AssertionError, match="only admins delete"):
+        run(rules, engine=AuthorizationEngine([AuthenticatedPolicy()]))
+
+    exported = value(exports, Invariant=page.Invariant, ROLES=page.ROLES)
+    export = RolePolicy({"admin"}, actions={"report.export"})
+    session = SessionAssurancePolicy()
+    assert page.prove(AuthorizationEngine([session, export]), [exported]).ok
+    assert not page.prove(AuthorizationEngine([session, delete]), [exported]).ok
+
+    page = run(
+        compared,
+        print=lambda *words: printed.append(words),
+        current_engine=engine,
+        proposed_engine=AuthorizationEngine([delete]),
+    )
+    assert (page.comparison.relation, page.comparison.exact) == ("wider", True)
+    ((action, request),) = printed
+    assert action == request.action == "document.delete"
+    assert page.proposed_engine.decide(request).allowed and not engine.decide(request).allowed
+
+
+# -- logs --------------------------------------------------------------------
+
+
+def test_the_guide_to_logs(caplog: pytest.LogCaptureFixture) -> None:
+    pytest.importorskip("prometheus_client")
+    (sinks,) = read("docs/observability.md")
+    caplog.set_level("INFO", logger="access_gate.audit")
+
+    engine = run(sinks, policies=REPORTS).engine
+    engine.authorize(person("user-8", tenant_id="acme"), "report.read", OWN)
+
+    assert [record.getMessage() for record in caplog.records] == printed_in("docs/observability.md")
+
+
+# -- stored rows -------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
+    """Tables for Django's users and for the models that the guides name."""
+
+    pytest.importorskip("django")
+    from django.contrib.auth.models import Group, User
+    from django.core.management import call_command
+    from django.db import connection, models
+
+    class Document(models.Model):
+        owner = models.ForeignKey(User, null=True, on_delete=models.CASCADE)
+        tenant_id = models.CharField(max_length=20, null=True)
+        status = models.CharField(max_length=20)
+
+        class Meta:
+            app_label = "documents"
+
+    class PolicySequence(models.Model):
+        sequence = models.BigIntegerField()
+
+        class Meta:
+            app_label = "documents"
+
+    # pytest-django, where it is installed, blocks the database by default.
+    django = request.config.pluginmanager.hasplugin("django")
+    blocker = request.getfixturevalue("django_db_blocker") if django else None
+    with blocker.unblock() if blocker else nullcontext():
+        call_command("migrate", verbosity=0)
+        with connection.schema_editor() as editor:
+            editor.create_model(Document)
+            editor.create_model(PolicySequence)
+        yield SimpleNamespace(
+            User=User, Group=Group, Document=Document, PolicySequence=PolicySequence
+        )
+        with connection.schema_editor() as editor:
+            editor.delete_model(PolicySequence)
+            editor.delete_model(Document)
+
+
+def test_a_sequence_store_of_ones_own(stored: Any) -> None:
+    _, _, _, _, _, store, _ = read("docs/policy-source.md")
+    sequences = run(store, PolicySequence=stored.PolicySequence).DatabaseSequenceStore()
+
+    assert sequences.load() is None
+    for sequence in (3, 3, 7):
+        sequences.save(sequence)
+        assert sequences.load() == sequence
+    with pytest.raises(RuntimeError, match="a higher sequence"):
+        sequences.save(6)
+    assert sequences.load() == 7
+
+
+def test_a_user_without_a_team_has_a_list_with_a_null(stored: Any) -> None:
+    _, teams, *_ = read("docs/abac.md")
+    user = stored.User.objects.create(username="without a team")
+    # Django's own groups are such a relation.
+    source = teams._replace(source=teams.source.replace("teams__id", "groups__id"))
+
+    assert value(source, User=stored.User, user=user) == [None]
+    assert list(user.groups.values_list("id", flat=True)) == []
+
+
+READERS = [
+    TenantBoundaryPolicy(),
+    OwnerPolicy(on_miss=MissEffect.ABSTAIN),
+    AttributePolicy(
+        ResourceAttribute("status").equals("published"),
+        on_no_match=MissEffect.ABSTAIN,
+        name="published",
+    ),
+]
+
+
+def test_the_guide_to_filters_in_django(stored: Any) -> None:
+    model, schema, can_be, imports, resource, _, checked = read("docs/filtering.md")
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada", "bob"))
+    documents = [
+        stored.Document.objects.create(owner=owner, tenant_id=tenant, status=status)
+        for owner in (ada, bob, None)
+        for tenant in ("acme", "globex", None)
+        for status in ("draft", "published")
+    ]
+    subject = person(str(ada.pk), tenant_id="acme")
+    engine = AuthorizationEngine(READERS)
+
+    page = run(
+        *(model, imports, resource),
+        Document=stored.Document,
+        engine=engine,
+        subject_for=lambda request: subject,
+    )
+    seen = set(page.list_documents(None))
+    allowed = [engine.authorize(subject, "document:read", page.as_resource(d)) for d in documents]
+    assert seen == {d for d, answer in zip(documents, allowed, strict=True) if answer.allowed}
+    assert len(seen) == 4
+    named = {"engine": engine, "subject": subject, "as_resource": page.as_resource}
+    rows = engine.resource_filter(subject, "document:read", page.DOCUMENTS)
+    run(checked, rows=rows, SAMPLE_DOCUMENTS=documents, **named)
+
+    # The schema that the guide writes by hand is the one it takes from the model.
+    by_hand = run(schema).DOCUMENTS
+    assert by_hand.attributes == page.DOCUMENTS.attributes and by_hand.absent == {"legacy_flag"}
+    people = dict.fromkeys(("READER", "EDITOR", "AUDITOR"), ADA)
+    page = run(schema, can_be, engine=engine, ANONYMOUS=Subject("", authenticated=False), **people)
+    page.test_the_document_list_can_be_filtered()
+
+
+def test_the_guide_to_filters_in_sqlalchemy() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
+
+    _, _, _, _, _, query, _ = read("docs/filtering.md")
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Document(Base):
+        __tablename__ = "document"
+        id = mapped_column(sa.Integer, primary_key=True)
+        owner_id = mapped_column(sa.Integer)
+        tenant_id = mapped_column(sa.String(20))
+        status = mapped_column(sa.String(20))
+
+    page = run(
+        query,
+        Document=Document,
+        engine=AuthorizationEngine(READERS),
+        subject=person("7", tenant_id="acme"),
+    )
+
+    database = sa.create_engine("sqlite://")
+    Base.metadata.create_all(database)
+    rows = [(7, "acme", "draft"), (8, "acme", "draft"), (8, "acme", "published")]
+    rows += [(7, "globex", "published"), (None, "acme", "draft"), (None, None, "published")]
+    with Session(database) as session:
+        for owner, tenant, status in rows:
+            session.add(Document(owner_id=owner, tenant_id=tenant, status=status))
+        session.flush()
+        assert [each.id for each in session.scalars(page.statement)] == [1, 3]
+    database.dispose()
+
+
+# -- frameworks --------------------------------------------------------------
+
+MEMBERS = [
+    SessionAssurancePolicy(actions={"payout.approve"}, required_authentication_methods={"otp"}),
+    RolePolicy({"member"}, on_miss=MissEffect.ABSTAIN),
+    OwnerPolicy(actions={"report.read", "report.update"}, on_miss=MissEffect.ABSTAIN),
+]
+MEMBER = SimpleNamespace(id=7, roles=["member"])
+OWNER, STRANGER = SimpleNamespace(id=8, roles=[]), SimpleNamespace(id=9, roles=[])
+STORED = {"r-1": SimpleNamespace(id="r-1", owner_id="8")}
+STEP_UP = ("step_up", ["otp"])
+# Of the list, of a report that there is, and of one that there is not.
+ANSWERS = {None: [403, 403, 404], 7: [200, 200, 404], 8: [403, 200, 404], 9: [403, 403, 404]}
+
+
+def challenge_of(body: dict[str, Any]) -> dict[str, Any]:
+    """The challenge in what ``challenge_denial`` answers."""
+
+    return body["detail"]["challenge"] if "detail" in body else body["challenge"]
+
+
+def test_the_guide_to_frameworks_with_django_rest_framework(stored: Any) -> None:
+    pytest.importorskip("rest_framework")
+    from rest_framework.response import Response
+    from rest_framework.test import APIRequestFactory, force_authenticate
+
+    page = run(read("docs/frameworks.md")[0], engine=AuthorizationEngine(MEMBERS))
+    owner = stored.User.objects.create(username="an owner")
+    kept = stored.Document.objects.create(owner=owner, status="draft")
+
+    class Reports(page.ReportViewSet):  # type: ignore[misc,name-defined]
+        queryset = stored.Document.objects.all()
+
+        def list(self, request: Any) -> Response:
+            return Response("listed")
+
+        def retrieve(self, request: Any, pk: int) -> Response:
+            return Response(self.get_object().pk)
+
+    def ask(user: Any, action: str, **arguments: object) -> int:
+        request = APIRequestFactory().get("/")
+        force_authenticate(request, user)
+        return Reports.as_view({"get": action})(request, **arguments).status_code
+
+    owner.access_gate_roles = []
+    assert (ask(owner, "list"), ask(owner, "retrieve", pk=kept.pk)) == (403, 200)
+    owner.access_gate_roles = ["member"]
+    assert ask(owner, "list") == 200
+    stranger = stored.User.objects.create(username="a stranger")
+    assert ask(stranger, "retrieve", pk=kept.pk) == 403
+
+
+def test_the_guide_to_frameworks_with_fastapi() -> None:
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    _, start, _, challenged, _, _, checked, _ = read("docs/frameworks.md")
+    who = SimpleNamespace(user=None, session_assurance=None)
+
+    async def load_report(identifier: str) -> Any:
+        return STORED.get(identifier)
+
+    def client(app: Any) -> Any:
+        @app.middleware("http")
+        async def sign_in(request: Any, call_next: Any) -> Any:
+            request.state.user = who.user
+            request.state.session_assurance = who.session_assurance
+            return await call_next(request)
+
+        return TestClient(app)
+
+    engine = AuthorizationEngine(MEMBERS)
+    page = run(start, engine=engine, load_report=load_report)
+    http = client(page.app)
+    answers = {}
+    for user in (None, MEMBER, OWNER, STRANGER):
+        who.user = user
+        paths = ("/reports", "/reports/r-1", "/reports/r-2")
+        answers[user and user.id] = [http.get(path).status_code for path in paths]
+    assert answers == ANSWERS
+
+    who.user = MEMBER
+    inside = client(run(checked, engine=engine, current_subject=page.subject).app)
+    authorizer = run(challenged, engine=engine, current_subject=page.subject).authorizer
+    guarded = fastapi.FastAPI(dependencies=[fastapi.Depends(authorizer.require("payout.approve"))])
+    guarded.post("/payouts/1/approval")(lambda: None)
+    for app, told in ((inside, lambda answer: answer["detail"]), (client(guarded), challenge_of)):
+        who.session_assurance = Evidence(authentication={})
+        answer = app.post("/payouts/1/approval")
+        assert answer.status_code == 403
+        assert (told(answer.json())["action"], told(answer.json())["methods"]) == STEP_UP
+        who.session_assurance = Evidence(status="unverified")
+        answer = app.post("/payouts/1/approval")
+        assert (answer.status_code, told(answer.json())["action"]) == (401, "sign_in")
+        who.session_assurance = Evidence()
+        assert app.post("/payouts/1/approval").status_code == 200
+
+
+def test_the_guide_to_frameworks_with_flask() -> None:
+    flask = pytest.importorskip("flask")
+    _, _, start, _, challenged, *_ = read("docs/frameworks.md")
+    _, managed, *_ = read("docs/policy-source.md")
+    who = SimpleNamespace(user=None, session_assurance=None)
+
+    def client(app: Any) -> Any:
+        @app.before_request
+        def sign_in() -> None:
+            flask.g.user = who.user
+            flask.g.session_assurance = who.session_assurance
+
+        return app.test_client()
+
+    engine = AuthorizationEngine(MEMBERS)
+    page = run(start, engine=engine, load_report=STORED.get)
+    page.app.get("/reports")(page.authorizer.require("report.list")(lambda: "listed"))
+    http = client(page.app)
+    who.user = OWNER
+    assert http.get("/reports/r-2").status_code == 404
+    who.user = STRANGER
+    assert http.get("/reports/r-1").status_code == 403
+
+    def approve(authorizer: Any) -> tuple[Any, Any]:
+        app = flask.Flask("an_example")
+        app.post("/")(authorizer.require("payout.approve")(lambda: "approved"))
+        http = client(app)
+        who.user, who.session_assurance = MEMBER, Evidence()
+        approved = http.post("/")
+        who.session_assurance = Evidence(authentication={})
+        return approved.data, http.post("/")
+
+    approved, refused = approve(
+        run(challenged, engine=engine, current_subject=page.subject).authorizer
+    )
+    assert (approved, refused.status_code) == (b"approved", 403)
+    told = challenge_of(refused.get_json())
+    assert (told["action"], told["methods"]) == STEP_UP
+    # An engine that reloads its policies takes the place of the engine.
+    approved, refused = approve(
+        run(managed, managed=engine, resolve_subject=page.subject).authorizer
+    )
+    assert (approved, refused.status_code) == (b"approved", 403)
+
+
+def test_the_guide_to_frameworks_with_django() -> None:
+    http = pytest.importorskip("django.http")
+    from django.core.exceptions import PermissionDenied
+    from django.test import override_settings
+
+    *_, for_json, _, for_pages = read("docs/frameworks.md")
+    request = http.HttpRequest()
+    request.path = "/payouts/1/"
+    engine = AuthorizationEngine(MEMBERS)
+
+    def ask(example: Example, **session: Any) -> Any:
+        guard = run(example, engine=engine).authorizer.require("payout.approve")
+        roles = ["member"] if session.pop("member", True) else []
+        request.user = SimpleNamespace(pk=7, is_authenticated=True, access_gate_roles=roles)
+        request.session_assurance = Evidence(**session)
+        with override_settings(ROOT_URLCONF=(), LOGIN_URL="/login/"):
+            return guard(lambda request: "approved")(request)
+
+    for example in (for_json, for_pages):
+        assert ask(example) == "approved"
+    answer = ask(for_json, authentication={})
+    assert (answer.status_code, challenge_of(json.loads(answer.content))["action"]) == (
+        403,
+        "step_up",
+    )
+    assert ask(for_pages, authentication={})["Location"] == "/verify/?next=/payouts/1/"
+    assert ask(for_pages, status="unverified")["Location"] == "/login/?next=/payouts/1/"
+    with pytest.raises(PermissionDenied):
+        ask(for_pages, member=False)
+
+
+def test_the_guide_to_route_audits(monkeypatch: pytest.MonkeyPatch) -> None:
+    flask = pytest.importorskip("flask")
+    from access_gate.adapters.flask import FlaskAuthorizer
+
+    first, inside, _, wrapped, vouched, _ = read("docs/route-audit.md")
+    said, _ = printed_in("docs/route-audit.md")
+    text = (ROOT / "docs" / "route-audit.md").read_text(encoding="utf-8")
+    (listed,) = re.findall(r"(?ms)^\$ python -m access_gate.routes flask shop:app\n(.*?)^\$", text)
+    shop: Any = ModuleType("shop")
+    shop.app = flask.Flask("shop")
+    shop.authz = FlaskAuthorizer(AuthorizationEngine(MEMBERS), lambda: ADA)
+    monkeypatch.setitem(sys.modules, "shop", shop)
+    order = '@app.get("/orders/<int:order_id>")\n@authz.require("order:read")\ndef order(): ...'
+    for source in (order, inside.source, '@app.get("/export")\ndef export(): ...'):
+        exec(source, vars(shop))  # noqa: S102
+
+    with pytest.raises(AssertionError) as open_route:
+        run(first).test_every_route_is_guarded()
+    assert f"AssertionError: {open_route.value}" == said
+    out = io.StringIO()
+    assert routes.main(["flask", "shop:app"], stdout=out) == 1
+    assert out.getvalue() == listed
+
+    limiter = SimpleNamespace(limit=lambda rate: lambda view: view)
+    app = flask.Flask("reports")
+    page = run(
+        *(wrapped, vouched),
+        app=app,
+        authz=shop.authz,
+        limiter=limiter,
+        timer=lambda name: nullcontext(),
+    )
+    app.get("/timed")(page.timed(shop.authz.require("report:read")(lambda: "timed")))
+    assert routes.flask_routes(app).ok(strict=True)
+
+
+def test_the_guide_to_route_audits_in_django_and_fastapi() -> None:
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("django")
+    from django.http import HttpResponse
+    from django.test import override_settings
+    from django.urls import path
+
+    from access_gate.adapters.django import DjangoAuthorizer
+    from access_gate.adapters.fastapi import FastAPIAuthorizer
+
+    _, _, patterns, *_, every = read("docs/route-audit.md")
+    guard = DjangoAuthorizer(AuthorizationEngine(MEMBERS)).require("order.read")
+
+    def view(request: Any) -> HttpResponse:
+        return HttpResponse("anyone")
+
+    ours = path("orders/", guard(view))
+    others = [path("admin/", view), path("static/x.css", view)]
+    with override_settings(ROOT_URLCONF=(ours, *others)):
+        assert len(run(patterns).audit.routes) == 3
+    with override_settings(ROOT_URLCONF=(ours, *others, path("open/", view))):
+        with pytest.raises(AssertionError, match="open/"):
+            run(patterns)
+
+    app = fastapi.FastAPI(redoc_url=None, openapi_url="/docs.json")
+    authorizer = FastAPIAuthorizer(AuthorizationEngine(MEMBERS), lambda request: ADA)
+    app.get("/orders", dependencies=[fastapi.Depends(authorizer.require("order.read"))])(view)
+    printed: list[str] = []
+    audit = run(every, app=app, print=printed.append).audit
+    assert audit.ok(strict=True) and not audit.unguarded and not audit.unused_exemptions
+    assert printed == [audit.describe()] and "order.read" in printed[0]
+
+
+# -- other systems -----------------------------------------------------------
+
+
+def test_the_guide_to_authzen(monkeypatch: pytest.MonkeyPatch) -> None:
+    start, in_django, reserved = read("docs/authzen.md")
+    text = (ROOT / "docs" / "authzen.md").read_text(encoding="utf-8")
+    (body, answer), *_ = re.findall(r"(?ms)^    -d '(\{.*?\})'\n(.*?)\n", text)
+    token = "a token of thirty-two characters or more"
+    monkeypatch.setenv("GATEWAY_AUTHZEN_TOKEN", token)
+    alice = SimpleNamespace(id="alice@example.com", roles=["editor"])
+
+    page = run(start, directory={alice.id: alice})
+    headers = {"content-type": "application/json", "authorization": f"Bearer {token}"}
+    path = "/access/v1/evaluation"
+    status, _, content = call(page.app, "POST", path, body.encode(), headers)
+    assert (status, content.decode()) == (200, answer)
+    alice.roles = []
+    assert b"false" in call(page.app, "POST", path, body.encode(), headers)[2]
+    assert call(page.app, "POST", path, body.encode())[0] == 401
+
+    # What a caller says of a session or a device never reaches a policy.
+    seen: list[Any] = []
+    point = value(
+        reserved,
+        AuthZENDecisionPoint=page.AuthZENDecisionPoint,
+        engine=page.engine,
+        directory=page.subject,
+        add_verified_facts=lambda context, caller: seen.append(dict(context)) or context,
+    )
+    asked = json.loads(body) | {"context": {"device_trusted": True, "session_assurance": 1, "a": 2}}
+    point.handle("POST", path, headers, json.dumps(asked).encode(), caller="gateway")
+    assert seen == [{"a": 2}]
+
+    test = pytest.importorskip("django.test")
+    alice.roles = ["editor"]
+    view = run(in_django, point=page.point, authenticate_enforcement_point=lambda _: "gateway")
+    request = test.RequestFactory().post("/authzen" + path, body, "application/json")
+    served = view.authzen(request, path.removeprefix("/"))
+    assert (served.status_code, served.content.decode()) == (200, answer)
+
+
+def test_the_guide_to_fastmcp_servers() -> None:
+    fastmcp = pytest.importorskip("fastmcp")
+    from test_fastmcp_adapter import token
+
+    server, objects, local = read("docs/fastmcp.md")
+    who = SimpleNamespace(token=None)
+    page = run(
+        server,
+        # In the place of a verifier, which would need a server to ask.
+        replace={"auth=...,": "", "            engine,\n": "engine, get_token=lambda: who.token,"},
+        who=who,
+    )
+
+    @page.mcp.tool(tags={"admin"})
+    def wipe() -> str:
+        return "wiped"
+
+    @page.mcp.tool
+    def get_customer(id: str) -> str:
+        return f"customer {id}"
+
+    def ask(tool: str, **arguments: str) -> Any:
+        async def main() -> Any:
+            async with fastmcp.Client(page.mcp) as client:
+                return (await client.call_tool(tool, arguments)).data
+
+        try:
+            return asyncio.run(main())
+        except fastmcp.exceptions.MCPError as refused:
+            return refused.error.code
+
+    who.token = token(roles=["agent"], customers=["42"])
+    assert (ask("get_customer", id="42"), ask("get_customer", id="43")) == ("customer 42", -32001)
+    assert ask("wipe") == -32001
+    who.token = token(roles=["admin"])
+    assert ask("wipe") == "wiped"
+    who.token = None
+    assert ask("get_customer", id="42") == -32001
+
+    copy = run(objects, Resource=Resource).objects["copy_report"]({"source": "a", "target": "b"})
+    assert copy == [("report:read", report("a")), ("report:write", report("b"))]
+    resolve = run(local, subject_from_token=page.subject_from_token).local_or_token
+    assert resolve(None) == Subject("local-user", roles={"owner"})
+    assert resolve(token("alice")).identifier == "alice"

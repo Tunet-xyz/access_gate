@@ -144,6 +144,8 @@ A cases file is a table of requests and the decision each must get:
 An unknown field is an error, so a typo such as `"expects"` cannot turn a case
 into one that checks nothing.
 
+If the second case expected `"allow"`, it would fail:
+
 ```console
 $ accessgate test --policies policies.json --cases cases.json
 2 case(s), 1 failure(s).
@@ -319,6 +321,8 @@ Verify it where it is deployed:
 $ accessgate verify --public-key release.pub --key-id release-2027 \
     --minimum-sequence 12 --audience billing-api policies.signed.json
 policies.signed.json: signed policy set verified
+  key id       release-2027
+  ...
 ```
 
 `--minimum-sequence` is the sequence of the release you last accepted (`0`
@@ -326,7 +330,8 @@ before the first). It is required for a policy set, because without it an
 older release, validly signed, could be put back:
 
 ```console
-$ accessgate verify ... --minimum-sequence 13 ... policies.signed.json
+$ accessgate verify --public-key release.pub --key-id release-2027 \
+    --minimum-sequence 13 --audience billing-api policies.signed.json
 policies.signed.json: The signed policy set is older than the minimum accepted sequence.
 ```
 

@@ -74,6 +74,8 @@ application has just made holds `Status.ARCHIVED`, the same object read from
 the database holds `"archived"`, and this rule denies both:
 
 ```python
+from access_gate import AttributePolicy, Effect, ResourceAttribute
+
 AttributePolicy(
     ResourceAttribute("status").equals(Status.ARCHIVED),
     match_effect=Effect.DENY,
@@ -131,6 +133,8 @@ what you mean, name it in the policy: `equals(None)`, `is_in([None, "a"])`,
 An allow policy grants on a match and denies a no-match by default:
 
 ```python
+from access_gate import AttributePolicy, ResourceAttribute, SubjectAttribute
+
 policy = AttributePolicy(
     SubjectAttribute("clearance").greater_than_or_equal(
         ResourceAttribute("classification")
@@ -150,6 +154,8 @@ evaluation failure must block every other grant.
 A deny boundary denies on a match and abstains on a no-match by default:
 
 ```python
+from access_gate import AttributePolicy, ContextAttribute, Effect
+
 blocked_country = AttributePolicy(
     ContextAttribute("country").equals("blocked"),
     match_effect=Effect.DENY,
@@ -228,6 +234,8 @@ twice.
 Operators are local to a registry and are copied into the policy:
 
 ```python
+from access_gate import AttributePolicy, OperatorRegistry, ResourceAttribute, SubjectAttribute
+
 registry = OperatorRegistry()
 registry.register("same_prefix", same_prefix)
 

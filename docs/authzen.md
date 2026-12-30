@@ -21,6 +21,8 @@ arrives over the network from a system you did not write.
 ## Serving decisions
 
 ```python
+import os
+
 from access_gate import AuthorizationEngine, RolePolicy, Subject
 from access_gate.authzen import AuthZENDecisionPoint, asgi_app, bearer_authenticator
 
@@ -68,6 +70,9 @@ status, headers and body to send:
 
 ```python
 # Django
+from django.http import HttpResponse
+
+
 def authzen(request, path):
     caller = authenticate_enforcement_point(request)   # its name, or None
     answer = point.handle(

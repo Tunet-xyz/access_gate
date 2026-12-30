@@ -45,6 +45,24 @@ trusted; AccessGate decides what that caller is allowed to do.
 - **Custom from day one:** policies, decision strategies, identity/resource
   resolvers, audit sinks, and framework adapters are public extension points.
 
+New after 1.2:
+
+- **Proofs:** state a rule such as "a tenant mismatch is always denied", and
+  AccessGate shows that the policies keep it for every request, or prints a
+  request that breaks it.
+- **Mistakes found early:** `accessgate lint` and a declared request schema
+  find misspelled attributes, roles and actions, and comparisons that are never
+  true.
+- **No forgotten route:** a test fails for a Django, Flask, FastAPI or
+  Starlette route that no decision guards.
+- **Lists that match the policies:** the same policies become a condition for a
+  Django or SQLAlchemy query.
+- **Signed policies, reloaded while running:** `ManagedPolicySet` takes a new
+  release only when its signature, sequence, dates and your own rules hold.
+- **Wherever a decision is needed:** Django, Django REST Framework, FastAPI,
+  Starlette, Flask and FastMCP servers, an AuthZEN endpoint for gateways and
+  other services, and an MCP server for AI agents that write policies.
+
 `Subject`, `Resource`, `AuthorizationRequest`, and `Decision` expose `to_dict()`
 for JSON-friendly snapshots of their otherwise immutable data.
 
@@ -131,11 +149,7 @@ engine = AuthorizationEngine(
 )
 
 decision = engine.authorize(
-    Subject(
-        "user-42",
-        roles=frozenset({"incident_manager"}),
-        attributes={"tenant_id": "acme"},
-    ),
+    Subject("user-42", roles={"incident_manager"}, attributes={"tenant_id": "acme"}),
     "incident.read",
     Resource("incident", "INC-123", {"tenant_id": "acme"}),
 )
@@ -263,12 +277,14 @@ customization rules, JSON format, and rollout guidance.
 without auditing or enforcing anything:
 
 ```python
+from access_gate import AuthorizationRequest
+
 print(engine.explain(AuthorizationRequest(subject, "report.read", report)).describe())
 ```
 
 ```text
-DENY report.read: The resource belongs to a different tenant. [tenant_boundary]
-  deny           tenant_boundary: The resource belongs to a different tenant.
+DENY report.read: Cross-tenant access is forbidden. [tenant_boundary]
+  deny           tenant_boundary: Cross-tenant access is forbidden.
   allow          role: The subject has a required role.
 ```
 
@@ -401,10 +417,17 @@ object is truthy even when it denies, so using one as a boolean emits a
 `FutureWarning`, and AccessGate 2.0 will raise `TypeError` instead:
 
 ```python
-resource = Resource("incident", str(incident.pk))
-decision = authorizer.check(request, "incident.update", resource=resource)
-if not decision.allowed:
-    raise PermissionDenied
+from django.core.exceptions import PermissionDenied
+
+from access_gate import Resource
+
+
+def update_incident(request, incident_id):
+    resource = Resource("incident", str(incident_id))
+    decision = authorizer.check(request, "incident.update", resource=resource)
+    if not decision.allowed:
+        raise PermissionDenied
+    ...
 ```
 
 Resolver exceptions propagate by default. With
@@ -524,16 +547,25 @@ When the user can clear a session denial, the decision carries a challenge, and
 `session_challenge()` reads it:
 
 ```python
+from urllib.parse import quote
+
+from django.contrib.auth.views import redirect_to_login
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import redirect
+
 from access_gate import session_challenge
 
-decision = authorizer.check(request, "payout.approve")
-if not decision.allowed:
-    challenge = session_challenge(decision)
-    if challenge is None:
-        raise PermissionDenied          # not the session, or not the user's to fix
-    if challenge.action == "step_up":   # signed in; prove challenge.methods
-        return redirect("/verify/?next=" + quote(request.get_full_path()))
-    return redirect_to_login(request.get_full_path())  # "sign_in"
+
+def approve_payout(request):
+    decision = authorizer.check(request, "payout.approve")
+    if not decision.allowed:
+        challenge = session_challenge(decision)
+        if challenge is None:
+            raise PermissionDenied          # not the session, or not the user's to fix
+        if challenge.action == "step_up":   # signed in; prove challenge.methods
+            return redirect("/verify/?next=" + quote(request.get_full_path()))
+        return redirect_to_login(request.get_full_path())  # "sign_in"
+    ...
 ```
 
 | `challenge.action` | When | Also set |
@@ -545,7 +577,7 @@ if not decision.allowed:
 ready-made handler that sends it for every `require()` (new after 1.2):
 `FastAPIAuthorizer(..., denial_handler=challenge_denial)`, and the same for
 Flask and Django, answers 401 `sign_in_required` or 403 `step_up_required`
-with the challenge ([frameworks](docs/frameworks.md)). Every other
+with the challenge ([frameworks](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md)). Every other
 `assurance_failure` (stale or missing evidence, a subject mismatch, a missing
 binding, evidence from a path that is exempt from SessionArmor or that its
 middleware did not evaluate) is a fault in the integration that no user action
@@ -561,13 +593,20 @@ When support staff use a session in a user's place (SessionArmor's
 treats the session accordingly:
 
 ```python
-SessionAssurancePolicy(),                      # an impersonated session is a session
-SessionAssurancePolicy(                        # the user's alone
-    actions={"account.delete", "password.change"},
-    allow_impersonation=False,
-    name="users_alone",
-),
-SessionAssurancePolicy(actions={"payout.approve"}, max_session_age=900),
+engine = AuthorizationEngine([
+    SessionAssurancePolicy(),                  # an impersonated session is a session
+    SessionAssurancePolicy(                    # the user's alone
+        actions={"account.delete", "password.change"},
+        allow_impersonation=False,
+        name="users_alone",
+    ),
+    SessionAssurancePolicy(
+        actions={"payout.approve"},
+        max_session_age=900,
+        name="recent_sign_in",
+    ),
+    RolePolicy({"member"}),
+])
 ```
 
 The third needs no flag: by default an impersonated session meets no
@@ -635,8 +674,8 @@ records the limits of mutation, fuzz, and deployment evidence.
 ## Documentation
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
-  documents, and the release procedure.
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+  documents, and the [release procedure](https://github.com/Tunet-xyz/access_gate/blob/main/docs/RELEASE.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md), [proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md), [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md), [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

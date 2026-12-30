@@ -12,11 +12,20 @@ a policy; verification must happen before a `Subject` is created.
 Built-in ownership and tenant policies require non-empty string identifiers;
 they never coerce integers, booleans, or other malformed values into a match.
 
+Where a key can be null, turn it into text only when it is there. `str(None)`
+is the text `None`: with it, all objects without an owner have the same one,
+and a visitor whose `user.pk` is null becomes a user of that name. Pass `None`
+for an owner or a tenant that is not set, and `Subject("", authenticated=False)`
+for a visitor.
+
 ## Policies
 
 Implement the `Policy` protocol:
 
 ```python
+from access_gate import Decision
+
+
 class BusinessHoursPolicy:
     name = "business_hours"
 

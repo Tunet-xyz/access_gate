@@ -182,9 +182,14 @@ when nothing is allowed, and the queryset unchanged when everything is.
 The same schema must describe the resources your views build:
 
 ```python
+from access_gate import Resource
+
+
 def as_resource(document):
+    owner = document.owner_id
     return Resource("document", str(document.pk), {
-        "owner_id": str(document.owner_id),
+        # A null stays None. str(None) is the text "None".
+        "owner_id": None if owner is None else str(owner),
         "tenant_id": document.tenant_id,
         "status": document.status,
     })

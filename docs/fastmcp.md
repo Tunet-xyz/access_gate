@@ -232,6 +232,9 @@ this one does not. If a stdio server is the local user's own process, say who
 that is:
 
 ```python
+from access_gate import Subject
+
+
 def local_or_token(token):
     if token is None:
         return Subject("local-user", roles={"owner"})
