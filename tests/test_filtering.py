@@ -881,6 +881,32 @@ def test_a_filter_has_no_clause_that_is_always_true() -> None:
         assert rows.is_always
 
 
+def test_a_column_that_can_be_null_is_asked_about_once() -> None:
+    """The other test of it holds only where it is not null, which is asked already."""
+
+    status, level, tenant = map(ResourceAttribute, ("status", "level", "tenant_id"))
+    above, draft = level.greater_than(2), status.equals("draft")
+    subject = replace(ALICE, attributes={**ALICE.attributes, "former": None})
+    moved = tenant.not_equals(SubjectAttribute("former"))
+    expected = {
+        AllOf(draft, above): "(status ne ? or level is not null)",
+        AllOf(above, draft): "(status ne ? or level is not null)",
+        AnyOf(draft, above): "(status eq ? or level is not null)",
+        Not(AnyOf(draft, above)): "(status eq ? or level is not null)",
+        AllOf(draft, AnyOf(draft, above)): "always",
+        # Two of them: one can decide where the other has no outcome.
+        AllOf(moved, above): "(level lte ? or (tenant_id is not null and level is not null))",
+    }
+    for condition, described in expected.items():
+        rows = agrees(
+            AuthorizationEngine(
+                [RolePolicy({"member"}), rule(condition, on_no_match=MissEffect.ABSTAIN)]
+            ),
+            subject,
+        )
+        assert rows.describe() == described
+
+
 @pytest.mark.parametrize(
     ("effect", "on_no_match", "on_indeterminate", "left"),
     [
@@ -979,6 +1005,51 @@ def test_a_tenant_that_is_a_string_subclass_is_its_text() -> None:
     assert isinstance(rows.predicate, FieldTest) and type(rows.predicate.value) is str
 
 
+class Aloof(str):
+    """A text that is different from everything, if one asks it."""
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    def __ne__(self, other: object) -> bool:
+        return True
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.parametrize(
+    ("condition", "aloof", "plain"),
+    [
+        (ResourceAttribute("status").equals(SubjectAttribute("own")), Aloof("draft"), "draft"),
+        (ResourceAttribute("owner_id").equals(SubjectAttribute("own")), Aloof("7"), "7"),
+        (
+            ResourceAttribute("status").is_in(SubjectAttribute("own")),
+            [Aloof("draft"), "archived"],
+            ["draft", "archived"],
+        ),
+        (
+            ResourceAttribute("readers").superset_of(SubjectAttribute("own")),
+            [Aloof("ada"), "bob"],
+            ["ada", "bob"],
+        ),
+    ],
+)
+def test_a_text_is_its_characters_whatever_its_class_says(
+    condition: Comparison, aloof: object, plain: object
+) -> None:
+    engine = AuthorizationEngine([rule(condition)])
+    readers = ResourceField("readers", FieldType.STRING, many=True)
+    schema = replace(SCHEMA, attributes={**SCHEMA.attributes, "readers": readers})
+
+    filters = [
+        engine.resource_filter(Subject("7", attributes={"own": own}), READ, schema)
+        for own in (aloof, plain)
+    ]
+
+    assert filters[0].predicate == filters[1].predicate
+    assert not filters[0].is_never
+
+
 ABOVE_THREE = ResourceAttribute("level").greater_than(3)
 
 
@@ -999,6 +1070,19 @@ ABOVE_THREE = ResourceAttribute("level").greater_than(3)
             "_targets",
             lambda right: lambda column_type, values, most: right(column_type, [*values][1:], most),
             ResourceAttribute("readers").intersects(["ada", "bob"]),
+        ),
+        # One of many values that a list has to hold.
+        (
+            "_in_order",
+            lambda right: lambda targets: right(targets)[1:],
+            ResourceAttribute("readers").superset_of(["ada", "bob", "cyd", "dee", "eve", "flo"]),
+        ),
+        # A row with another text, which the comparison itself does not show:
+        # it is as good a row as the right one.
+        (
+            "_equal_target",
+            lambda right: lambda column_type, known: right(column_type, known.lower()),
+            ResourceAttribute("status").equals("Draft"),
         ),
         # A null is neither above nor below: the policy says what comes of it.
         (
@@ -1024,7 +1108,7 @@ def test_a_filter_that_disagrees_with_the_engine_is_never_given(
     readers = ResourceField("readers", FieldType.STRING, nullable=False, many=True)
     schema = replace(SCHEMA, attributes={**SCHEMA.attributes, "readers": readers})
     engine = AuthorizationEngine([AttributePolicy(condition, actions={READ}, name="rule")])
-    assert isinstance(engine.resource_filter(ALICE, READ, schema).predicate, FieldTest)
+    assert not engine.resource_filter(ALICE, READ, schema).is_never
 
     monkeypatch.setattr(filtering, rule, wrong(getattr(filtering, rule)))
 

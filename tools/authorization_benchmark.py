@@ -10,6 +10,7 @@ import tracemalloc
 from dataclasses import asdict, dataclass
 
 from access_gate import (
+    SUBJECT_ID,
     AllOf,
     AttributePolicy,
     AuthorizationEngine,
@@ -17,10 +18,14 @@ from access_gate import (
     ContextAttribute,
     Decision,
     Effect,
+    FieldType,
     FunctionPolicy,
     MissEffect,
+    OwnerPolicy,
     Resource,
     ResourceAttribute,
+    ResourceField,
+    ResourceSchema,
     Subject,
     SubjectAttribute,
     TenantBoundaryPolicy,
@@ -44,6 +49,7 @@ class BenchmarkBudgets:
     peak_memory_mib: float = 128.0
     colliding_collection_seconds: float = 0.5
     attribute_decisions_seconds: float = 0.5
+    filters_seconds: float = 2.0
 
 
 def _best_seconds(operation: object, repeats: int) -> float:
@@ -107,8 +113,48 @@ def _document_engine() -> tuple[AuthorizationEngine, AuthorizationRequest]:
     return engine, request
 
 
+def _document_list() -> tuple[AuthorizationEngine, Subject, ResourceSchema]:
+    """Four policies about owners, shares, groups and labels, for a member of 20 groups."""
+
+    resource = ResourceAttribute
+    engine = AuthorizationEngine(
+        [
+            TenantBoundaryPolicy(),
+            OwnerPolicy(on_miss=MissEffect.ABSTAIN),
+            AttributePolicy(
+                (
+                    resource("readers").contains(SUBJECT_ID)
+                    | resource("groups").intersects(SubjectAttribute("groups"))
+                )
+                & resource("status").not_equals("draft"),
+                on_no_match=MissEffect.ABSTAIN,
+                name="shared",
+            ),
+            AttributePolicy(
+                resource("status").is_in(["published", "archived"])
+                & resource("level").less_than(3),
+                on_no_match=MissEffect.ABSTAIN,
+                name="public",
+            ),
+        ]
+    )
+    schema = ResourceSchema(
+        "document",
+        {
+            "tenant_id": ResourceField("tenant_id", FieldType.STRING),
+            "owner_id": ResourceField("owner_id", FieldType.INTEGER_TEXT),
+            "status": ResourceField("status", FieldType.STRING, nullable=False),
+            "level": ResourceField("level", FieldType.INTEGER),
+            "readers": ResourceField("readers", FieldType.INTEGER_TEXT, nullable=False, many=True),
+            "groups": ResourceField("groups", FieldType.STRING, nullable=False, many=True),
+        },
+    )
+    groups = [f"group-{number}" for number in range(20)]
+    return engine, Subject("7", attributes={"tenant_id": "t-1", "groups": groups}), schema
+
+
 def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
-    """Measure bounded collection matching and the evaluation of requests."""
+    """Measure bounded collection matching, the evaluation of requests and filters for lists."""
 
     config = config or BenchmarkConfig()
     if min(
@@ -194,6 +240,18 @@ def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
         lambda: [documents.decide(document_request) for _ in range(config.decisions)],
         config.repeats,
     )
+
+    lists, member, schema = _document_list()
+    rows = lists.resource_filter(member, "document.read", schema)
+    if rows.is_never or rows.is_always:
+        raise RuntimeError(f"benchmark expected a filter for some rows, got {rows.describe()}.")
+
+    def build_filters() -> None:
+        # None of them is kept, as an application keeps none beyond a request.
+        for _ in range(config.decisions):
+            lists.resource_filter(member, "document.read", schema)
+
+    filters_seconds = _best_seconds(build_filters, config.repeats)
     return {
         "collection_seconds": collection_seconds,
         "engine_build_seconds": engine_build_seconds,
@@ -201,6 +259,7 @@ def run_benchmarks(config: BenchmarkConfig | None = None) -> dict[str, float]:
         "peak_memory_mib": peak_bytes / (1024 * 1024),
         "colliding_collection_seconds": colliding_seconds,
         "attribute_decisions_seconds": attribute_decisions_seconds,
+        "filters_seconds": filters_seconds,
     }
 
 

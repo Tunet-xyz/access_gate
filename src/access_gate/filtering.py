@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import re
 import uuid
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -381,35 +381,53 @@ def _test(
     return FieldTest(attribute, column, operator, value, matches_null)
 
 
+def _known_by(part: Predicate) -> object:
+    """What two parts of a filter have in common exactly when they ask the same."""
+
+    if isinstance(part, FieldTest):
+        return part.attribute, part.operator, part.matches_null, part.value
+    return type(part), *map(_known_by, cast("AllTests | AnyTest", part).parts)
+
+
+def _known_opposite(part: FieldTest) -> object:
+    """What ``_known_by()`` says of the test that holds where this one does not."""
+
+    matches_null = part.field.nullable and not part.matches_null
+    return part.attribute, _COMPLEMENT[part.operator], matches_null, part.value
+
+
 def _flatten(
-    parts: Iterable[Predicate], combined: type[AllTests] | type[AnyTest], identity: Constant
+    parts: tuple[Predicate, ...], combined: type[AllTests] | type[AnyTest], identity: Constant
 ) -> Predicate:
-    absorbing = NEVER if identity is ALWAYS else ALWAYS
+    if len(parts) == 1:
+        return parts[0]
     kept: list[Predicate] = []
-    seen: set[Predicate] = set()
-    pending = list(parts)
-    pending.reverse()
+    seen: set[object] = set()
+    pending = list(reversed(parts))
     while pending:
         part = pending.pop()
-        if part == absorbing:
-            return absorbing
-        if part == identity:
-            continue
-        if isinstance(part, combined):
+        if isinstance(part, Constant):
+            if part.value is not identity.value:
+                return part
+        elif isinstance(part, combined):
             pending.extend(reversed(part.parts))
-            continue
-        if part not in seen:
+        elif not kept:
+            kept.append(part)
+        else:
+            if not seen:
+                seen.add(_known_by(kept[0]))
+            known = _known_by(part)
+            if known in seen:
+                continue
             # A test together with its exact complement: X or not X is every
             # row, X and not X is none. Keeps "status = ? or status <> ?" on a
             # column that cannot be null out of the query.
-            if isinstance(part, FieldTest) and _negate(part) in seen:
-                return absorbing
-            seen.add(part)
+            if isinstance(part, FieldTest) and _known_opposite(part) in seen:
+                return NEVER if identity.value else ALWAYS
+            seen.add(known)
             kept.append(part)
-    if not kept:
-        return identity
-    if len(kept) == 1:
-        return kept[0]
+    if len(kept) < 2:
+        return kept[0] if kept else identity
     return combined(tuple(kept))
 
 
@@ -440,13 +458,26 @@ def _negate(predicate: Predicate) -> Predicate:
 def _holds(predicate: Predicate, stored: Callable[[FieldTest], object]) -> bool:
     """Evaluate a filter in Python. ``stored`` returns a test's column value."""
 
+    if isinstance(predicate, FieldTest):
+        return _passes(predicate, stored(predicate))
     if isinstance(predicate, Constant):
         return predicate.value
     if isinstance(predicate, AllTests):
         return all(_holds(part, stored) for part in predicate.parts)
-    if isinstance(predicate, AnyTest):
-        return any(_holds(part, stored) for part in predicate.parts)
-    value = stored(predicate)
+    return any(_holds(part, stored) for part in predicate.parts)
+
+
+def _is_met(predicate: Predicate, value: object) -> bool:
+    """Whether a filter with tests of one column matches a row that holds ``value``."""
+
+    if isinstance(predicate, FieldTest):
+        return _passes(predicate, value)
+    return _holds(predicate, lambda _test: value)
+
+
+def _passes(predicate: FieldTest, value: object) -> bool:
+    """Whether a column value passes a test."""
+
     if value is None:
         return predicate.matches_null
     operator = predicate.operator
@@ -538,6 +569,14 @@ def _attribute_item(column_type: FieldType, stored: object) -> object:
     if column_type is FieldType.OBJECT_ID_TEXT:
         return _object_id_text(stored)
     return _stored_item(column_type, stored)
+
+
+def _read_back(column_type: FieldType, target: object) -> object:
+    """The attribute value of a row that holds what ``_stored_item()`` returned."""
+
+    if column_type is FieldType.OBJECT_ID_TEXT:
+        return cast(bytes, target).hex()
+    return _attribute_item(column_type, target)
 
 
 def _converted(
@@ -655,8 +694,10 @@ def _order_rows(operator: str, known: int | float) -> _Rows:
     return (operator, bound)
 
 
-def _sort_key(value: object) -> tuple[str, object]:
-    return (type(value).__name__, value.int if isinstance(value, uuid.UUID) else value)
+def _in_order(targets: Iterable[object]) -> tuple[object, ...]:
+    """The values of one column in an order that is always the same."""
+
+    return tuple(sorted(cast(Iterable[int], targets)))
 
 
 def _targets(
@@ -671,7 +712,7 @@ def _targets(
             f"it compares a stored attribute with {len(targets)} values; "
             f"the limit is {max_in_values}."
         )
-    return tuple(sorted(targets, key=_sort_key))
+    return _in_order(targets)
 
 
 def _listed_rows(column_type: FieldType, values: Iterable[object], max_in_values: int) -> _Rows:
@@ -695,6 +736,19 @@ class _Tri:
     match: Predicate
     no_match: Predicate
     determinate: Predicate
+
+
+def _settled(children: list[_Tri], deciding: list[Predicate]) -> Predicate:
+    """Where a group has an outcome: one child decides it, or each of them has one.
+
+    ``deciding`` says where each child decides it.
+    """
+
+    unsure = [n for n, child in enumerate(children) if child.determinate is not ALWAYS]
+    if len(unsure) == 1:
+        # Where that child decides, it has an outcome, and so have the others.
+        deciding = [part for n, part in enumerate(deciding) if n != unsure[0]]
+    return _any(*deciding, _all(*(child.determinate for child in children)))
 
 
 _MATCH: Final = _Tri(ALWAYS, NEVER, ALWAYS)
@@ -732,21 +786,81 @@ class _Stored:
     column: ResourceField
 
 
-def _sample_attribute(column_type: FieldType, number: int) -> object:
-    if column_type in {FieldType.INTEGER, FieldType.BOOLEAN}:
-        return bool(number % 2) if column_type is FieldType.BOOLEAN else number
-    if column_type is FieldType.INTEGER_TEXT:
-        return str(number)
-    if column_type is FieldType.UUID_TEXT:
-        return str(uuid.UUID(int=number % 2**128))
-    if column_type is FieldType.OBJECT_ID_TEXT:
-        return f"{number % 2**96:024x}"
-    return str(number)
+# Each can ask a stored list for all of the known values.
+_OF_ALL: Final = frozenset({"subset_of", "superset_of"})
+_Sample = tuple[object, object]
+_MANY: Final = 2**40 + 7
+# Two attribute values that a policy will hardly name, each with the column
+# value behind it. The first is false to Python where the type has such a value.
+_STRANGERS: Final[Mapping[FieldType, tuple[_Sample, _Sample]]] = MappingProxyType(
+    {
+        FieldType.STRING: (("", ""), ("someone's", "someone's")),
+        FieldType.BOOLEAN: ((False, False), (True, True)),
+        FieldType.INTEGER: ((0, 0), (_MANY, _MANY)),
+        FieldType.INTEGER_TEXT: (("0", 0), (str(_MANY), _MANY)),
+        FieldType.UUID_TEXT: (
+            (str(uuid.UUID(int=0)), uuid.UUID(int=0)),
+            (str(uuid.UUID(int=_MANY)), uuid.UUID(int=_MANY)),
+        ),
+        FieldType.OBJECT_ID_TEXT: (
+            (bytes(12).hex(), bytes(12)),
+            (b"twelve bytes".hex(), b"twelve bytes"),
+        ),
+    }
+)
 
 
 def _sample_value(column: ResourceField) -> object:
-    value = _sample_attribute(column.type, 0)
+    _, (value, _) = _STRANGERS[column.type]
     return (value,) if column.many else value
+
+
+def _samples(operator: str, column: ResourceField, known: object) -> Iterator[_Sample]:
+    """Attribute values unlike the known one and like it, each with its column value.
+
+    The first is a null, if the column has any.
+    """
+
+    named = [known]
+    if isinstance(known, Collection) and not isinstance(known, str | bytes):
+        named = list(known)
+        if operator not in _OF_ALL or len(named) > _MAX_REQUIRED_VALUES:
+            del named[2:-2]
+    pairs = list(_STRANGERS[column.type])
+    for value in named:
+        if column.type is FieldType.INTEGER:
+            if (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                near = math.floor(value)
+                around = (near - 1, near, near + 1) if value is known else (near,)
+                pairs.extend((number, number) for number in around if _in_range(number))
+            continue
+        if isinstance(value, str):
+            value = _plain_text(value)
+        target = _stored_item(column.type, value)
+        if target is not _NOTHING:
+            # What a row with that column value would be to the engine.
+            if _read_back(column.type, target) != value:
+                raise _disagreement("the column value of an attribute value")
+            pairs.append((value, target))
+    if column.nullable:
+        yield None, None
+    if not column.many:
+        yield from pairs
+        return
+
+    def lists(zero: object, stranger: object, *others: object) -> list[tuple[object, ...]]:
+        few = others if len(others) < 5 else (*others[:2], *others[-2:])
+        found = [(zero,), (), *((one,) for one in few), (*others[:1], stranger), others]
+        if operator in _OF_ALL:
+            found += (tuple(other for other in others if other != one) for one in few)
+        return [*found, (zero, *others, stranger)]
+
+    values, targets = zip(*pairs, strict=True)
+    yield from zip(lists(*values), lists(*targets), strict=True)
 
 
 def _sample_resource(schema: ResourceSchema) -> Resource:
@@ -777,21 +891,14 @@ class _Evaluator:
         kind = type(condition)
         if kind is Comparison:
             return self._comparison(cast(Comparison, condition))
-        if kind is AllOf:
-            children = [self.condition(child) for child in cast(AllOf, condition).conditions]
-            no_match = _any(*(child.no_match for child in children))
-            # Unless one child settles it, each of them has to have an outcome.
-            settled = _all(*(child.determinate for child in children))
-            return _Tri(
-                _all(*(child.match for child in children)), no_match, _any(no_match, settled)
-            )
-        if kind is AnyOf:
-            children = [self.condition(child) for child in cast(AnyOf, condition).conditions]
-            match = _any(*(child.match for child in children))
-            settled = _all(*(child.determinate for child in children))
-            return _Tri(
-                match, _all(*(child.no_match for child in children)), _any(match, settled)
-            )
+        if kind is AllOf or kind is AnyOf:
+            group = cast("AllOf | AnyOf", condition)
+            children = [self.condition(child) for child in group.conditions]
+            matches = [child.match for child in children]
+            misses = [child.no_match for child in children]
+            if kind is AllOf:
+                return _Tri(_all(*matches), _any(*misses), _settled(children, misses))
+            return _Tri(_any(*matches), _all(*misses), _settled(children, matches))
         if kind is Not:
             child = self.condition(cast(Not, condition).condition)
             return _Tri(child.no_match, child.match, child.determinate)
@@ -858,9 +965,7 @@ class _Evaluator:
                 f"the operator {operator!r} is not a built-in one, so it cannot be "
                 "applied to a stored attribute."
             )
-        result = self._stored_comparison(operator, stored, known, stored_on_left)
-        self._cross_check(result, operator, stored, known, stored_on_left)
-        return result
+        return self._stored_comparison(operator, stored, known, stored_on_left)
 
     def _state(
         self, operator: str, attribute_value: object, known: _Known, stored_on_left: bool
@@ -887,51 +992,70 @@ class _Evaluator:
     def _stored_comparison(
         self, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
     ) -> _Tri:
+        """Where a comparison of a stored attribute with a known value holds.
+
+        _restated() has the built-in operators' rules once more, for stored
+        values. If the two ever disagree on a sample, there is no filter at all.
+        """
+
         column = stored.column
-        null_state = (
-            self._state(operator, None, known, stored_on_left)
-            if column.nullable
-            else ConditionState.INDETERMINATE
-        )
+        samples = [
+            (target, self._state(operator, value, known, stored_on_left))
+            for value, target in _samples(operator, column, known.value)
+        ]
+        states = [state for _, state in samples]
+        null_state = states.pop(0) if column.nullable else ConditionState.INDETERMINATE
+        result = self._restated(operator, stored, known, stored_on_left, null_state, states[0])
+        for target, state in samples:
+            matches = state is ConditionState.MATCH
+            misses = state is ConditionState.NO_MATCH
+            if (
+                _is_met(result.match, target) is not matches
+                or _is_met(result.no_match, target) is not misses
+                or _is_met(result.determinate, target) is not (matches or misses)
+            ):
+                raise _disagreement(f"the filter for operator {operator!r}")
+        return result
 
-        def tests(rows: Iterable[_Rows], *states: ConditionState) -> list[Predicate]:
-            null = null_state in states
-            return [_test(stored.attribute, column, *row, matches_null=null) for row in rows]
+    def _restated(
+        self,
+        operator: str,
+        stored: _Stored,
+        known: _Known,
+        stored_on_left: bool,
+        null_state: ConditionState,
+        some_state: ConditionState,
+    ) -> _Tri:
+        column = stored.column
+        null_matches = null_state is ConditionState.MATCH
+        null_differs = null_state is ConditionState.NO_MATCH
 
-        either = (ConditionState.MATCH, ConditionState.NO_MATCH)
+        def test(row: _Rows, matches_null: bool) -> Predicate:
+            return _test(stored.attribute, column, *row, matches_null)
 
         # Whether a built-in operator fails never depends on which non-null
         # scalar it is given, only on its type and on the other operand; nor on
         # which list, if _list_rows() lets that other operand pass.
-        if (
-            self._state(operator, _sample_value(column), known, stored_on_left)
-            is ConditionState.INDETERMINATE
-        ):
+        if some_state is ConditionState.INDETERMINATE:
             return _Tri(
-                _all(*tests([_NO_ROWS], ConditionState.MATCH)),
-                _all(*tests([_NO_ROWS], ConditionState.NO_MATCH)),
-                _all(*tests([_NO_ROWS], *either)),
+                test(_NO_ROWS, null_matches),
+                test(_NO_ROWS, null_differs),
+                test(_NO_ROWS, null_matches or null_differs),
             )
-        determinate = _all(*tests([_ALL_ROWS], *either))
+        determinate = test(_ALL_ROWS, null_matches or null_differs)
         positive = _NEGATED.get(operator, operator)
         rows = (
             self._list_rows(positive, column, known, stored_on_left)
             if column.many
             else [self._rows(positive, column, known, stored_on_left)]
         )
+        negated = operator in _NEGATED
+        if negated:
+            null_matches, null_differs = null_differs, null_matches
         # Where each of these tests holds, and where one of them does not.
-        others = [(_COMPLEMENT[name], value) for name, value in rows]
-        if operator in _NEGATED:
-            return _Tri(
-                _any(*tests(others, ConditionState.MATCH)),
-                _all(*tests(rows, ConditionState.NO_MATCH)),
-                determinate,
-            )
-        return _Tri(
-            _all(*tests(rows, ConditionState.MATCH)),
-            _any(*tests(others, ConditionState.NO_MATCH)),
-            determinate,
-        )
+        holds = _all(*(test(row, null_matches) for row in rows))
+        fails = _any(*(test((_COMPLEMENT[name], value), null_differs) for name, value in rows))
+        return _Tri(fails, holds, determinate) if negated else _Tri(holds, fails, determinate)
 
     def _list_rows(
         self, operator: str, column: ResourceField, known: _Known, stored_on_left: bool
@@ -973,9 +1097,7 @@ class _Evaluator:
                     f"it requires {len(required)} values in a stored list; "
                     f"the limit is {_MAX_REQUIRED_VALUES}."
                 )
-            return [("overlaps", (value,)) for value in sorted(required, key=_sort_key)] or [
-                _ALL_ROWS
-            ]
+            return [("overlaps", (value,)) for value in _in_order(required)] or [_ALL_ROWS]
         targets = _targets(column.type, values, self.max_in_values)
         if operator == "subset_of":
             return [("within", targets)]
@@ -1003,70 +1125,12 @@ class _Evaluator:
             f"the operator {operator!r} cannot be applied to a stored attribute."
         )
 
-    def _cross_check(
-        self, result: _Tri, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
-    ) -> None:
-        """Compare the filter with the real operator on sample values.
 
-        The filter restates the built-in operators' rules for stored values.
-        If the two ever disagree, refuse to produce a filter at all.
-        """
-
-        column = stored.column
-        samples: list[object] = [_sample_attribute(column.type, number) for number in (0, 1, 2)]
-        candidates: list[object] = [known.value]
-        if isinstance(known.value, Collection) and not isinstance(known.value, str | bytes):
-            candidates.extend(islice(iter(known.value), 6 if column.many else 16))
-        for candidate in candidates:
-            if column.type is FieldType.INTEGER:
-                if (
-                    isinstance(candidate, int | float)
-                    and not isinstance(candidate, bool)
-                    and math.isfinite(candidate)
-                ):
-                    near = math.floor(candidate)
-                    samples.extend(n for n in (near - 1, near, near + 1) if _in_range(n))
-            elif type(candidate) is bool and column.type is FieldType.BOOLEAN:
-                samples.append(candidate)
-            elif isinstance(candidate, str):
-                target = _equal_target(column.type, candidate)
-                if target is not _NOTHING:
-                    samples.append(candidate)
-        if column.many:
-            # No item, each one alone and with one more, and all of them.
-            strange, *listed = samples[2:]
-            samples = [
-                (),
-                *((item,) for item in samples),
-                *((item, strange) for item in listed),
-                tuple(listed),
-                tuple(samples),
-            ]
-        if column.nullable:
-            samples.append(None)
-        for sample in samples:
-            expected = self._state(operator, sample, known, stored_on_left)
-            value = _stored_value(column, sample, "a sample value")
-            def sample_value(_test: FieldTest, value: object = value) -> object:
-                return value
-
-            matched = _holds(result.match, sample_value)
-            unmatched = _holds(result.no_match, sample_value)
-            actual = (
-                ConditionState.MATCH
-                if matched and not unmatched
-                else ConditionState.NO_MATCH
-                if unmatched and not matched
-                else ConditionState.INDETERMINATE
-                if not matched
-                else None
-            )
-            known_outcome = _holds(result.determinate, sample_value)
-            if actual is not expected or known_outcome is not (matched or unmatched):
-                raise FilterNotSupported(
-                    f"the filter for operator {operator!r} disagreed with the operator "
-                    "itself on a sample value. This is a defect in AccessGate: please report it."
-                )
+def _disagreement(what: str) -> FilterNotSupported:
+    return FilterNotSupported(
+        f"{what} disagreed with the operator itself on a sample value. This is a defect in "
+        "AccessGate: please report it."
+    )
 
 
 def _missing() -> _Known:
@@ -1094,11 +1158,6 @@ class _Hopeful(_Evaluator):
             return _INDETERMINATE
         test = _either_way(stored.attribute, stored.column)
         return _Tri(test, _negate(test), ALWAYS)
-
-    def _cross_check(
-        self, result: _Tri, operator: str, stored: _Stored, known: _Known, stored_on_left: bool
-    ) -> None:
-        """Nothing to check: this is no filter."""
 
 
 # -- policies -----------------------------------------------------------------
@@ -1211,7 +1270,7 @@ def _conforming(
         declared.check(value, attribute, check)
         return not check.found
 
-    sample = _sample_attribute(column.type, 0)
+    _, (sample, _) = _STRANGERS[column.type]
     if column.many:
         items = declared.items
         if not conforms(()):

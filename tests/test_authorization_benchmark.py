@@ -30,10 +30,11 @@ def test_assurance_benchmark_produces_enforceable_metrics() -> None:
         "peak_memory_mib",
         "colliding_collection_seconds",
         "attribute_decisions_seconds",
+        "filters_seconds",
     }
     assert enforce_budgets(
         metrics,
-        BenchmarkBudgets(10.0, 10.0, 10.0, 256.0, 10.0, 10.0),
+        BenchmarkBudgets(10.0, 10.0, 10.0, 256.0, 10.0, 10.0, 10.0),
     ) == []
 
 
@@ -45,9 +46,10 @@ def test_assurance_benchmark_reports_budget_failures() -> None:
         "peak_memory_mib": 1.0,
         "colliding_collection_seconds": 1.0,
         "attribute_decisions_seconds": 1.0,
+        "filters_seconds": 1.0,
     }
 
-    assert len(enforce_budgets(metrics, BenchmarkBudgets(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))) == 6
+    assert len(enforce_budgets(metrics, BenchmarkBudgets(*[0.0] * 7))) == 7
 
 
 def test_assurance_benchmark_times_a_matching_comparison_at_the_size_limit() -> None:

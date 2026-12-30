@@ -402,7 +402,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took 10 instead of 28 microseconds. The engine selects the policies for an
   action once, requests with plain values are copied faster, and so is a line
   of the audit log written. `python -m tools.authorization_benchmark`
-  measures these too and enforces a limit for them.
+  measures these and the filters for lists too, and enforces a limit for them.
 
 ### Fixed
 

@@ -43,6 +43,12 @@ every resource that fits the schema. Where AccessGate cannot be certain of
 that, it raises `FilterNotSupported` and produces no filter. Nothing is
 approximated, widened or narrowed.
 
+Building one asks the database nothing. It took 0.02 milliseconds for a tenant
+and an owner rule, and 0.3 for four policies that read two lists and the 20
+groups of the subject, on the machine it was measured on. So build it for each
+request, and never keep one for the next: it says what the subject may see at
+the moment it is built.
+
 The adapters do this for a view: `require_filter()` for
 [Django, FastAPI and Flask](frameworks.md#lists), and `filtered_action()` for
 [Django REST Framework](frameworks.md#lists-and-objects). A search in a vector
