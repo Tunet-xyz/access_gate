@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import combinations, pairwise
+from itertools import chain, combinations, pairwise, repeat
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ from access_gate import (
 )
 from access_gate import _proof_requests as proof_requests
 from access_gate.abac import (
+    MAX_COLLECTION_ITEMS,
     AllOf,
     AnyOf,
     AttributePolicy,
@@ -365,9 +366,28 @@ def test_a_session_policy_that_accepts_nothing_leaves_the_answer_open() -> None:
         raise OSError("no clock")
 
     for clock, text in ((broken, "raised OSError"), (lambda: -1.0, "No session was found")):
-        policies = [SessionAssurancePolicy(clock=clock), AuthenticatedPolicy()]
-        result = one(policies, never())
-        assert result.status == UNKNOWN and any(text in limit for limit in result.limits)
+        for actions in (None, [READ]):
+            policies = [SessionAssurancePolicy(clock=clock, actions=actions), AuthenticatedPolicy()]
+            result = one(policies, never(actions=[READ]))
+            assert result.status == UNKNOWN and any(text in limit for limit in result.limits)
+
+
+def test_a_clock_is_read_once_for_all_policies_that_have_it() -> None:
+    def status(*clocks: Any) -> str:
+        policies = [
+            SessionAssurancePolicy(name=f"policy {number}", clock=clock)
+            for number, clock in enumerate(clocks)
+        ]
+        nobody_else = never(Not(AUTHENTICATED.equals(True)))
+        return one([*policies, AuthenticatedPolicy()], nobody_else).status
+
+    def clock_that_goes_on() -> Any:
+        times = chain((1_000.0,), repeat(1_002.0))
+        return lambda: next(times)
+
+    clock = clock_that_goes_on()
+    assert status(clock, clock) == PROVED
+    assert status(clock_that_goes_on(), clock) == UNKNOWN  # Two of them, and two times.
 
 
 def test_a_list_or_an_object_in_the_evidence_is_not_looked_into() -> None:
@@ -379,6 +399,30 @@ def test_a_list_or_an_object_in_the_evidence_is_not_looked_into() -> None:
     odd = grant(evidence.equals("x"))
     assert one([SessionAssurancePolicy(), odd], never()).proved
     assert one([odd], never()).status == VIOLATED
+
+
+# -- constants that hold something unusual --------------------------------------------------------
+
+
+def test_constants_that_nothing_is_in() -> None:
+    """No operator evaluates such a comparison, so it never matches."""
+
+    tag = ResourceAttribute("tag")
+    names = [f"name-{number}" for number in range(MAX_COLLECTION_ITEMS + 1)]
+    for constant in (names, "name", 5, None):
+        assert one([grant(tag.is_in(constant))], never()).proved
+    assert one([grant(tag.is_in(names[:-1]))], never()).status == VIOLATED
+
+
+@pytest.mark.parametrize("nested", [["a"], {"a": 1}])
+def test_what_is_inside_an_item_of_a_constant_is_not_looked_into(nested: object) -> None:
+    tags = ResourceAttribute("tags")
+    for condition in (tags.intersects([nested]), tags.superset_of([nested])):
+        result = one([grant(condition)], never())
+        assert result.status == UNKNOWN
+        assert "something other than a list of values" in result.limits[0]
+    # A role is a name, so nobody has one like this.
+    assert one([grant(ROLES.intersects([nested]))], never()).proved
 
 
 # -- values that are easily taken for alike -------------------------------------------------------
@@ -813,3 +857,20 @@ def test_a_request_that_cannot_be_made_leaves_the_answer_open(
     result = one([grant(condition)], never())
     assert result.status == UNKNOWN
     assert result.limits == ("A request that there should be cannot be made.",)
+
+
+def test_an_attribute_without_a_value_to_try_leaves_the_answer_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attributes = {"tag": "string"}
+    schema = RequestSchema(
+        {"schema_version": VERSION, "resources": {"thing": {"attributes": attributes}}}
+    )
+    policies = [grant(ResourceAttribute("tag").exists())]
+    assert one(policies, never(), schema=schema).status == VIOLATED
+
+    # There are none to try, and still nothing is proved.
+    monkeypatch.setattr(proof_requests, "_holds", lambda declared, value: False)
+    result = one(policies, never(), schema=schema)
+    assert result.status == UNKNOWN
+    assert result.limits == ("No value was found that resource.attributes.tag can have.",)

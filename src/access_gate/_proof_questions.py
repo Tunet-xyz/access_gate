@@ -1011,7 +1011,6 @@ class _World:
             ref = (operand.source, operand.path)
             if ref == _ACTION_NAME and self.action is not None:
                 return Literal(self.action)  # The same in all these requests.
-            self.refs.setdefault(ref)
             return ref
         self.limit(
             f"{where} compares an operand of type {type(operand).__name__}, which is "
@@ -1320,12 +1319,9 @@ class _World:
                 ref = parent[ref]
             return ref
 
-        together = [question.refs for question in self.questions]
-        if _SUBJECT_ID in refs:
-            together.append((_SUBJECT_ID, _AUTHENTICATED))
-        for joined in together:
-            for ref in joined[1:]:
-                parent[find(ref)] = find(joined[0])
+        for question in self.questions:
+            for ref in question.refs[1:]:
+                parent[find(ref)] = find(question.refs[0])
         members: dict[_Ref, list[_Ref]] = {}
         for ref in refs:
             members.setdefault(find(ref), []).append(ref)

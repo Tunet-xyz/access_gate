@@ -20,6 +20,7 @@ from access_gate import (
     RolePolicy,
     Subject,
 )
+from access_gate._proof_requests import SMALL_LISTS_ASSUMED
 from access_gate.abac import (
     AllOf,
     AnyOf,
@@ -610,6 +611,35 @@ def test_a_type_can_settle_what_a_proof_otherwise_assumes() -> None:
     assert lists.status == UNKNOWN and "can hold lists or objects" in lists.limits[0]
 
 
+@pytest.mark.parametrize(
+    ("items", "assumed"),
+    [("any", True), ("number", True), ("string", False), ({"enum": ["a", 1]}, False)],
+)
+def test_lists_that_can_take_too_many_comparisons_are_left_out(items: Any, assumed: bool) -> None:
+    """Only of numbers can a caller choose many that have one hash."""
+
+    tags, others = ResourceAttribute("tags"), ResourceAttribute("others")
+    declared = {"type": "array", "items": items}
+    attributes = {"tags": declared, "others": declared}
+    schema = RequestSchema(
+        {
+            "schema_version": DOCUMENT["schema_version"],
+            "resources": {"document": {"attributes": attributes}},
+        }
+    )
+
+    def assumes(*conditions: Condition) -> bool:
+        without_the_last = Invariant("no", expect="deny", when=Not(conditions[-1]))
+        result = one(engine(grant(AllOf(*conditions))), without_the_last, schema=schema)
+        assert result.proved
+        return SMALL_LISTS_ASSUMED in result.assumptions
+
+    has_a, has_b = tags.contains("a"), tags.intersects(["b"])
+    assert assumes(has_b, has_a) is assumes(tags.intersects(others), has_a) is assumed
+    # No list is compared as a whole, or no other condition is about that list.
+    assert not assumes(tags.contains("b"), has_a) and not assumes(has_b)
+
+
 def test_whole_numbers_between_two_bounds() -> None:
     level = SubjectAttribute("level")
     policies = engine(
@@ -625,6 +655,57 @@ def test_whole_numbers_between_two_bounds() -> None:
 
     assert one(policies, between).proved  # Two is the only whole number there.
     assert one(policies, between, schema=None).status == VIOLATED
+
+
+def test_two_whole_numbers_between_two_bounds() -> None:
+    left, right = ResourceAttribute("left"), ResourceAttribute("right")
+    attributes = {"left": "integer", "right": "integer"}
+    schema = RequestSchema(
+        {
+            "schema_version": DOCUMENT["schema_version"],
+            "resources": {"pair": {"attributes": attributes}},
+        }
+    )
+
+    def between(low: int, high: int) -> ProofResult:
+        inside = [
+            part
+            for side in (left, right)
+            for part in (side.greater_than(low), side.less_than(high))
+        ]
+        both = grant(AllOf(*inside, left.not_equals(right)))
+        return one(engine(both), Invariant("none", expect="deny"), schema=schema)
+
+    for low, high in ((-3, 0), (0, 3), (-2, 1)):
+        found = between(low, high).counterexample
+        assert found is not None and found.resource is not None
+        assert set(found.resource.attributes.values()) == {low + 1, low + 2}
+    assert between(-3, -1).proved and between(1, 3).proved  # There is only one.
+
+
+def test_a_value_that_only_one_of_two_attributes_lists() -> None:
+    left, right = ResourceAttribute("left"), ResourceAttribute("right")
+    for other in ("any", {"type": ["string", "boolean"]}):
+        attributes = {"left": other, "right": {"enum": ["p", "q"]}}
+        schema = RequestSchema(
+            {
+                "schema_version": DOCUMENT["schema_version"],
+                "resources": {"pair": {"attributes": attributes}},
+            }
+        )
+        never = Invariant("never", expect="deny")
+        found = one(engine(grant(left.equals(right))), never, schema=schema).counterexample
+        assert found is not None and found.resource is not None
+        assert found.resource.attributes["left"] == found.resource.attributes["right"] == "p"
+
+
+def test_an_action_that_only_another_attribute_lists() -> None:
+    asked = ContextAttribute("asked")
+    given = {"context": {"attributes": {"asked": {"enum": ["archive", "read"]}}}}
+    schema = RequestSchema({"schema_version": DOCUMENT["schema_version"], **given})
+    policies = engine(grant(AttributeRef(A, "name").equals(asked)))
+    found = one(policies, Invariant("never", expect="deny"), schema=schema).counterexample
+    assert found is not None and found.action == found.context["asked"]
 
 
 def test_numbers_beyond_the_largest_float() -> None:
