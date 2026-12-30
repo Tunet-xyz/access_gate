@@ -433,7 +433,7 @@ class DjangoAuthorizer:
                     async_view = cast(Callable[..., Awaitable[object]], view)
                     return await async_view(request, *args, **kwargs, **{argument: rows})
 
-                return cast(View, _guard(async_wrapped, action, filters=True))
+                return cast(View, _guard(async_wrapped, action, gives="filter"))
 
             @wraps(view)
             def wrapped(request: HttpRequest, *args: object, **kwargs: object) -> object:
@@ -445,7 +445,7 @@ class DjangoAuthorizer:
                     )
                 return view(request, *args, **kwargs, **{argument: rows})
 
-            return cast(View, _guard(wrapped, action, filters=True))
+            return cast(View, _guard(wrapped, action, gives="filter"))
 
         return decorator
 

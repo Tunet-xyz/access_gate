@@ -77,8 +77,8 @@ class _Mark:
     # What a guard's mark was put on. functools.wraps copies the mark onto
     # whatever is wrapped around the guard, and this tells the guard from those.
     owner: object = field(default=None, compare=False, repr=False)
-    # Whether the guard hands over a filter, which the handler has to apply.
-    filters: bool = False
+    # What the guard hands over, which the handler has to use: "filter" or "write".
+    gives: str = ""
 
 
 @dataclass(frozen=True)
@@ -232,17 +232,22 @@ def _mark(target: Target, mark: _Mark) -> Target:
     return target
 
 
-_FILTER_NOTE = "a list: the handler applies the filter it is given"
+_NOTES = {
+    "": "",
+    "filter": "a list: the handler applies the filter it is given",
+    "write": "a write: the handler stores in a block of the write it is given",
+}
 
 
-def _guard(target: Target, action: str, *, filters: bool = False) -> Target:
+def _guard(target: Target, action: str, *, gives: str = "") -> Target:
     """Mark what an adapter's ``require()`` returns. For the adapters.
 
-    ``filters`` is for ``require_filter()``.
+    ``gives`` is "filter" for ``require_filter()``, and "write" for
+    ``require_write()``.
     """
 
-    note = _FILTER_NOTE if filters else ""
-    return _mark(target, _Mark(RouteStatus.GUARDED, (action,), note, owner=target, filters=filters))
+    mark = _Mark(RouteStatus.GUARDED, (action,), _NOTES[gives], owner=target, gives=gives)
+    return _mark(target, mark)
 
 
 def exempt(reason: str) -> Callable[[Target], Target]:
@@ -627,7 +632,7 @@ def _read(links: Sequence[object]) -> tuple[_Mark, ...]:
                     mark = replace(mark, status=RouteStatus.DECLARED, note=_unknown(each))
                 elif before[index]:
                     mark = replace(mark, status=RouteStatus.DECLARED, note=before[index])
-                elif mark.filters and any(
+                elif mark.gives == "filter" and any(
                     _stops(link) == _CACHED_NOTE for link in links[index + 1 : -1]
                 ):
                     mark = replace(mark, status=RouteStatus.DECLARED, note=_CACHED_ROWS_NOTE)
@@ -1439,7 +1444,8 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
     it replaces or what that one depends on.
 
     A filter that no parameter takes, as in ``dependencies=[...]``, is applied
-    by nobody, so its guard does not count.
+    by nobody, and nothing is stored with such a write, so their guards do not
+    count.
     """
 
     found: list[_Mark] = []
@@ -1461,7 +1467,7 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
             current = _replacement(overrides[call])
             call = overrides[call]
         for mark in _marks(call):
-            (found if taken or not mark.filters else dropped).append(mark)
+            (found if taken or not mark.gives else dropped).append(mark)
         pending.extend(getattr(current, "dependencies", None) or ())
     guards = {mark.actions for mark in found if mark.status is RouteStatus.GUARDED}
     lost = [
@@ -1471,7 +1477,7 @@ def _dependency_marks(dependant: object, overrides: object) -> tuple[tuple[_Mark
     ]
     notes = ["dependency_overrides replaces the guard"] if lost else []
     notes += dict.fromkeys(
-        f"no parameter takes the filter for {', '.join(mark.actions)}" for mark in dropped
+        f"no parameter takes the {mark.gives} for {', '.join(mark.actions)}" for mark in dropped
     )
     return tuple(found), "; ".join(notes)
 

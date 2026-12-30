@@ -27,7 +27,7 @@ from random_policies import (  # noqa: E402
     UUIDS,
     cases,
 )
-from sqlalchemy.orm import registry, relationship  # noqa: E402
+from sqlalchemy.orm import Session, registry, relationship  # noqa: E402
 
 from access_gate import (  # noqa: E402
     AttributePolicy,
@@ -769,6 +769,35 @@ def test_a_list_view_selects_what_the_engine_allows(database: Database) -> None:
         assert database.sqlalchemy(rows) == expected
     assert 0 < len(database.allowed(engine, owner, "read")) < 30
     assert len(database.allowed(engine, editor, "read")) > 30
+
+
+def test_an_object_is_the_resource_that_a_list_takes_it_for(database: Database) -> None:
+    """Of every type of column, from a row, from other rows and from arrays."""
+
+    mapped: Any = MappedDoc
+    if database.model is not Doc:
+        table = database.sa_schema.columns["i1"].table
+        mapped = type("MappedFlat", (), {})
+        registry(metadata=table.metadata).map_imperatively(mapped, table)
+
+    def as_told(resource: Resource) -> dict[str, Any]:
+        lists = {
+            # Which one comes first is not told.
+            name: (type(value), sorted(set(value), key=repr))
+            for name, value in resource.attributes.items()
+            if name in LISTS and value is not None
+        }
+        return {"kind": resource.kind, "id": resource.identifier, **resource.attributes, **lists}
+
+    def typed(told: dict[str, Any]) -> dict[str, Any]:
+        return {name: (type(value), value) for name, value in told.items()}
+
+    with Session(database.engine) as session:
+        found = {held.id: held for held in session.scalars(sa.select(mapped))}
+        assert found.keys() == {key for key, _ in database.resources}
+        for key, resource in database.resources:
+            made = sqlalchemy_adapter.object_resource(found[key], database.sa_schema)
+            assert typed(as_told(made)) == typed(as_told(resource))
 
 
 # -- random policies, subjects and contexts -----------------------------------

@@ -60,7 +60,9 @@ prometheus = ["prometheus-client>=0.19,<1"]
 dev = [
   "Django>=4.2,<7",
   "Flask>=3.0,<4",
-  "SQLAlchemy>=2.0.8,<3",
+  # With greenlet, and a driver, for its AsyncSession.
+  "SQLAlchemy[asyncio]>=2.0.8,<3",
+  "aiosqlite>=0.20",
   "cryptography>=42",
   "djangorestframework>=3.14,<4",
   "fastapi>=0.110,<1",

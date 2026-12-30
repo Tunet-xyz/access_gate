@@ -399,21 +399,34 @@ about "a document" would be true of every one. Build a schema from the alias's
 own columns for it. `where_clause(rows)` gives the condition alone, for an
 `update()`, a `delete()` or a `Query`. It cannot make that check.
 
-The resource for one object comes from the same schema, with the values as the
-columns store them:
+`object_resource()` makes the resource of one object with the same schema, in
+exactly the form the filter takes it to have:
 
 ```python
-def as_resource(document):
-    return DOCUMENTS.resource(
-        {
-            "owner_id": document.owner_id,
-            "tenant_id": document.project and document.project.tenant_id,
-            "readers": [share.user_id for share in document.shares if not share.revoked],
-            "groups": [group.name for group in document.groups],
-        },
-        document.id,
-    )
+from access_gate.adapters.sqlalchemy import object_resource
+
+
+def may_read(subject, document):
+    resource = object_resource(document, DOCUMENTS)
+    return engine.authorize(subject, "document:read", resource).allowed
 ```
+
+- Each `related()` attribute takes a query, in the session of the object. With an
+  `AsyncSession` call it as
+  `await session.run_sync(lambda _: object_resource(document, DOCUMENTS))`.
+- Without an `identifier` in the schema the resource has the primary key of the
+  object. A key of several columns is a text such as `["acme", "1"]`, and no
+  policy can filter by it: declare the columns as attributes.
+- What counts is what the object has in memory, so decide before you assign
+  anything to it. For a change, a [`GuardedWrite`](writes.md#sqlalchemy) reads the
+  stored row, and decides what is stored after it as well.
+- For values that you have read yourself, such as a row of a Core query, it is
+  `DOCUMENTS.resource({"owner_id": row.owner_id, ...}, row.id)`.
+
+**Some applications add a condition to all of their queries**, for rows that are
+marked as deleted, with `with_loader_criteria()`. It reaches the related rows of a
+filter with SQLAlchemy 2.1 and not with 2.0. So give it to `related()` as well, as
+`Share.revoked.is_(False)` is above.
 
 ### Which columns
 
@@ -427,8 +440,7 @@ def as_resource(document):
 
 SQLAlchemy stores the *name* of an enumeration's member, `DRAFT`, unless the
 model gives it `values_callable`. Policies compare the value, `"draft"`, and the
-filter asks the database for what is stored. Give `resource()` the member that
-the object holds.
+filter asks the database for what is stored.
 
 Any other column raises `ValueError` when the schema is made, because the filter
 would compare what policies see with something else that is stored: a type that
@@ -546,7 +558,7 @@ state the contract directly:
 
 ```python
 for document in SAMPLE_DOCUMENTS:
-    resource = as_resource(document)  # in Django, model_resource(document, DOCUMENTS)
+    resource = object_resource(document, DOCUMENTS)  # in Django, model_resource()
     assert rows.matches(resource) is engine.authorize(subject, "document:read", resource).allowed
 ```
 
@@ -572,9 +584,9 @@ condition is needed.
   MySQL have no type for one. What another program stored there in capitals is
   the same UUID to your code, and can be another one to the filter.
 - **It sets no limit to a stored list, and `decide()` does.** An object with
-  more than 10,000 related rows can be listed, but `model_resource()` and
-  `resource()` raise `ValueError` for it. Share such a document with a group
-  instead of its thousands of members.
+  more than 10,000 related rows can be listed, but `model_resource()`,
+  `object_resource()` and `resource()` raise `ValueError` for it. Share such a
+  document with a group instead of its thousands of members.
 - **It selects rows, not fields.** Which columns of an allowed row a subject
   may see is a separate decision.
 - **A wrong schema gives a wrong filter.** If a view builds resources with an

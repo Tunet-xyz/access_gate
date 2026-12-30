@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import partial, wraps
 from inspect import isawaitable
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from flask import abort, current_app, g, has_request_context, jsonify, request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import Forbidden, HTTPException, NotFound
 
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
+from ..exceptions import AuthorizationDenied
 from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
@@ -20,6 +21,7 @@ from ..types import AuthorizationRequest, Decision, Resource, Subject
 
 if TYPE_CHECKING:
     from ..policy_source import ManagedPolicySet
+    from .sqlalchemy import ColumnsSchema
 
 _RESOLVER_POLICY = "access_gate.resolver"
 
@@ -61,6 +63,18 @@ def default_context_resolver() -> Mapping[str, object]:
     return context
 
 
+class _Denied(AuthorizationDenied, Forbidden):
+    """A write that was refused, and is undone. Flask answers it with a plain 403."""
+
+    def __init__(self, decision: Decision) -> None:
+        Forbidden.__init__(self)
+        AuthorizationDenied.__init__(self, decision)
+
+
+def _missing(_: str) -> HTTPException:
+    return NotFound()
+
+
 def _sync_value(value: Resolved, *, resolver: str) -> Resolved:
     if isawaitable(value):
         close = getattr(value, "close", None)
@@ -94,9 +108,10 @@ def challenge_denial(decision: Decision) -> object:
 class FlaskAuthorizer:
     """Create authorization decorators from a configured engine and resolvers.
 
-    ``require()`` guards a view, and ``require_filter()`` one that answers with
-    a list, which gets the filter of the rows to show. ``check()`` and
-    ``resource_filter()`` are for the inside of a view.
+    ``require()`` guards a view, ``require_filter()`` one that answers with a
+    list, which gets the filter of the rows to show, and ``require_write()``
+    one that stores objects of SQLAlchemy, which gets a write to store them in.
+    ``check()`` and ``resource_filter()`` are for the inside of a view.
 
     Resolvers take no request argument and read ``flask.request`` and
     ``flask.g`` themselves. ``subject_resolver()`` returns the
@@ -211,8 +226,7 @@ class FlaskAuthorizer:
         returns the response, not a coroutine.
         """
 
-        if not isinstance(action, str) or not action:
-            raise TypeError("require() needs a non-empty action string.")
+        _check_action("require()", action)
         if resource_resolver is not None and not callable(resource_resolver):
             raise TypeError("resource_resolver must be callable or None.")
 
@@ -303,7 +317,74 @@ class FlaskAuthorizer:
                     return self._refuse(rows)
                 return current_app.ensure_sync(view)(*args, **kwargs, **{argument: rows})
 
-            return cast(View, _guard(wrapped, action, filters=True))
+            return cast(View, _guard(wrapped, action, gives="filter"))
+
+        return decorator
+
+    def require_write(
+        self,
+        action: str,
+        schema: ColumnsSchema,
+        *,
+        argument: str = "write",
+        deletes: bool = False,
+        hidden_without: str | None = None,
+    ) -> Callable[[View], View]:
+        """Decorate a view that stores objects of SQLAlchemy, and give it a write for them.
+
+        ``schema`` is what ``columns_schema()`` returned. Put it below the
+        route decorator. The view gets the
+        :class:`~access_gate.adapters.sqlalchemy.GuardedWrite` as the keyword
+        argument ``write``, or under the name given as ``argument``, and has to
+        store in a block of it::
+
+            @app.post("/documents/<int:document_id>")
+            @authorizer.require_write("document:update", DOCUMENTS)
+            def update_document(document_id, write):
+                with write(db.session, Document, document_id) as document:
+                    document.title = request.form["title"]
+                db.session.commit()
+                return redirect(url_for("documents"))
+
+        The action is decided on the object as it is stored, and on what the
+        block makes of it. A denial undoes the block, and is answered as in
+        :meth:`require`. An object that does not exist is a 404, and so is one
+        for which the subject does not have the action ``hidden_without``.
+        ``deletes=True`` is for a view that deletes the object.
+
+        Someone whom the policies refuse whatever is stored is refused before
+        the view runs.
+        """
+
+        from ._sqlalchemy_writes import Framework, guarded_write, tables_of
+
+        _check_action("require_write()", action)
+        if hidden_without is not None:
+            _check_action("hidden_without of require_write()", hidden_without)
+        tables_of(schema)
+
+        def decorator(view: View) -> View:
+            @wraps(view)
+            def wrapped(*args: object, **kwargs: object) -> object:
+                asked = self._inputs(action, None)
+                if isinstance(asked, Decision):
+                    return self._refuse(asked)
+                seeing = self._seeing(hidden_without, asked)
+                if isinstance(seeing, Decision):
+                    return self._refuse(seeing)
+                framework = Framework(_Denied, _missing)
+                if self.resolver_error_mode is ErrorMode.DENY:
+                    failed = partial(self._not_resolved, action, "resource_resolver")
+                    framework.failed = partial(failed, subject=asked.subject, resource=None)
+                try:
+                    write = guarded_write(
+                        self.engine, asked, schema, framework, deletes=deletes, hidden=seeing
+                    )
+                    return current_app.ensure_sync(view)(*args, **kwargs, **{argument: write})
+                except _Denied as refused:
+                    return self._refuse(refused.decision)
+
+            return cast(View, _guard(wrapped, action, gives="write"))
 
         return decorator
 
@@ -363,6 +444,28 @@ class FlaskAuthorizer:
                 raise
             return self._unresolved(action, stage, error, subject, resource)
 
+    def _seeing(
+        self, action: str | None, asked: AuthorizationRequest
+    ) -> AuthorizationRequest | Decision | None:
+        """What to ask to know whether a denied object has to look like none."""
+
+        if action is None:
+            return None
+        stage = "action_attributes_resolver"
+        try:
+            action_attributes: Mapping[str, object] = {}
+            if self.action_attributes_resolver is not None:
+                action_attributes = _sync_value(
+                    self.action_attributes_resolver(action), resolver=stage
+                )
+            return replace(asked, action=action, action_attributes=action_attributes)
+        except HTTPException:
+            raise
+        except Exception as error:
+            if self.resolver_error_mode is ErrorMode.RAISE:
+                raise
+            return self._unresolved(action, stage, error, asked.subject, None)
+
     def _unresolved(
         self,
         action: str,
@@ -371,6 +474,18 @@ class FlaskAuthorizer:
         subject: object,
         resource: object,
     ) -> Decision:
+        return self.engine.record_denial(
+            *self._not_resolved(action, stage, error, subject, resource)
+        )
+
+    @staticmethod
+    def _not_resolved(
+        action: str,
+        stage: str,
+        error: Exception,
+        subject: object,
+        resource: object,
+    ) -> tuple[AuthorizationRequest, Decision]:
         # Audit what is known: inputs resolved before the failure are kept, an
         # unresolved subject is anonymous, and the context is method and path.
         context: dict[str, object] = {}
@@ -382,11 +497,13 @@ class FlaskAuthorizer:
             resource=resource if isinstance(resource, Resource) else None,
             context=context,
         )
-        return self.engine.record_denial(
-            fallback,
-            Decision.deny(
-                "The authorization inputs could not be resolved.",
-                policy=_RESOLVER_POLICY,
-                metadata={"resolver": stage, "error_type": type(error).__name__},
-            ),
+        return fallback, Decision.deny(
+            "The authorization inputs could not be resolved.",
+            policy=_RESOLVER_POLICY,
+            metadata={"resolver": stage, "error_type": type(error).__name__},
         )
+
+
+def _check_action(where: str, action: object) -> None:
+    if not isinstance(action, str) or not action:
+        raise TypeError(f"{where} needs a non-empty action string.")

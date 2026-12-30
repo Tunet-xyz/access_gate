@@ -193,59 +193,226 @@ decided it, because it did not call `get_object()`, is undone, answered with a
 `object_action("document:read")` and put the create into
 `self.access_gate_authorizer.writing(...)`.
 
-## Flask, FastAPI and anything else
+## SQLAlchemy
 
-`check_write()` decides both states of a resource that you give it, and it is up
-to you to read them, to hold the row meanwhile, and to undo the write. With
-SQLAlchemy in Flask:
+In FastAPI, Starlette and Flask, or without any of them. The classes of SQLModel
+are SQLAlchemy's, and work the same.
+
+### FastAPI and Flask
+
+`require_write()` guards a route as `require()` does, and gives the handler a
+write. What the handler stores, it stores in a block of that. In FastAPI:
 
 ```python
-from flask import Flask, abort, jsonify, request
-from sqlalchemy import inspect
+from typing import Annotated
 
-from access_gate.adapters.flask import FlaskAuthorizer
-from access_gate.adapters.sqlalchemy import columns_schema
+from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+from access_gate.adapters.fastapi import FastAPIAuthorizer
+from access_gate.adapters.sqlalchemy import GuardedWrite, columns_schema
 
 DOCUMENTS = columns_schema(
     {"owner_id": Document.owner_id, "tenant_id": Document.tenant_id, "status": Document.status},
     kind="document",
-    identifier=Document.id,
     text=["owner_id"],
 )
+authorizer = FastAPIAuthorizer(engine, current_subject)
+app = FastAPI()
+
+may_update = authorizer.require_write(
+    "document:update", DOCUMENTS, hidden_without="document:read"
+)
+Update = Annotated[GuardedWrite, Depends(may_update)]
+Create = Annotated[GuardedWrite, Depends(authorizer.require_write("document:create", DOCUMENTS))]
+
+
+class Changes(BaseModel):
+    title: str | None = None
+    status: str | None = None
+    tenant_id: str | None = None
+
+
+@app.patch("/documents/{document_id}")
+async def update_document(document_id: int, changes: Changes, write: Update, database: Database):
+    async with write(database, Document, document_id) as document:
+        for name, value in changes.model_dump(exclude_unset=True).items():
+            setattr(document, name, value)
+    await database.commit()
+    return {"id": document.id, "title": document.title}
+
+
+@app.post("/documents", status_code=201)
+async def create_document(changes: Changes, write: Create, database: Database):
+    document = Document(**changes.model_dump(exclude_unset=True))
+    async with write(database):
+        database.add(document)
+    await database.commit()
+    return {"id": document.id, "title": document.title}
+```
+
+`Database` is a dependency for an `AsyncSession`, with `expire_on_commit=False` as
+SQLAlchemy advises. With a `Session` the handler is a plain function, and the
+block a `with`. In plain Starlette, `async with
+asynccontextmanager(may_update)(request) as write:` gives you the write.
+
+In Flask the decorator goes below the route, and the view gets the keyword argument
+`write`. The `database` is a `Session` or a `scoped_session`, such as `db.session`
+of Flask-SQLAlchemy:
+
+```python
+from flask import Flask, jsonify, request
+
+from access_gate.adapters.flask import FlaskAuthorizer
+
 authorizer = FlaskAuthorizer(engine, current_subject)
 app = Flask(__name__)
 
 
-def resource_of(document):
-    stored = {name: getattr(document, name) for name in DOCUMENTS.attributes}
-    return DOCUMENTS.resource(stored, document.id)
-
-
 @app.patch("/documents/<int:document_id>")
-def update_document(document_id):
-    # Locked, and read again even if the session has it already.
-    document = database.get(Document, document_id, with_for_update=True, populate_existing=True)
-    if document is None:
-        abort(404)
-    before = resource_of(document)
-    for name in ("title", "status", "owner_id", "tenant_id"):
-        if name in request.json:
-            setattr(document, name, request.json[name])
-    changed = [part.key for part in inspect(document).attrs if part.history.has_changes()]
-    database.flush()
-    database.refresh(document)
-    decision = authorizer.check_write(
-        "document:update", before=before, after=resource_of(document), changed=changed
-    )
-    if not decision.allowed:
-        database.rollback()
-        abort(403)
+@authorizer.require_write("document:update", DOCUMENTS, hidden_without="document:read")
+def update_document(document_id, write):
+    with write(database, Document, document_id) as document:
+        for name in ("title", "status", "tenant_id"):
+            if name in request.json:
+                setattr(document, name, request.json[name])
     database.commit()
     return jsonify(id=document.id, title=document.title)
+
+
+@app.delete("/documents/<int:document_id>")
+@authorizer.require_write(
+    "document:delete", DOCUMENTS, deletes=True, hidden_without="document:read"
+)
+def delete_document(document_id, write):
+    with write(database, Document, document_id) as document:
+        database.delete(document)
+    database.commit()
+    return "", 204
 ```
 
-For a new document, `before` is `None` and `changed` is left out. In FastAPI it is
-`await authorizer.check_write(request, "document:update", before=..., after=...)`,
+`write(session, Document, key)` names an object by its key, `write(session,
+document)` one that the session has already, and `write(session)` none: that is
+for what the block creates. [The schema](filtering.md#sqlalchemy) is the one that
+filters your lists. The block does the rest:
+
+1. It makes a savepoint, and locks the row of the object that you name, where the
+   database can do that.
+2. It decides the action on the row, and gives you the object as the row has it.
+   If there is none, the answer is a 404. With `hidden_without="document:read"` it
+   is a 404 as well for someone who may not read the document.
+3. It runs your code.
+4. It flushes the session and reads the row again, and decides the action on what
+   is there now, a change by an event or a trigger included. Without an object
+   that you name, it decides each one that your code has created.
+5. It keeps the write, or undoes the block. What the transaction did before stays,
+   and to commit it is up to you.
+
+A denial is audited, and answered as `require()` answers one, by the authorizer's
+denial handler if it has one. An action with `deletes=True` may delete the object,
+and is decided then on the object as it was stored.
+
+What else to know:
+
+- **Change the object in the block**, not before it and not after it. If the
+  session holds changes of such an object, or has flushed some in the same
+  transaction, the block could no longer tell what was stored, and raises
+  `RuntimeError`. What you change after the block, nobody decides.
+- **Other objects of the table need a block of their own.** One that your code
+  creates, changes or deletes without a block for it is refused, and the mistake
+  is logged. So is one of the same table that a cascade deletes. A block can be
+  inside another, and one write can open as many as you need.
+- **A statement does not say which objects it changes.** An `update()`, an
+  `insert()`, a `delete()` or an SQL text that writes to the table raises
+  `RuntimeError` in a block, before it is sent. So it does if an event of the
+  session sends it, such as `before_flush`.
+- **Only the session ends the transaction.** `session.commit()` in a block is
+  decided before it happens. A `COMMIT` that you send as text would store what
+  nobody has decided yet, so it raises `RuntimeError`. The same goes for
+  creating or changing a table with MySQL, MariaDB or Oracle: they
+  [store the transaction before that](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html).
+- **What the session is not told of is not decided**: what a trigger, a cascade,
+  a procedure of the database or an event of a mapper does to other rows, what
+  another connection stores, and a `commit()` of the driver's own connection. A
+  link that is added from its other side is told of only if the two relationships
+  name each other in `back_populates`.
+- **Rows of other tables are not looked at.** The block reads what
+  [`related()`](filtering.md#sqlalchemy) takes from them, before and after. Who
+  may change them is a decision of its own, with a schema for them.
+- **It has to be possible to undo the block.** A connection in autocommit mode is
+  refused, and so is a session that chooses a database for each object. A MySQL
+  table without transactions (MyISAM) keeps what was refused. Python's SQLite
+  driver begins a transaction only with the first change, unless you
+  [turn that off](https://docs.sqlalchemy.org/en/20/dialects/sqlite.html#enabling-non-legacy-sqlite-transactional-modes-with-the-sqlite3-or-aiosqlite-driver).
+  Until then the end of a block that comes first in its transaction stores the
+  change, and a `rollback()` after it does not undo that.
+- **Only the database is undone.** Send mail and start tasks after the `commit()`.
+- **The audit sink hears of a denial after the block is undone.** One that writes
+  with the session of the request still loses it if the request then ends without a
+  `commit()`. Give it a session of its own.
+- **The [route audit](route-audit.md) lists such a route**, as one whose handler
+  stores in a block of the write it is given. That it does so is for a test to
+  show: one with a request that names another tenant.
+
+### Without a framework
+
+In a worker, a script or a GraphQL resolver, make the write yourself:
+
+```python
+from access_gate.adapters.sqlalchemy import GuardedWrite
+
+
+def archive(session, subject, document_id):
+    write = GuardedWrite(engine, subject, "document:update", DOCUMENTS)
+    with write(session, Document, document_id) as document:
+        document.status = "archived"
+    session.commit()
+```
+
+A denial raises `AuthorizationDenied`, and an object that is not there
+SQLAlchemy's `NoResultFound`. With an `AsyncSession` it is `async with`, and your
+policies and the audit sink run on the event loop. A write is for one subject and
+one action, and one release of the policies decides all of it, so make it when
+you need it and do not keep it.
+
+## Another store
+
+`check_write()` decides both states of a resource that you give it, and it is up
+to you to read them, to see that nobody changes the object meanwhile, and to undo
+the write or not to make it. With MongoDB in Flask:
+
+```python
+from flask import abort
+
+from access_gate import Resource
+
+
+def resource_of(note):
+    facts = {name: note[name] for name in ("owner_id", "tenant_id")}
+    return Resource("note", note["_id"], facts)
+
+
+@app.patch("/notes/<note_id>")
+def update_note(note_id):
+    before = notes.find_one({"_id": note_id})
+    if before is None:
+        abort(404)
+    sent = {name: request.json[name] for name in ("title", "tenant_id") if name in request.json}
+    after = {**before, **sent, "version": before["version"] + 1}
+    decision = authorizer.check_write(
+        "note:update", before=resource_of(before), after=resource_of(after), changed=list(sent)
+    )
+    if not decision.allowed:
+        abort(403)
+    # Only over what was decided: somebody else can have changed it by now.
+    stored = notes.replace_one({"_id": note_id, "version": before["version"]}, after)
+    if not stored.matched_count:
+        abort(409)
+    return jsonify(id=note_id, title=after["title"])
+```
+
+For a new note, `before` is `None` and `changed` is left out. In FastAPI it is
+`await authorizer.check_write(request, "note:update", before=..., after=...)`,
 in Django `authorizer.check_write(request, ...)` and in an asynchronous view
 `await authorizer.acheck_write(request, ...)`. Without a framework it is the
 engine's own `engine.authorize_write(subject, action, before, after)`, and
@@ -263,10 +430,10 @@ stays with its owner. Two attributes of the action say more:
 | `action.attributes.previous` | The attributes of the resource as it is stored | `ActionAttribute("previous.owner_id")` |
 | `action.attributes.changed` | The names of what the write changes, and nothing yet when the stored state is decided | `ActionAttribute("changed")` |
 
-`changed` has the attributes that differ, and `id` if the identifier does. In
-Django it also has the fields of the model that the schema does not name, such as a
-title, and the relations to many rows that got or lost one. Elsewhere you name
-those in `changed=`.
+`changed` has the attributes that differ, and `id` if the identifier does. In a
+block for Django or SQLAlchemy it also has the fields of the model that the schema
+does not name, such as a title, and the relations to many rows that got or lost
+one. With `check_write()` you name those in `changed=`.
 
 ```python
 from access_gate import (
@@ -441,4 +608,5 @@ something of it that they may not:
 
 Someone whom the policies allow to create nothing at all, whatever it is, is
 refused before your code runs. That is audited too, about a resource without an
-identifier.
+identifier. With SQLAlchemy the same holds for every action, before there is a
+block.

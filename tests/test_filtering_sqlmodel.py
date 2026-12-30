@@ -1,4 +1,4 @@
-"""Filters for the classes of SQLModel, which gives every text a type of its own."""
+"""Filters and writes for the classes of SQLModel, which gives every text a type of its own."""
 
 # Without the import of annotations from the future: SQLModel reads those of a
 # relationship as they are.
@@ -17,16 +17,21 @@ from sqlmodel import Field, Relationship, Session, SQLModel, col, select  # noqa
 
 from access_gate import (  # noqa: E402
     AttributePolicy,
+    AuthenticatedPolicy,
+    AuthorizationDenied,
     AuthorizationEngine,
     FieldType,
     Not,
     ResourceAttribute,
     ResourceField,
     Subject,
+    TenantBoundaryPolicy,
 )
 from access_gate.adapters.sqlalchemy import (  # noqa: E402
+    GuardedWrite,
     columns_schema,
     filter_select,
+    object_resource,
     related,
     where_clause,
 )
@@ -175,3 +180,51 @@ def test_a_list_has_the_books_that_the_engine_allows(database: Any, condition: A
         assert {book.id for book in found} == allowed
         others = select(Book.id).where(sa.not_(where_clause(rows)))
         assert set(session.exec(others).all()) == {book.id for book in everything} - allowed
+
+
+def test_a_write_is_decided_on_what_it_stores(database: Any) -> None:
+    engine = AuthorizationEngine([TenantBoundaryPolicy(), AuthenticatedPolicy()])
+    ann = Subject("7", attributes={"tenant_id": "acme"})
+
+    def write(action: str, **options: Any) -> GuardedWrite:
+        return GuardedWrite(engine, ann, f"book:{action}", BOOKS, **options)
+
+    with Session(database) as session:
+        for tenant in ("globex", "ACME"):
+            with pytest.raises(AuthorizationDenied), write("create")(session):
+                session.add(Book(tenant_id=tenant, number=NUMBERS[0]))
+        new = Book(tenant_id="acme", number=NUMBERS[0], readers=[Reader(user_id=7)])
+        with write("create")(session):
+            session.add(new)
+        session.commit()
+        key = new.id
+        with write("update")(session, Book, key) as book:
+            assert book is new
+            book.sqlmodel_update({"status": Status.PUBLISHED, "code": "new"})
+        session.commit()
+        with pytest.raises(AuthorizationDenied), write("update")(session, new):
+            new.sqlmodel_update({"tenant_id": "globex", "code": "gone"})
+        session.commit()
+        found = object_resource(session.exec(select(Book).where(Book.id == key)).one(), BOOKS)
+        assert found == as_resource(new)
+        told = {name: found.attributes[name] for name in ("tenant_id", "code", "status", "readers")}
+        assert told == {
+            "tenant_id": "acme",
+            "code": "new",
+            "status": "published",
+            "readers": ("7",),
+        }
+        session.delete(new.readers[0])
+        session.commit()
+        with write("delete", deletes=True)(session, new):
+            session.delete(new)
+        session.commit()
+        assert session.get(Book, key) is None
+
+
+def test_the_asynchronous_session_is_that_of_sqlalchemy() -> None:
+    pytest.importorskip("greenlet")
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlmodel.ext.asyncio.session import AsyncSession as Same
+
+    assert issubclass(Same, AsyncSession)

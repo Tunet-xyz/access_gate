@@ -39,7 +39,7 @@ $ echo $?
 
 | Status | Meaning | Fails the check |
 | --- | --- | --- |
-| `guarded` | The framework runs an AccessGate decision before the handler: the route has an authorizer's `require()` or `require_filter()`, or a DRF view has `AccessGatePermission`. The actions are listed | no |
+| `guarded` | The framework runs an AccessGate decision before the handler: the route has an authorizer's `require()`, `require_filter()` or `require_write()`, or a DRF view has `AccessGatePermission`. The actions are listed | no |
 | `declared` | The handler says it asks inside (`@checks_inside`). The audit takes your word; it cannot see the call | only with `strict` |
 | `exempt` | Public on purpose, with the reason: `@exempt("...")` on the view, or a pattern in `exempt=` | no |
 | `unguarded` | None of the above. A route the audit cannot read is unguarded too | yes |
@@ -50,8 +50,10 @@ declaration before an exemption.
 The method `*` stands for every method the route has no other row for.
 
 A route with [`require_filter()`](frameworks.md#lists) has the note `a list: the
-handler applies the filter it is given`. Whether it does is for a test to show:
-one with a caller who may see some of the rows, and not all.
+handler applies the filter it is given`, and one with
+[`require_write()`](writes.md#sqlalchemy) `a write: the handler stores in a block
+of the write it is given`. Whether it does is for a test to show: one with a
+caller who may see some of the rows and not all, or who names another tenant.
 
 ## Saying what the audit cannot see
 

@@ -22,13 +22,14 @@ these attributes.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final
 
 from .abac import MISSING, _equal
 from .types import (
     _STORED,
+    _WRITE_POLICY,
     _WRITTEN,
     AuthorizationRequest,
     Decision,
@@ -36,6 +37,9 @@ from .types import (
     Subject,
     _plain_text,
 )
+
+if TYPE_CHECKING:
+    from .engine import AuthorizationEngine
 
 __all__ = ["write_requests"]
 
@@ -167,3 +171,65 @@ def _is_same(stored: object, written: object) -> bool:
     except Exception:
         # What cannot be compared, such as NaN, may have changed.
         return False
+
+
+# -- For the adapters that store what is decided -------------------------------
+
+
+class _Refused(Exception):
+    """Ends the transaction of a write. The denial is audited when that is over,
+    so that a sink that writes to the same database keeps it."""
+
+    def __init__(self, request: AuthorizationRequest, decision: Decision) -> None:
+        super().__init__(decision.reason)
+        self.request, self.decision = request, decision
+
+
+class _NotAudited(Exception):
+    """Ends it because the decision to allow it could not be audited."""
+
+    def __init__(self, decision: Decision) -> None:
+        super().__init__(decision.reason)
+        self.decision = decision
+
+
+def _decide_written(engine: AuthorizationEngine, requests: Iterable[AuthorizationRequest]) -> None:
+    """Decide what a write has made of each of its resources, and audit that it may.
+
+    Raises for the first that it may not store. Still in the transaction: what
+    cannot be audited is not stored.
+    """
+
+    decided = []
+    for request in requests:
+        decision = engine._decide_state(request, _WRITTEN)
+        if not decision.allowed:
+            raise _Refused(request, decision)
+        decided.append((request, decision))
+    for request, decision in decided:
+        recorded = engine._record(request, decision)
+        if not recorded.allowed:
+            raise _NotAudited(recorded)
+
+
+def _not_decided(
+    engine: AuthorizationEngine, asked: AuthorizationRequest, resource: Resource
+) -> _Refused:
+    """The refusal of a write that has stored an object which it was not decided for."""
+
+    denial = Decision.deny("The write stored an object that nobody decided.", policy=_WRITE_POLICY)
+    return _Refused(
+        replace(asked, resource=resource), engine._annotate(_in_state(denial, _WRITTEN))
+    )
+
+
+def _alike(one: Any, other: Any) -> bool:
+    """Equal, and of one type: to JSON, true is not 1."""
+
+    if isinstance(one, dict) and isinstance(other, dict):
+        return one.keys() == other.keys() and all(_alike(one[key], other[key]) for key in one)
+    if isinstance(one, list | tuple) and isinstance(other, list | tuple):
+        return len(one) == len(other) and all(map(_alike, one, other))
+    if type(one) is not type(other):
+        return False
+    return bool(one == other) or bool(one != one and other != other)

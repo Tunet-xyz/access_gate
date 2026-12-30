@@ -45,6 +45,7 @@ from access_gate import (
 from access_gate.observability import LoggingAuditSink
 from access_gate.proofs import Invariant, prove
 from access_gate.testing import PolicyCase, run_policy_cases
+from access_gate.writes import _alike
 
 UPDATE = "document:update"
 CREATE = "document:create"
@@ -813,3 +814,30 @@ def test_other_metadata_of_that_name_are_not_logged(
 
     engine.authorize(EDITOR, UPDATE, document(), action_attributes={"changed": ["title"]})
     assert logged().keys().isdisjoint({"changed", "resource_state"})
+
+
+@pytest.mark.parametrize(
+    "one, other",
+    [
+        ({"a": 1}, {"a": True}),
+        ({"a": 1}, {"a": 1, "b": 2}),
+        ({"a": 1}, {"b": 1}),
+        ({"a": 1}, ["a"]),
+        ({"a": 1}, None),
+        ([1, 2], [2, 1]),
+        ([1], [1, 1]),
+        ([{"a": [1]}], [{"a": [1.0]}]),
+        (["a", "b"], "ab"),
+        ([], None),
+        (1, 1.0),
+        (0, False),
+        ("", None),
+        (math.nan, 1.0),
+    ],
+)
+def test_values_of_a_column_that_are_not_alike(one: object, other: object) -> None:
+    """The adapters tell a policy that such a column has changed."""
+
+    assert not _alike(one, other) and not _alike(other, one)
+    assert _alike(one, one) and _alike(other, other)
+    assert _alike({"x": [one, other]}, {"x": (one, other)})

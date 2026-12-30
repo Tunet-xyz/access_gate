@@ -779,7 +779,8 @@ def test_the_guide_to_filters_in_django(stored: Any) -> None:
         checked,
         rows=engine.resource_filter(subject, "document:read", page.DOCUMENTS),
         SAMPLE_DOCUMENTS=documents,
-        as_resource=lambda document: page.model_resource(document, page.DOCUMENTS),
+        object_resource=page.model_resource,
+        DOCUMENTS=page.DOCUMENTS,
         engine=engine,
         subject=subject,
     )
@@ -944,10 +945,7 @@ def test_the_guide_to_filters_in_sqlalchemy() -> None:
             session.flush()
         assert [each.id for each in session.scalars(page.statement)] == [1, 2, 3]
         for document in session.scalars(sa.select(Document)):
-            decision = page.engine.authorize(
-                page.subject, "document:read", page.as_resource(document)
-            )
-            assert decision.allowed is (document.id in {1, 2, 3})
+            assert page.may_read(page.subject, document) is (document.id in {1, 2, 3})
         # Whoever is a member of its project is in the list of a document.
         session.execute(members.insert(), [{"project_id": 2, "user_id": 5}])
         schema = page.columns_schema({"members": page.MEMBERS}, kind="document", text=["members"])
@@ -1801,9 +1799,10 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
         assert ask("post", view=view, **new, tenant_id="acme") == status
 
 
-def test_the_guide_to_writes_with_sqlalchemy() -> None:
+def sqlalchemy_documents(folder: Path) -> Any:
+    """A table of documents: the first of acme, the second of globex."""
+
     sa = pytest.importorskip("sqlalchemy")
-    pytest.importorskip("flask")
     from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
 
     class Base(DeclarativeBase):
@@ -1817,52 +1816,197 @@ def test_the_guide_to_writes_with_sqlalchemy() -> None:
         tenant_id = mapped_column(sa.String(20))
         status = mapped_column(sa.String(20))
 
-    database = sa.create_engine("sqlite://")
+    path = folder / "documents.db"
+    database = sa.create_engine(f"sqlite:///{path}", poolclass=sa.pool.NullPool)
     Base.metadata.create_all(database)
-    _, _, _, in_flask, *_ = read(WRITES)
-    sink = MemorySink()
     with Session(database) as session:
         for tenant in ("acme", "globex"):
             session.add(Document(title="one", owner_id=7, tenant_id=tenant, status="draft"))
+            session.flush()
         session.commit()
+
+    def kept() -> dict[int, tuple[str, str]]:
+        found = sa.select(Document.id, Document.title, Document.tenant_id)
+        with database.connect() as connection:
+            return {number: (title, tenant) for number, title, tenant in connection.execute(found)}
+
+    return SimpleNamespace(
+        Document=Document, path=path, kept=kept, session=lambda: Session(database)
+    )
+
+
+def decided_in(sink: MemorySink) -> list[tuple[str, bool, object, object]]:
+    return [
+        (
+            asked.action.partition(":")[2],
+            decision.allowed,
+            decision.metadata["resource_state"],
+            asked.action_attributes.get("changed"),
+        )
+        for asked, decision in sink.records
+    ]
+
+
+def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("aiosqlite")
+    pytest.importorskip("greenlet")
+    from typing import Annotated
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    _, _, _, in_fastapi, *_ = read(WRITES)
+    store, sink = sqlalchemy_documents(tmp_path), MemorySink()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{store.path}", poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def database() -> Any:
+        async with sessions() as session:
+            yield session
+
+    who = SimpleNamespace(subject=person("7", tenant_id="acme"))
+    page = run(
+        in_fastapi,
+        engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
+        Document=store.Document,
+        Database=Annotated[AsyncSession, fastapi.Depends(database)],
+        current_subject=lambda request: who.subject,
+    )
+    with TestClient(page.app) as client:
+
+        def ask(method: str, path: str, **sent: object) -> Any:
+            return getattr(client, method)(path, json=sent)
+
+        assert ask("patch", "/documents/1", title="two").json() == {"id": 1, "title": "two"}
+        assert ask("patch", "/documents/1", title="x", tenant_id="globex").status_code == 403
+        # Which one there is and which not is told alike.
+        theirs, missing = (
+            ask("patch", f"/documents/{number}", tenant_id="acme") for number in (2, 9)
+        )
+        assert theirs.status_code == missing.status_code == 404
+        assert theirs.json() == missing.json()
+        assert store.kept() == {1: ("two", "acme"), 2: ("one", "globex")}
+        assert ask("post", "/documents", title="new", tenant_id="globex").status_code == 403
+        made = ask("post", "/documents", title="new", tenant_id="acme")
+        assert (made.status_code, made.json()) == (201, {"id": 3, "title": "new"})
+        assert store.kept()[3] == ("new", "acme")
+        assert decided_in(sink) == [
+            ("update", True, "written", ("title",)),
+            ("update", False, "written", ("tenant_id", "title")),
+            ("update", False, "stored", ()),
+            ("create", False, "written", None),
+            ("create", True, "written", None),
+        ]
+        who.subject = Subject("", authenticated=False)
+        assert ask("patch", "/documents/1", title="x").status_code == 403
+
+    listed = {row.path: row for row in routes.fastapi_routes(page.app).routes}
+    assert listed["/documents/{document_id}"].actions == ("document:update",)
+    assert listed["/documents"].actions == ("document:create",)
+    note = "a write: the handler stores in a block of the write it is given"
+    assert {row.note for row in listed.values() if row.actions} == {note}
+
+
+def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
+    pytest.importorskip("flask")
+    _, _, _, in_fastapi, in_flask, _, elsewhere, *_ = read(WRITES)
+    schema = in_fastapi.source[in_fastapi.source.index("DOCUMENTS = ") :].partition("authorizer")
+    store, sink = sqlalchemy_documents(tmp_path), MemorySink()
+    from access_gate.adapters.sqlalchemy import columns_schema
+
+    names: dict[str, Any] = {"columns_schema": columns_schema, "Document": store.Document}
+    exec(schema[0], names)  # noqa: S102
+
+    class Notes:
+        """As much of a collection of MongoDB as the guide uses."""
+
+        def __init__(self, *notes: dict[str, Any]) -> None:
+            self.held = {note["_id"]: note for note in notes}
+            self.meanwhile = 0
+
+        def find_one(self, wanted: dict[str, Any]) -> dict[str, Any] | None:
+            found = self.held.get(wanted["_id"])
+            return found and dict(found)
+
+        def replace_one(self, wanted: dict[str, Any], note: dict[str, Any]) -> Any:
+            held = self.held[wanted["_id"]]
+            held["version"] += self.meanwhile
+            is_it = wanted.items() <= held.items()
+            if is_it:
+                self.held[wanted["_id"]] = note
+            return SimpleNamespace(matched_count=int(is_it))
+
+    note = {"_id": "n1", "title": "one", "owner_id": "7", "version": 1}
+    notes = Notes({**note, "tenant_id": "acme"}, {**note, "_id": "n2", "tenant_id": "globex"})
+    also = AuthenticatedPolicy(actions={"document:delete", "note:update"}, name="members too")
+    with store.session() as session:
         page = run(
             in_flask,
-            engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
-            Document=Document,
+            elsewhere,
+            engine=AuthorizationEngine([*A_MEMBERS, also], audit_sink=sink),
+            DOCUMENTS=names["DOCUMENTS"],
+            Document=store.Document,
             database=session,
+            notes=notes,
             current_subject=lambda: person("7", tenant_id="acme"),
         )
         client = page.app.test_client()
 
-        def kept(number: int) -> Any:
-            row = session.execute(
-                sa.text(f"select title, tenant_id from document where id = {number}")  # noqa: S608
-            ).one()
-            session.rollback()
-            return tuple(row)
-
         answer = client.patch("/documents/1", json={"title": "two", "id": 9})
         assert answer.json == {"id": 1, "title": "two"}
         assert client.patch("/documents/1", json={"tenant_id": "globex"}).status_code == 403
-        assert client.patch("/documents/2", json={"tenant_id": "acme"}).status_code == 403
+        assert client.patch("/documents/2", json={"tenant_id": "acme"}).status_code == 404
         assert client.patch("/documents/9", json={"title": "two"}).status_code == 404
-        assert (kept(1), kept(2)) == (("two", "acme"), ("one", "globex"))
-
-        # Someone else has moved it since the session loaded it.
-        known = session.get(Document, 1)
-        session.execute(sa.text("update document set tenant_id = 'globex' where id = 1"))
-        assert known is not None and known.tenant_id == "acme"
-        assert client.patch("/documents/1", json={"tenant_id": "acme"}).status_code == 403
-    assert [
-        (decision.metadata["resource_state"], asked.action_attributes["changed"])
-        for asked, decision in sink.records
-    ] == [
-        ("written", ("title",)),
-        ("written", ("tenant_id",)),
-        ("stored", ()),
-        ("stored", ()),
+        assert client.delete("/documents/2").status_code == 404
+        assert store.kept() == {1: ("two", "acme"), 2: ("one", "globex")}
+        assert client.delete("/documents/1").status_code == 204
+        assert store.kept() == {2: ("one", "globex")}
+    assert decided_in(sink) == [
+        ("update", True, "written", ("title",)),
+        ("update", False, "written", ("tenant_id",)),
+        ("update", False, "stored", ()),
+        ("delete", False, "stored", ()),
+        ("delete", True, "stored", ()),
     ]
-    database.dispose()
+
+    sink.records.clear()
+    assert client.patch("/notes/n1", json={"title": "two"}).json == {"id": "n1", "title": "two"}
+    assert client.patch("/notes/n1", json={"tenant_id": "globex"}).status_code == 403
+    assert client.patch("/notes/n2", json={"tenant_id": "acme"}).status_code == 403
+    assert client.patch("/notes/n3", json={"title": "two"}).status_code == 404
+    notes.meanwhile = 1
+    assert client.patch("/notes/n1", json={"title": "three"}).status_code == 409
+    told = [(held["title"], held["tenant_id"]) for held in notes.held.values()]
+    assert told == [("two", "acme"), ("one", "globex")]
+    assert [allowed for _, allowed, *_ in decided_in(sink)] == [True, False, False, True]
+
+
+def test_the_guide_to_writes_without_a_framework(tmp_path: Path) -> None:
+    from access_gate import AuthorizationDenied
+
+    pytest.importorskip("sqlalchemy")
+    _, _, _, _, _, alone, *_ = read(WRITES)
+    from sqlalchemy.exc import NoResultFound
+
+    from access_gate.adapters.sqlalchemy import columns_schema
+
+    store = sqlalchemy_documents(tmp_path)
+    page = run(
+        alone,
+        engine=AuthorizationEngine(A_MEMBERS),
+        Document=store.Document,
+        DOCUMENTS=columns_schema({"tenant_id": store.Document.tenant_id}, kind="document"),
+    )
+    ada = person("7", tenant_id="acme")
+    with store.session() as session:
+        page.archive(session, ada, 1)
+        with pytest.raises(AuthorizationDenied):
+            page.archive(session, ada, 2)
+        with pytest.raises(NoResultFound):
+            page.archive(session, ada, 3)
+        assert [each.status for each in session.query(store.Document)] == ["archived", "draft"]
 
 
 def test_the_guide_to_writes_on_ones_own_account(
@@ -1874,7 +2018,7 @@ def test_the_guide_to_writes_on_ones_own_account(
     from django.test import RequestFactory, override_settings
     from django.utils.functional import SimpleLazyObject
 
-    in_views, _, _, _, rules, own_account, *_ = read(WRITES)
+    in_views, *_, rules, own_account, _, _, _ = read(WRITES)
     ada, bob = (stored.User.objects.create(username=f"{name} a.") for name in ("ada", "bob"))
     staff = stored.Group.objects.create(name="staff of the guide")
     fields = ["first_name", "is_superuser", "groups"]
@@ -1916,7 +2060,7 @@ def test_the_guide_to_writes_on_ones_own_account(
 
 
 def test_the_guide_to_writes_on_what_policies_can_ask() -> None:
-    _, _, _, _, rules, _, buttons, tests, proof = read(WRITES)
+    *_, rules, _, buttons, tests, proof = read(WRITES)
     page = run(rules)
     policies = [
         TenantBoundaryPolicy(),

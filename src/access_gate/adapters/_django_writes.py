@@ -26,15 +26,17 @@ from django.http import Http404, HttpRequest
 from ..engine import ErrorMode
 from ..exceptions import AuthorizationDenied
 from ..filtering import _refused_anyway
-from ..types import (
-    _STORED,
-    _WRITE_POLICY,
-    _WRITTEN,
-    AuthorizationRequest,
-    Decision,
-    Resource,
+from ..types import _STORED, AuthorizationRequest, Decision, Resource
+from ..writes import (
+    _alike,
+    _check_free,
+    _decide_written,
+    _not_decided,
+    _NotAudited,
+    _Refused,
+    _stored,
+    _written,
 )
-from ..writes import _check_free, _in_state, _stored, _written
 from .django_orm import ModelSchema, _condition, _resource
 
 if TYPE_CHECKING:
@@ -45,15 +47,6 @@ logger = logging.getLogger("access_gate.adapters.django")
 
 class Denied(AuthorizationDenied, PermissionDenied):
     """A write that was refused, and is undone. Django answers it with a 403."""
-
-
-class Refused(Exception):
-    """Ends the transaction of a write. The denial is audited when that is over,
-    so that a sink that writes to the same database keeps it."""
-
-    def __init__(self, request: AuthorizationRequest, decision: Decision) -> None:
-        super().__init__(decision.reason)
-        self.request, self.decision = request, decision
 
 
 @dataclass(slots=True)
@@ -112,7 +105,7 @@ class Write:
         self._strays: list[tuple[type[models.Model], object, str]] = []
         # Objects whose save changes the row of another one.
         self._overwriting: list[models.Model] = []
-        self._told: list[Refused] = []
+        self._told: list[_Refused] = []
         self.is_open = False
 
     # -- Before anything is stored --------------------------------------------
@@ -135,16 +128,18 @@ class Write:
         try:
             with transaction.atomic(using=self.alias):
                 yield
-        except Refused as refused:
+        except _Refused as refused:
             decision = self._engine._record(refused.request, refused.decision)
             raise Denied(decision) from None
+        except _NotAudited as refused:
+            raise Denied(refused.decision) from None
         finally:
             self.is_open = False
             _WRITES.reset(outside)
             for told in self._told:
                 self._engine._record(told.request, told.decision)
 
-    def name(self, instance: models.Model) -> Refused | None:
+    def name(self, instance: models.Model) -> _Refused | None:
         """Lock an object that the write is about, and decide the write on it as it is stored.
 
         Returns the refusal, if it is one. Without it the write may store the object.
@@ -167,19 +162,19 @@ class Write:
             raise Http404(f"No {self.model.__name__} matches the given query.")
         try:
             resource = self._resource(row)
-        except Refused as refused:
+        except _Refused as refused:
             return refused
         request = _stored(self._asked, resource)
         decision = self._engine._decide_state(request, _STORED)
         if not decision.allowed:
-            return Refused(request, decision)
+            return _Refused(request, decision)
         fields, links = _beside(self._schema, type(row))
         _listen(links)
         self._named[key] = _Named(row, resource, fields, links)
         self.rows.update(_keys(row).items())
         return None
 
-    def tell(self, refused: Refused) -> None:
+    def tell(self, refused: _Refused) -> None:
         """Audit a refusal that the view itself was told of, once the write is over."""
 
         self._told.append(refused)
@@ -189,7 +184,7 @@ class Write:
 
         try:
             request = _stored(self._asked, self._resource(instance))
-        except Refused as refused:
+        except _Refused as refused:
             return self._engine._record(refused.request, refused.decision)
         return self._engine._record(request, self._engine._decide_state(request, _STORED))
 
@@ -281,18 +276,8 @@ class Write:
             row = self._row(own, key)
             if row is not None:
                 requests.append(_written(self._asked, None, self._resource(row)))
-        decided = []
-        for request in requests:
-            decision = self._engine._decide_state(request, _WRITTEN)
-            if not decision.allowed:
-                raise Refused(request, decision)
-            decided.append((request, decision))
-        for request, decision in decided:
-            # Still in the transaction: what cannot be audited is not stored.
-            recorded = self._engine._record(request, decision)
-            if not recorded.allowed:
-                raise Denied(recorded)
-        return bool(decided)
+        _decide_written(self._engine, requests)
+        return bool(requests)
 
     def _changed(self, key: object, named: _Named) -> AuthorizationRequest:
         own = type(named.row)
@@ -304,17 +289,11 @@ class Write:
         }
         return _written(self._asked, named.resource, self._resource(row), changed | named.linked)
 
-    def _undecided(self, own: type[models.Model], key: object, what: str) -> Refused:
+    def _undecided(self, own: type[models.Model], key: object, what: str) -> _Refused:
         logger.error(_UNDECIDED, self._action, what, own.__name__, key, _INSTEAD[what])
         row = None if key is None else self._row(own, key)
         resource = Resource(self._schema.kind) if row is None else self._resource(row)
-        denial = Decision.deny(
-            "The write stored an object that nobody decided.", policy=_WRITE_POLICY
-        )
-        return Refused(
-            replace(self._asked, resource=resource),
-            self._engine._annotate(_in_state(denial, _WRITTEN)),
-        )
+        return _not_decided(self._engine, self._asked, resource)
 
     # -- Rows -----------------------------------------------------------------
 
@@ -361,7 +340,7 @@ class Write:
             request, denial = self._authorizer._not_resolved(
                 self._request, self._action, "resource_resolver", error, self._asked.subject, None
             )
-            raise Refused(request, self._engine._annotate(denial)) from None
+            raise _Refused(request, self._engine._annotate(denial)) from None
 
 
 @contextmanager
@@ -597,18 +576,6 @@ def _is_same(column: Any, stored: models.Model, written: models.Model) -> bool:
         except Exception:  # nosec B112 - what cannot be compared has changed
             continue
     return False
-
-
-def _alike(one: Any, other: Any) -> bool:
-    """Equal, and of one type: to JSON, true is not 1."""
-
-    if type(one) is not type(other):
-        return False
-    if isinstance(one, dict):
-        return one.keys() == other.keys() and all(_alike(one[key], other[key]) for key in one)
-    if isinstance(one, list | tuple):
-        return len(one) == len(other) and all(map(_alike, one, other))
-    return bool(one == other) or bool(one != one and other != other)
 
 
 def _linking(link: Any) -> Any:

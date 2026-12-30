@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import KW_ONLY, dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import partial
 from inspect import isawaitable
 from typing import TYPE_CHECKING, NoReturn, TypeVar
@@ -20,6 +20,7 @@ from starlette.requests import Request
 
 from ..challenge import challenge_response
 from ..engine import AuthorizationEngine, ErrorMode
+from ..exceptions import AuthorizationDenied
 from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
@@ -27,6 +28,7 @@ from ..types import AuthorizationRequest, Decision, Resource, Subject
 
 if TYPE_CHECKING:
     from ..policy_source import ManagedPolicySet
+    from .sqlalchemy import ColumnsSchema, GuardedWrite
 
 _RESOLVER_POLICY = "access_gate.resolver"
 
@@ -43,6 +45,7 @@ ActionAttributesResolverFunction = Callable[
 ]
 Dependency = Callable[[Request], Awaitable[Decision]]
 FilterDependency = Callable[[Request], Awaitable[ResourceFilter]]
+WriteDependency = Callable[[Request], "AsyncIterator[GuardedWrite]"]
 DenialHandler = Callable[[Request, Decision], object | Awaitable[object]]
 _BoundResourceResolver = Callable[[], Resource | None | Awaitable[Resource | None]]
 
@@ -108,6 +111,18 @@ def challenge_denial(request: Request, decision: Decision) -> None:
     )
 
 
+class _Denied(AuthorizationDenied, HTTPException):
+    """A write that was refused, and is undone. Starlette answers it with a plain 403."""
+
+    def __init__(self, decision: Decision) -> None:
+        AuthorizationDenied.__init__(self, decision)
+        HTTPException.__init__(self, status_code=403, detail="Forbidden")
+
+
+def _missing(_: str) -> HTTPException:
+    return HTTPException(status_code=404)
+
+
 async def _resolved(value: Resolved | Awaitable[Resolved]) -> Resolved:
     if isawaitable(value):
         return await value
@@ -118,9 +133,10 @@ async def _resolved(value: Resolved | Awaitable[Resolved]) -> Resolved:
 class FastAPIAuthorizer:
     """Create authorization dependencies from a configured engine and resolvers.
 
-    ``require()`` guards a route, and ``require_filter()`` one that answers
-    with a list: it returns the filter of the rows to show. ``check()`` and
-    ``resource_filter()`` are for the inside of a handler.
+    ``require()`` guards a route, ``require_filter()`` one that answers with a
+    list, which gets the filter of the rows to show, and ``require_write()``
+    one that stores objects of SQLAlchemy, which gets a write to store them in.
+    ``check()`` and ``resource_filter()`` are for the inside of a handler.
 
     ``subject_resolver(request)`` returns the :class:`~access_gate.Subject`
     making the request; return ``Subject("", authenticated=False)`` for an
@@ -249,8 +265,7 @@ class FastAPIAuthorizer:
         usually from ``request.path_params``.
         """
 
-        if not isinstance(action, str) or not action:
-            raise TypeError("require() needs a non-empty action string.")
+        _check_action("require()", action)
         if resource_resolver is not None and not callable(resource_resolver):
             raise TypeError("resource_resolver must be callable or None.")
 
@@ -340,7 +355,80 @@ class FastAPIAuthorizer:
                 await self._refuse(request, rows)
             return rows
 
-        return _guard(dependency, action, filters=True)
+        return _guard(dependency, action, gives="filter")
+
+    def require_write(
+        self,
+        action: str,
+        schema: ColumnsSchema,
+        *,
+        deletes: bool = False,
+        hidden_without: str | None = None,
+    ) -> WriteDependency:
+        """Return a dependency for a route that stores objects of SQLAlchemy: a write.
+
+        ``schema`` is what ``columns_schema()`` returned. The handler has to
+        take the :class:`~access_gate.adapters.sqlalchemy.GuardedWrite` and to
+        store in a block of it::
+
+            Update = Annotated[
+                GuardedWrite, Depends(authorizer.require_write("document:update", DOCUMENTS))
+            ]
+
+            @app.patch("/documents/{document_id}")
+            async def update(document_id: int, body: Changes, write: Update, session: Session):
+                async with write(session, Document, document_id) as document:
+                    document.title = body.title
+                await session.commit()
+
+        The action is decided on the object as it is stored, and on what the
+        block makes of it. A denial undoes the block, and is answered as in
+        :meth:`require`. An object that does not exist is a 404, and so is one
+        for which the subject does not have the action ``hidden_without``.
+        ``deletes=True`` is for a route that deletes the object.
+
+        Someone whom the policies refuse whatever is stored is refused before
+        the handler runs. In a route's ``dependencies=[...]`` nothing would take
+        the write, and nothing else would be decided. In plain Starlette, turn
+        the dependency into a context manager with
+        ``contextlib.asynccontextmanager()``.
+        """
+
+        from ._sqlalchemy_writes import Framework, guarded_write, tables_of
+
+        _check_action("require_write()", action)
+        if hidden_without is not None:
+            _check_action("hidden_without of require_write()", hidden_without)
+        tables_of(schema)
+
+        async def dependency(request: Request) -> AsyncIterator[GuardedWrite]:
+            asked = await self._inputs(request, action, None)
+            if isinstance(asked, Decision):
+                await self._refuse(request, asked)
+            seeing = await self._seeing(request, hidden_without, asked)
+            if isinstance(seeing, Decision):
+                await self._refuse(request, seeing)
+            framework = Framework(_Denied, _missing)
+            if self.resolver_error_mode is ErrorMode.DENY:
+                failed = partial(self._not_resolved, request, action, "resource_resolver")
+                framework.failed = partial(failed, subject=asked.subject, resource=None)
+            if self.engine_in_thread:
+                framework.run = self._run_engine
+            begin = partial(
+                guarded_write,
+                self.engine,
+                asked,
+                schema,
+                framework,
+                deletes=deletes,
+                hidden=seeing,
+            )
+            try:
+                yield await self._run_engine(begin)
+            except _Denied as refused:
+                await self._refuse(request, refused.decision)
+
+        return _guard(dependency, action, gives="write")
 
     async def _refuse(self, request: Request, decision: Decision) -> NoReturn:
         if self.denial_handler is not None:
@@ -402,6 +490,30 @@ class FastAPIAuthorizer:
                 partial(self._unresolved, request, action, stage, error, subject, resource)
             )
 
+    async def _seeing(
+        self, request: Request, action: str | None, asked: AuthorizationRequest
+    ) -> AuthorizationRequest | Decision | None:
+        """What to ask to know whether a denied object has to look like none."""
+
+        if action is None:
+            return None
+        try:
+            action_attributes: Mapping[str, object] = {}
+            if self.action_attributes_resolver is not None:
+                action_attributes = await _resolved(
+                    self.action_attributes_resolver(request, action)
+                )
+            return replace(asked, action=action, action_attributes=action_attributes)
+        except HTTPException:
+            raise
+        except Exception as error:
+            if self.resolver_error_mode is ErrorMode.RAISE:
+                raise
+            stage = "action_attributes_resolver"
+            return await self._run_engine(
+                partial(self._unresolved, request, action, stage, error, asked.subject, None)
+            )
+
     async def _run_engine(self, call: Callable[[], Resolved]) -> Resolved:
         # Policies and audit sinks are synchronous and may block.
         if self.engine_in_thread:
@@ -417,6 +529,19 @@ class FastAPIAuthorizer:
         subject: object,
         resource: object,
     ) -> Decision:
+        return self.engine.record_denial(
+            *self._not_resolved(request, action, stage, error, subject, resource)
+        )
+
+    @staticmethod
+    def _not_resolved(
+        request: Request,
+        action: str,
+        stage: str,
+        error: Exception,
+        subject: object,
+        resource: object,
+    ) -> tuple[AuthorizationRequest, Decision]:
         # Audit what is known: inputs resolved before the failure are kept, an
         # unresolved subject is anonymous, and the context is method and path.
         fallback = AuthorizationRequest(
@@ -428,11 +553,13 @@ class FastAPIAuthorizer:
                 "path": str(request.scope.get("path") or ""),
             },
         )
-        return self.engine.record_denial(
-            fallback,
-            Decision.deny(
-                "The authorization inputs could not be resolved.",
-                policy=_RESOLVER_POLICY,
-                metadata={"resolver": stage, "error_type": type(error).__name__},
-            ),
+        return fallback, Decision.deny(
+            "The authorization inputs could not be resolved.",
+            policy=_RESOLVER_POLICY,
+            metadata={"resolver": stage, "error_type": type(error).__name__},
         )
+
+
+def _check_action(where: str, action: object) -> None:
+    if not isinstance(action, str) or not action:
+        raise TypeError(f"{where} needs a non-empty action string.")

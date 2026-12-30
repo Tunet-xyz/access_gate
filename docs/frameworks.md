@@ -440,8 +440,10 @@ the resource as it is. These decide what the view makes of it as well:
 | --- | --- |
 | Django | `with authorizer.writing(request, "document.update", DOCUMENTS, document):` around what stores it |
 | Django REST Framework | `write_action("document.update")` in `access_gate_actions` |
-| FastAPI, Starlette | `await authorizer.check_write(request, "document.update", before=..., after=...)` |
-| Flask | `authorizer.check_write("document.update", before=..., after=...)` |
+| FastAPI with SQLAlchemy | `authorizer.require_write("document.update", DOCUMENTS)`, a dependency that gives the handler a `write`, and `async with write(session, Document, key) as document:` around what stores it |
+| Flask with SQLAlchemy | `@authorizer.require_write("document.update", DOCUMENTS)`, and `with write(session, Document, key) as document:` in the view |
+| FastAPI, Starlette, with another store | `await authorizer.check_write(request, "document.update", before=..., after=...)` |
+| Flask, with another store | `authorizer.check_write("document.update", before=..., after=...)` |
 
 [Deciding what a write stores](writes.md) shows each of them, and what a policy
 can ask about a change.

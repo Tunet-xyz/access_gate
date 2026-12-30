@@ -127,6 +127,7 @@ from working code:
 | `drf_permission` | `AccessGatePermission` on a ViewSet, with object-level actions |
 | `drf_filtered_list` | `filtered_action()` on a ViewSet: the rows that the policies allow, a 404 for an object that a caller may not know of, and `write_action()` for changes |
 | `guard_writes` | `DjangoAuthorizer.writing()` around a save: the object is decided as it is stored and as the request makes it, and `engine.authorize_write()` tests the policies |
+| `guard_writes_sqlalchemy` | `require_write()` in FastAPI and Flask, and `GuardedWrite` without a request: SQLAlchemy objects decided as they are stored and as the block makes them |
 | `fastapi_authorizer` | `FastAPIAuthorizer.require()` as a dependency, with a resource resolver |
 | `fastapi_filtered_list` | `FastAPIAuthorizer.require_filter()` with SQLAlchemy: a list as one audited decision, and a test that no route leaves its filter unused |
 | `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |

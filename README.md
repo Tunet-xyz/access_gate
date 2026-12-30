@@ -60,8 +60,8 @@ New after 1.2:
   too.
 - **Writes decided on what they store:** whoever may change a document cannot
   move it to another tenant or give it to someone else by naming that in the
-  request. The write is undone unless the policies allow what it makes of the
-  document, too.
+  request. With Django and with SQLAlchemy the write is undone unless the
+  policies allow what it makes of the document, too.
 - **Signed policies, reloaded while running:** `ManagedPolicySet` takes a new
   release only when its signature, sequence, dates and your own rules hold.
 - **Wherever a decision is needed:** Django, Django REST Framework, FastAPI,
@@ -503,7 +503,8 @@ without policy evaluation through the same audit path.
 
 - [Django REST Framework, FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md):
   a permission class, a dependency and a decorator that refuse a request unless
-  a policy allows it, and give a list view the rows that the policies allow.
+  a policy allows it, give a list view the rows that the policies allow, and
+  undo a write that they do not allow.
 - [The `accessgate` command](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md): validate, lint, test,
   explain, fingerprint, sign and verify policy files in a terminal or in CI,
   and JSON Schemas that give editors completion and checking for policy files.

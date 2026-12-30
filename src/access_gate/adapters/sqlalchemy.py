@@ -16,6 +16,15 @@ rows of a ``select()`` that the resulting filter matches::
 
     rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
     statement = filter_select(select(Document), rows)
+
+``object_resource()`` makes the resource of one object with the same schema, and
+a ``GuardedWrite`` decides what a session stores, on the rows as they are before
+and after it::
+
+    write = GuardedWrite(engine, subject, "document:update", DOCUMENTS)
+    with write(session, Document, document_id) as document:
+        document.title = title
+    session.commit()
 """
 
 from __future__ import annotations
@@ -27,7 +36,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from types import MappingProxyType
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy import ColumnElement, Select, TypeDecorator, and_, false, not_, or_, true
@@ -53,12 +62,18 @@ from ..filtering import (
 )
 from ..types import Resource, _plain_text
 
+if TYPE_CHECKING:
+    from ._sqlalchemy_objects import object_resource
+    from ._sqlalchemy_writes import GuardedWrite
+
 __all__ = [
     "IDENTIFIER",
     "ColumnsSchema",
+    "GuardedWrite",
     "RelatedValues",
     "columns_schema",
     "filter_select",
+    "object_resource",
     "related",
     "where_clause",
 ]
@@ -151,10 +166,13 @@ class ColumnsSchema(ResourceSchema):
 
     columns: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _prepared: Mapping[str, _Prepared] = field(init=False, repr=False, compare=False)
+    # What object_resource() and GuardedWrite have found out for it, by mapped class.
+    _cache: dict[Any, Any] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         ResourceSchema.__post_init__(self)
         object.__setattr__(self, "_prepared", _prepare(self.columns))
+        object.__setattr__(self, "_cache", {})
 
     def resource(self, stored: Mapping[str, object], identifier: object = None) -> Resource:
         """The resource that a row with these stored values is to the policies.
@@ -219,6 +237,9 @@ class RelatedValues:
     parent: frozenset[Any]
     guard: ColumnElement[bool]
     exists: Callable[[ColumnElement[bool]], ColumnElement[bool]]
+    # What it was given: the relationship, or the class or table, and what counts.
+    rows: Any
+    conditions: tuple[Any, ...]
 
 
 def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
@@ -304,6 +325,8 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
         # has to name the table.
         guard=and_(*(key.is_not(None) for key in keys)),
         exists=exists,
+        rows=rows,
+        conditions=conditions,
     )
 
 
@@ -903,3 +926,19 @@ def filter_select(
                 f"{missing!r}, which has the column of {name!r}, is not a table of the statement."
             )
     return statement if rows.is_always else statement.where(clause)
+
+
+if not TYPE_CHECKING:
+    # Type checkers see the names above, and that there are no others.
+
+    def __getattr__(name: str) -> Any:
+        """Import what decides writes when it is asked for: it listens to every session."""
+
+        if name == "GuardedWrite":
+            from ._sqlalchemy_writes import GuardedWrite as found
+        elif name == "object_resource":
+            from ._sqlalchemy_objects import object_resource as found
+        else:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        globals()[name] = found
+        return found

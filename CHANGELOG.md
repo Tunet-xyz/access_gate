@@ -32,6 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `write_action("document:update")` in the `access_gate_actions` of a Django
     REST Framework view does that with its handler. Neither the handler nor the
     serializer changes.
+  - `require_write(action, schema)` of the FastAPI and Flask authorizers gives a
+    handler the write of its request, and
+    `with write(session, Document, key) as document:` is such a block for a
+    `Session` or an `AsyncSession` of SQLAlchemy, SQLModel's classes included.
+    Without a framework, `GuardedWrite` of `access_gate.adapters.sqlalchemy`
+    makes the write. `hidden_without="document:read"` answers for an object that
+    the caller may not read as for one that is not there. In a block, bulk
+    statements and SQL texts that write to the table raise `RuntimeError`, and
+    so does what would end the transaction before the decision, such as a
+    `COMMIT` that is sent as text or, on MySQL, a `CREATE TABLE`.
   - `check_write()` of the Django, FastAPI and Flask authorizers, and
     `acheck_write()` for asynchronous Django views, decide the two states that
     they are given.
@@ -331,7 +341,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can be a column, a value of a related row (`"project__tenant_id"`), or a list:
   the values of many related rows (`"shared_with"`, `"groups__name"`), of those
   alone that a condition selects, or a PostgreSQL array. `model_resource()`
-  reads the resource of one Django object. `filter_select()` refuses a statement
+  reads the resource of one Django object, and `object_resource()` that of one
+  SQLAlchemy object. `filter_select()` refuses a statement
   that the filter's columns say nothing about, such as one of an alias.
   `columns_schema()` takes the classes of SQLModel as well, enumerations of
   texts, which policies compare by the value of the member whatever the column
