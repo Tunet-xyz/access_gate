@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from access_gate import (
     Subject,
     SubjectAttribute,
     TenantBoundaryPolicy,
+    filtering,
 )
 from access_gate.abac import AttributeRef, AttributeSource
 from access_gate.filtering import (
@@ -975,3 +977,56 @@ def test_a_tenant_that_is_a_string_subclass_is_its_text() -> None:
 
     assert rows.describe() == "tenant_id eq ?"
     assert isinstance(rows.predicate, FieldTest) and type(rows.predicate.value) is str
+
+
+ABOVE_THREE = ResourceAttribute("level").greater_than(3)
+
+
+@pytest.mark.parametrize(
+    ("rule", "wrong", "condition"),
+    [
+        (
+            "_order_rows",
+            lambda right: lambda operator, known: right(operator.removesuffix("e"), known),
+            ResourceAttribute("level").greater_than_or_equal(3),
+        ),
+        (
+            "_listed_rows",
+            lambda right: lambda column_type, values, most: right(column_type, [*values][1:], most),
+            ResourceAttribute("status").is_in(["archived", "draft"]),
+        ),
+        (
+            "_targets",
+            lambda right: lambda column_type, values, most: right(column_type, [*values][1:], most),
+            ResourceAttribute("readers").intersects(["ada", "bob"]),
+        ),
+        # A null is neither above nor below: the policy says what comes of it.
+        (
+            "_Tri",
+            lambda right: lambda match, no_match, either: right(match, no_match, ALWAYS),
+            ABOVE_THREE,
+        ),
+        (
+            "_Tri",
+            lambda right: lambda match, no_match, either: right(match, ALWAYS, either),
+            ABOVE_THREE,
+        ),
+    ],
+)
+def test_a_filter_that_disagrees_with_the_engine_is_never_given(
+    monkeypatch: pytest.MonkeyPatch,
+    rule: str,
+    wrong: Callable[[Any], Any],
+    condition: Comparison,
+) -> None:
+    """The filter states the operators' rules once more, and is held against them each time."""
+
+    readers = ResourceField("readers", FieldType.STRING, nullable=False, many=True)
+    schema = replace(SCHEMA, attributes={**SCHEMA.attributes, "readers": readers})
+    engine = AuthorizationEngine([AttributePolicy(condition, actions={READ}, name="rule")])
+    assert isinstance(engine.resource_filter(ALICE, READ, schema).predicate, FieldTest)
+
+    monkeypatch.setattr(filtering, rule, wrong(getattr(filtering, rule)))
+
+    with pytest.raises(FilterNotSupported, match="This is a defect in AccessGate"):
+        engine.resource_filter(ALICE, READ, schema)

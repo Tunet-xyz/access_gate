@@ -454,6 +454,52 @@ def test_a_single_value_in_place_of_a_list_hides_the_document(
         assert find("labels", "within", ()) == {5} | without
 
 
+@pytest.mark.parametrize(
+    ("name", "real"),
+    [
+        (name, real)
+        for name in KINDS
+        for real in (False, True)
+        if (name in ADDRESSES if real else name not in {"opensearch", "qdrant_indexed"})
+    ],
+)
+def test_a_list_that_can_be_missing(name: str, real: bool) -> None:
+    """Where an empty list and none are the same, only what is so of both is asked."""
+
+    kind = KINDS[name]
+    schema = ResourceSchema("document", {"labels": replace(LABELS, nullable=True)})
+    documents: list[Document] = [{}, *({"labels": list(some)} for some in ("a", "bc", "ac", "c"))]
+    if kind.missing:
+        documents += [{"labels": []}, {"labels": None}]
+    resources = [resource_of(schema, document) for document in documents]
+    engine = SERVERS[name](ADDRESSES[name]) if real else Model(kind.translate, kind.holds)
+    engine.fill(schema, documents)
+
+    asked = set()
+    for operator in ("overlaps", "disjoint", "within", "beyond", "any", "none"):
+        for matches_null in (False, True):
+            if operator in {"any", "none"} and matches_null is (operator == "any"):
+                continue
+            value = None if operator in {"any", "none"} else ("a", "b")
+            test = FieldTest("labels", schema.attributes["labels"], operator, value, matches_null)
+            rows = ResourceFilter(schema, "read", test)
+            try:
+                found = engine.find(rows)
+            except FilterNotSupported:
+                continue
+            expected = {number for number, one in enumerate(resources) if rows.matches(one)}
+            assert found == expected, (operator, matches_null)
+            asked.add((operator, matches_null))
+    of_both = {("overlaps", False), ("beyond", False), ("disjoint", True), ("within", True)}
+    of_one = {("overlaps", True), ("beyond", True), ("disjoint", False), ("within", False)}
+    assert asked == {
+        (operator, matches_null)
+        for operator, matches_null in of_both | of_one | {("any", False), ("none", True)}
+        if kind.what_else or operator not in {"within", "beyond"}
+        if kind.empty_lists or (operator, matches_null) in of_both
+    }
+
+
 # -- the filters themselves ---------------------------------------------------
 
 CHUNKS = ResourceSchema(
