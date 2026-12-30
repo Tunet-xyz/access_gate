@@ -142,7 +142,9 @@ Every decision's context holds `method` and, when the request has a token,
 `scopes`. The user is the subject and
 the agent is context, so a policy can allow a user something through one agent
 and not another. `context_resolver(context, token)` returns the context to
-use: add facts your policies need there.
+use: add facts your policies need there. It is asked once the subject is
+known, and not for a request without one. `token` is `None` in it only if your
+`subject_resolver` accepts a request without a token.
 
 ## The object a call touches
 

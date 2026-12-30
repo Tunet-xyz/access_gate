@@ -522,6 +522,28 @@ def test_the_context_resolver_adds_facts_and_a_broken_one_refuses(
         assert broken.refused(lambda c: c.list_tools()).error.code == UNAVAILABLE
 
 
+def test_the_context_is_asked_for_only_when_somebody_asks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def assigned(context: Mapping[str, object], access_token: Any) -> Mapping[str, object]:
+        return {**context, "assigned": access_token.claims.get("customers", ())}
+
+    world = World(context_resolver=assigned)
+    world.token = None
+
+    error = world.refused(lambda client: client.call_tool("get_customer", {"id": "42"}))
+
+    assert (error.error.code, error.error.message) == (DENIED, "Access denied.")
+    assert [decision.reason for _, decision in world.audit] == ["The caller was not accepted."]
+    assert not caplog.records
+
+    # A resolver that takes such a request answers for it, and so does the context.
+    world = World(context_resolver=assigned, subject_resolver=lambda _: Subject("local-user"))
+    world.token = None
+    error = world.refused(lambda client: client.call_tool("get_customer", {"id": "42"}))
+    assert error.error.code == UNAVAILABLE
+
+
 @pytest.mark.parametrize(
     ("options", "claims", "expected"),
     [

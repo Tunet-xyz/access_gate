@@ -226,11 +226,12 @@ class AccessGateMiddleware(Middleware):
 
     The context of every decision holds ``method`` and, when the request has
     a token, ``agent`` (the token's client) and ``scopes``;
-    ``context_resolver(context, token)`` can add to it or replace it. A denial
-    is the JSON-RPC error ``DENIED`` with the
-    message "Access denied." and nothing else, unless ``denial_data`` returns
-    a mapping for the error's ``data`` (see :func:`challenge_data`). A failure
-    to decide is ``UNAVAILABLE``, and the request is refused.
+    ``context_resolver(context, token)`` can add to it or replace it; it is not
+    asked for a request without a subject. A denial is the JSON-RPC error
+    ``DENIED`` with the message "Access denied." and nothing else, unless
+    ``denial_data`` returns a mapping for the error's ``data`` (see
+    :func:`challenge_data`). A failure to decide is ``UNAVAILABLE``, and the
+    request is refused.
     """
 
     def __init__(
@@ -423,7 +424,9 @@ class AccessGateMiddleware(Middleware):
                 subject = await subject
             if subject is not None and not isinstance(subject, Subject):
                 raise TypeError("subject_resolver must return a Subject or None.")
-            decision_context = self._decision_context(token, method)
+            # A context resolver reads the token, which can be missing where
+            # nobody is asking. That is a denial, not a failure.
+            decision_context = {} if subject is None else self._decision_context(token, method)
         except Exception as error:
             _log("AccessGate could not identify the caller of an MCP request", error)
             if audit:
