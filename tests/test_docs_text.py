@@ -92,6 +92,9 @@ def test_what_the_text_calls_by_name_is_there() -> None:
 
 
 def is_importable(name: str) -> bool:
+    # A module of ours may need what is not installed, as FastMCP is not for Python 3.10.
+    if (ROOT / "src" / Path(*name.split("."))).with_suffix(".py").is_file():
+        return True
     try:
         pkgutil.resolve_name(name)
     except (AttributeError, ImportError, ValueError):

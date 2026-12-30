@@ -33,13 +33,17 @@ from fastmcp.server.middleware import Middleware, MiddlewareContext
 from ..challenge import challenge_response
 from ..types import AuthorizationRequest, Decision, Resource, Subject, _freeze_value
 
-_requested_version: Callable[[Any], Any] | None
 try:
-    # The reader FastMCP itself uses to choose the version it runs. Using the
-    # same one is what keeps the version decided and the version run the same.
-    from fastmcp.server.middleware.authorization import _requested_version
-except ImportError:  # pragma: no cover - a FastMCP without it: pinned versions are refused
-    _requested_version = None
+    from fastmcp.server.middleware import authorization as _authorization
+except ImportError:  # pragma: no cover - a FastMCP without it
+    _authorization = None  # type: ignore[assignment]
+
+# The reader FastMCP itself uses to choose the version it runs. Using the same
+# one is what keeps the version decided and the version run the same. With a
+# FastMCP that has none, pinned versions are refused.
+_requested_version: Callable[[Any], Any] | None = getattr(
+    _authorization, "_requested_version", None
+)
 
 __all__ = [
     "DENIED",
