@@ -149,7 +149,7 @@ these findings possible:
 The findings about a whole policy follow from these, as in the example: a
 condition that asks for something no request has can never match, and the
 policy does nothing. The policies written in Python that come with AccessGate
-are read too, such as the role in a `RolePolicy` and the attributes in an
+are read too, such as the roles in a `RoleActionsPolicy` and the attributes in an
 `OwnerPolicy` or a `TenantBoundaryPolicy`.
 
 That an attribute is required changes nothing for the linter, because a policy

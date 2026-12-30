@@ -190,7 +190,7 @@ looks into it with a subquery, so a document that matches twice is listed once.
 | `AttributePolicy` | Translated, with its allow or deny effect and its `on_no_match` and `on_indeterminate` settings |
 | `OwnerPolicy` | The owner column equals the subject's identifier; nothing for a subject who is not authenticated |
 | `TenantBoundaryPolicy` | The tenant column equals the subject's tenant; nothing when the subject has none |
-| `RolePolicy`, `AuthenticatedPolicy`, `SessionAssurancePolicy` | Evaluated once: they do not read the resource, so the answer holds for every row |
+| `RolePolicy`, `RoleActionsPolicy`, `AuthenticatedPolicy`, `SessionAssurancePolicy` | Evaluated once: they do not read the resource, so the answer holds for every row |
 | `RequestSchemaPolicy` | The rows whose columns hold what the [request schema](request-schema.md) declares for this kind: a listed value, no null unless `null` is a declared type. Every attribute it declares for the kind needs a column, or a place in `absent` if it is optional |
 | Any other policy | `FilterNotSupported`, unless you name it in `resource_independent` |
 

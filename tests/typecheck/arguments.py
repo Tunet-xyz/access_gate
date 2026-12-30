@@ -6,7 +6,8 @@ type checker finds.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from enum import Enum
 
 from sqlalchemy import select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
@@ -28,6 +29,9 @@ from access_gate import (
     ResourceField,
     ResourceFilter,
     ResourceSchema,
+    RoleActionsPolicy,
+    RoleHierarchy,
+    RolePolicy,
     Subject,
     SubjectAttribute,
 )
@@ -49,6 +53,31 @@ kept: frozenset[str] = subjects[1].roles
 Subject("u", roles="admin")  # type: ignore[arg-type]
 Subject("u", roles={1})  # type: ignore[arg-type]
 Subject(1)  # type: ignore[arg-type]
+
+
+class Role(str, Enum):
+    READER = "reader"
+    EDITOR = "editor"
+
+
+class Action(str, Enum):
+    READ = "report.read"
+
+
+granted = {Role.READER: {Action.READ}}
+listed = {"reader": ["report.read"]}
+above = {Role.EDITOR: [Role.READER]}
+maps = [
+    RoleActionsPolicy(granted, hierarchy=RoleHierarchy(above)),
+    RoleActionsPolicy(listed, hierarchy=RoleHierarchy({"editor": {"reader"}})),
+    RoleActionsPolicy({"reader": ("report.read",), "guest": frozenset()}),
+]
+read_back: Mapping[str, frozenset[str]] = maps[0].grants
+RolePolicy({Role.READER}, actions=[Action.READ])
+RoleActionsPolicy([("reader", {"report.read"})])  # type: ignore[arg-type]
+RoleActionsPolicy({"reader": {1}})  # type: ignore[arg-type]
+RoleActionsPolicy({1: {"report.read"}})  # type: ignore[type-var]
+RoleHierarchy({"editor": 1})  # type: ignore[dict-item]
 
 columns = {"status": ResourceField("status", FieldType.STRING)}
 schemas = [

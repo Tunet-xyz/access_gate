@@ -23,6 +23,7 @@ from .policies import (
     FunctionPolicy,
     MissEffect,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
@@ -34,6 +35,7 @@ from .types import (
     _freeze_value,
     _FrozenMapping,
     _plain_text,
+    _warn_of_flags,
 )
 
 POLICY_SCHEMA_VERSION = "access_gate.policy.v1"
@@ -1327,8 +1329,10 @@ class AttributePolicy:
             raise TypeError("include_policy_document_in_metadata must be a boolean.")
         if isinstance(actions, str):
             raise TypeError("actions must be a collection of names, not a string.")
-        normalized_actions = None if actions is None else frozenset(actions)
-        if normalized_actions is not None:
+        normalized_actions = None
+        if actions is not None:
+            _warn_of_flags(actions, "actions", stacklevel=3)
+            normalized_actions = frozenset(actions)
             if not normalized_actions:
                 raise ValueError("actions must contain at least one action when provided.")
             if len(normalized_actions) > MAX_POLICY_CONDITION_NODES:
@@ -1454,6 +1458,7 @@ _POLICIES: Final = (
     AuthenticatedPolicy,
     FunctionPolicy,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,

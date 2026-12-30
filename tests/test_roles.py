@@ -129,7 +129,9 @@ def test_the_hierarchy_must_be_a_mapping(inherits: Any) -> None:
         RoleHierarchy(inherits)
 
 
-@pytest.mark.parametrize("parents", ["editor", b"editor", 7, None, iter(["editor"])])
+@pytest.mark.parametrize(
+    "parents", ["editor", b"editor", 7, None, iter(["editor"]), {"editor": False}]
+)
 def test_inherited_roles_must_be_a_collection_and_not_a_string(parents: Any) -> None:
     with pytest.raises(TypeError, match="collection of role names, not a string"):
         RoleHierarchy({"admin": parents})

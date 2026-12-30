@@ -55,6 +55,7 @@ from .policies import (
     AuthenticatedPolicy,
     MissEffect,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
@@ -1221,7 +1222,12 @@ _ALLOWS: Final = _PolicyPart(ALWAYS, ALWAYS, final=True)
 _IGNORED: Final = _PolicyPart(NEVER, ALWAYS, final=True)
 # Nothing can be said of it without a resource.
 _UNKNOWN: Final = _PolicyPart(_either_way(None, _NO_COLUMN), _either_way(None, _NO_COLUMN), True)
-_RESOURCE_INDEPENDENT: Final = (RolePolicy, AuthenticatedPolicy, SessionAssurancePolicy)
+_RESOURCE_INDEPENDENT: Final = (
+    RolePolicy,
+    RoleActionsPolicy,
+    AuthenticatedPolicy,
+    SessionAssurancePolicy,
+)
 
 
 def _attribute_policy(
@@ -1518,9 +1524,9 @@ def resource_filter(
     sink.
 
     Supported: the default deny-overrides strategy; ``AttributePolicy`` with
-    built-in operators; ``RolePolicy``, ``AuthenticatedPolicy``,
-    ``SessionAssurancePolicy``, ``OwnerPolicy``, ``TenantBoundaryPolicy`` and
-    ``RequestSchemaPolicy``.
+    built-in operators; ``RolePolicy``, ``RoleActionsPolicy``,
+    ``AuthenticatedPolicy``, ``SessionAssurancePolicy``, ``OwnerPolicy``,
+    ``TenantBoundaryPolicy`` and ``RequestSchemaPolicy``.
     Any other policy raises :class:`FilterNotSupported`, unless its name is in
     ``resource_independent``: your statement that the policy never reads the
     resource, so one evaluation speaks for every row. If that statement is

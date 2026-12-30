@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from types import MappingProxyType
-from typing import final
+from typing import TypeVar, final
 
 from .types import _plain_text
 
+# Of text, or of the members of a text enum: the keys of a mapping have one type.
+_Role = TypeVar("_Role", bound=str)
 MAX_HIERARCHY_ROLES = 1_024
 MAX_HIERARCHY_EDGES = 16_384
 MAX_ROLE_NAME_LENGTH = 512
@@ -56,7 +58,7 @@ class RoleHierarchy:
     _roles: frozenset[str]
     _hash: int
 
-    def __init__(self, inherits: Mapping[str, Collection[str]]) -> None:
+    def __init__(self, inherits: Mapping[_Role, Collection[str]]) -> None:
         if not isinstance(inherits, Mapping):
             raise TypeError("inherits must map each role to the roles it inherits.")
         if len(inherits) > MAX_HIERARCHY_ROLES:
@@ -65,8 +67,10 @@ class RoleHierarchy:
         edges = 0
         for role, parents in inherits.items():
             name = _role_name(role)
-            if isinstance(parents, str | bytes) or not isinstance(parents, Collection):
-                raise TypeError("Each role must map to a collection of role names, not a string.")
+            if isinstance(parents, str | bytes | Mapping) or not isinstance(parents, Collection):
+                raise TypeError(
+                    "Each role must map to a collection of role names, not a string or a mapping."
+                )
             edges += len(parents)
             if edges > MAX_HIERARCHY_EDGES:
                 raise ValueError("The role hierarchy exceeds the maximum number of edges.")
@@ -138,7 +142,7 @@ class RoleHierarchy:
             if len(names) != len(parents):
                 raise ValueError("A role must not list an inherited role twice.")
             inherits[role] = names
-        return cls(inherits)
+        return RoleHierarchy(inherits)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RoleHierarchy):

@@ -248,8 +248,8 @@ What the analysis is, so that its silence is not over-read:
   operator, a custom condition and any other kind of policy (`RolePolicy`,
   `FunctionPolicy`, your own) are never called and are taken to be able to do
   anything. They cause no finding, and they can hide one. With a request
-  schema, the names that `RolePolicy`, `OwnerPolicy`, `TenantBoundaryPolicy`
-  and `SessionAssurancePolicy` read are checked too.
+  schema, the names that `RolePolicy`, `RoleActionsPolicy`, `OwnerPolicy`,
+  `TenantBoundaryPolicy` and `SessionAssurancePolicy` read are checked too.
 - Findings that compare policies (`grant-shadowed-by-deny`,
   `action-never-allowed`) assume the default deny-overrides strategy and that
   you passed the engine's whole list.

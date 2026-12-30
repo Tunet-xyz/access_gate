@@ -36,6 +36,7 @@
       "AuthorizationRequest",
       "Decision",
       "RolePolicy",
+      "RoleActionsPolicy",
       "OwnerPolicy",
       "TenantBoundaryPolicy",
       "AuthenticatedPolicy",
@@ -218,7 +219,9 @@
       "mimeType": "application/json",
       "data": {
         "rbac": [
+          "RoleActionsPolicy",
           "RolePolicy",
+          "RoleHierarchy",
           "AuthenticatedPolicy"
         ],
         "abac": [
@@ -393,7 +396,7 @@
         },
         {
           "id": "inherit_roles",
-          "goal": "Let a role include other roles with RoleHierarchy and RolePolicy(hierarchy=...); inheritance applies in that policy only (recipe role_inheritance).",
+          "goal": "Let a role include other roles with RoleHierarchy and the hierarchy=... of RolePolicy or RoleActionsPolicy; inheritance applies in that policy only (recipe role_inheritance).",
           "approval": "user reviews the hierarchy like a policy: every role that inherits another is granted what the other is"
         },
         {
@@ -465,6 +468,11 @@
           "id": "guard_writes",
           "goal": "Decide what a request stores, and not only the object as it was. A rule that is decided on the object before a PATCH does not see that the request sets tenant_id or owner_id, and one for a POST that is decided without the new object does not see where it goes (OWASP API3:2023, formerly mass assignment). In Django put the save into 'with authorizer.writing(request, action, schema, instance)', without an instance for a new object. In Django REST Framework use write_action() in place of object_action() for update, partial_update and create, and write_action(action, deletes=True) for destroy. A block deletes the object that it names only with deletes=True. In FastAPI and Flask with SQLAlchemy or SQLModel give the route require_write(action, schema) and put the change into 'with write(session, Document, key) as document', without a key for a new object; outside of a request make a GuardedWrite (recipe guard_writes_sqlalchemy). With another store read the object, ask check_write(action, before=..., after=..., changed=...), and store only what it allows and only over the version that was read (recipe guard_writes; docs/writes.md).",
           "approval": "user reviews which attributes the schema names, because what it leaves out is only seen as a name in 'changed', and whether a rule may ask what a write changes (changed) and what was stored (previous). In a block, a statement that writes to the table and does not say by keys which objects it changes raises RuntimeError before it is sent: an update() of many, bulk_create(), SQL of the application. Do not add allow_bulk=True to make that error go away: ask, because nobody then decides what the statement does to other objects. Packages that move other rows in the table need it (django-mptt, django-treebeard, django-ordered-model). What ends the transaction always raises, such as a COMMIT sent as text or a CREATE TABLE on MySQL. What triggers, cascades and procedures of the database do to other rows is not seen. A DeleteView of Django also deletes for a request with the method DELETE, and not in form_valid(): leave that method out of its http_method_names. Limit the fields of the form or serializer as well"
+        },
+        {
+          "id": "map_roles_to_actions",
+          "goal": "Turn a table of roles and permissions into RoleActionsPolicy({role: {action, ...}}) (recipe role_actions; docs/roles.md). Never pass such a map to RolePolicy, which reads only the names of the roles and allows each of them every action. To replace one RolePolicy per action, prove with access_gate.proofs.compare_exactly() that no decision changes.",
+          "approval": "user reviews what each role may do, and which role may do everything"
         }
       ]
     },
@@ -601,8 +609,13 @@
             "requires": "AccessGate 1.3 or later",
             "code": "# The same three commands in a shell:\n#   accessgate validate policies.json\n#   accessgate test --policies policies.json --cases cases.json --require-exercised --coverage\n#   accessgate fingerprint policies.json\n# --coverage lists the conditions no case made true, or no case made false;\n# --min-coverage PERCENT also fails the build below that percentage.\nimport json\nimport tempfile\nfrom pathlib import Path\n\nfrom access_gate.cli import main\n\nPOLICIES = [\n    {\n        \"schema_version\": \"access_gate.policy.v1\",\n        \"type\": \"attribute_policy\",\n        \"name\": \"finance_reads_reports\",\n        \"actions\": [\"report.read\"],\n        \"match_effect\": \"allow\",\n        \"on_no_match\": \"deny\",\n        \"on_indeterminate\": \"deny\",\n        \"condition\": {\n            \"type\": \"comparison\",\n            \"operator\": \"eq\",\n            \"left\": {\"source\": \"subject\", \"path\": \"attributes.department\"},\n            \"right\": {\"value\": \"finance\"},\n        },\n    }\n]\nCASES = {\n    \"cases\": [\n        {\n            \"name\": \"finance reads\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"allow\",\n            \"policy\": \"finance_reads_reports\",\n        },\n        {\n            \"name\": \"sales does not\",\n            \"subject\": {\"identifier\": \"user-2\", \"attributes\": {\"department\": \"sales\"}},\n            \"action\": \"report.read\",\n            \"expect\": \"deny\",\n        },\n        {\n            \"name\": \"an action no policy names is denied\",\n            \"subject\": {\"identifier\": \"user-1\", \"attributes\": {\"department\": \"finance\"}},\n            \"action\": \"report.delete\",\n            \"expect\": \"deny\",\n        },\n    ]\n}\n\nwith tempfile.TemporaryDirectory() as folder:\n    policies = Path(folder, \"policies.json\")\n    cases = Path(folder, \"cases.json\")\n    policies.write_text(json.dumps(POLICIES))\n    cases.write_text(json.dumps(CASES))\n\n    # Exit status: 0 passed, 1 a policy or case failed, 2 the input could not be read.\n    assert main([\"validate\", str(policies)]) == 0\n    assert main(\n        [\n            \"test\", \"--policies\", str(policies), \"--cases\", str(cases),\n            \"--require-exercised\", \"--coverage\",\n        ]\n    ) == 0\n    assert main([\"fingerprint\", str(policies)]) == 0\n"
           },
+          "role_actions": {
+            "summary": "What each role may do, in one map, with RoleActionsPolicy, and beside it owners and an administrator. Never give such a map to RolePolicy: it reads only the names of the roles, and allows each of them every action.",
+            "requires": "AccessGate 1.3 or later",
+            "code": "from access_gate import (\n    AuthorizationEngine,\n    MissEffect,\n    OwnerPolicy,\n    Resource,\n    RoleActionsPolicy,\n    RoleHierarchy,\n    RolePolicy,\n    Subject,\n)\n\n# What each role adds to those that it includes: an editor is a viewer too.\nroles = RoleActionsPolicy(\n    {\n        \"viewer\": {\"report.read\"},\n        \"editor\": {\"report.update\"},\n    },\n    hierarchy=RoleHierarchy({\"editor\": {\"viewer\"}}),\n    # So that one of the policies below can allow it, too.\n    on_miss=MissEffect.ABSTAIN,\n)\nengine = AuthorizationEngine(\n    [\n        roles,\n        # Everyone may change what is their own.\n        OwnerPolicy(actions={\"report.update\"}, on_miss=MissEffect.ABSTAIN),\n        # Without actions= it is about every action, also about one that is added later.\n        RolePolicy({\"admin\"}, on_miss=MissEffect.ABSTAIN, name=\"admins\"),\n    ]\n)\n\nviewer = Subject(\"user-1\", roles=[\"viewer\"])\neditor = Subject(\"user-2\", roles=[\"editor\"])\nadmin = Subject(\"user-3\", roles=[\"admin\"])\nown = Resource(\"report\", \"r-1\", {\"owner_id\": \"user-1\"})\nother = Resource(\"report\", \"r-2\", {\"owner_id\": \"user-2\"})\n\nassert engine.authorize(viewer, \"report.read\", other).allowed\nassert engine.authorize(viewer, \"report.update\", own).allowed\nassert not engine.authorize(viewer, \"report.update\", other).allowed\nassert engine.authorize(editor, \"report.update\", own).allowed\nassert not engine.authorize(editor, \"report.delete\", own).allowed\nassert engine.authorize(admin, \"report.delete\", own).allowed\n\n# What to show on a page. It is a hint, not an authorization.\nassert engine.permitted_actions(editor, roles.actions, own) == {\"report.read\", \"report.update\"}\n\n# An action is its exact name: there are no wildcards.\ntry:\n    RoleActionsPolicy({\"viewer\": {\"report.*\"}})\nexcept ValueError as error:\n    assert \"no wildcards\" in str(error)\nelse:\n    raise AssertionError(\"the wildcard was accepted\")\n"
+          },
           "role_inheritance": {
-            "summary": "Role inheritance with RoleHierarchy: a RolePolicy given the hierarchy accepts a role that includes a required one. Other policies and the subject are not changed.",
+            "summary": "Role inheritance with RoleHierarchy: a RolePolicy or a RoleActionsPolicy that is given the hierarchy accepts a role that includes a required one. Other policies and the subject are not changed.",
             "requires": "AccessGate 1.3 or later",
             "code": "from access_gate import (\n    AuthorizationEngine,\n    RoleHierarchy,\n    RolePolicy,\n    Subject,\n)\n\n# A role maps to the roles it inherits: an admin is an editor, an editor is a viewer.\nhierarchy = RoleHierarchy({\"admin\": {\"editor\"}, \"editor\": {\"viewer\"}})\nassert hierarchy.expand({\"admin\"}) == {\"admin\", \"editor\", \"viewer\"}\nassert hierarchy.expand({\"viewer\"}) == {\"viewer\"}\n\nengine = AuthorizationEngine(\n    [\n        RolePolicy({\"viewer\"}, actions={\"report.read\"}, hierarchy=hierarchy, name=\"readers\"),\n        RolePolicy({\"admin\"}, actions={\"report.delete\"}, hierarchy=hierarchy, name=\"admins\"),\n        # No hierarchy: this policy matches the exact role only.\n        RolePolicy({\"viewer\"}, actions={\"report.subscribe\"}, name=\"subscribers\"),\n    ]\n)\n\nadmin = Subject(\"user-1\", roles=frozenset({\"admin\"}))\neditor = Subject(\"user-2\", roles=frozenset({\"editor\"}))\n\nassert engine.authorize(admin, \"report.read\").allowed\nassert engine.authorize(editor, \"report.read\").allowed\n# Inheritance runs one way: an editor is not an admin.\nassert not engine.authorize(editor, \"report.delete\").allowed\n# A policy without a hierarchy ignores inheritance.\nassert not engine.authorize(admin, \"report.subscribe\").allowed\n# The subject keeps the roles the resolver gave it.\nassert admin.roles == {\"admin\"}\n\n# A cycle is refused when the hierarchy is built.\ntry:\n    RoleHierarchy({\"a\": {\"b\"}, \"b\": {\"a\"}})\nexcept ValueError as error:\n    assert \"cycle\" in str(error)\nelse:\n    raise AssertionError(\"the cycle was accepted\")\n\n# A hierarchy is configuration to review like a policy. It round-trips through JSON.\nassert RoleHierarchy.from_dict(hierarchy.to_dict()) == hierarchy\n"
           },
@@ -674,8 +687,8 @@
         },
         "denial-reasons": {
           "The subject lacks a required role.": {
-            "policy": "RolePolicy",
-            "meaning": "No role of the subject is in the policy's role set. RolePolicy abstains instead when the action is not one of its actions.",
+            "policy": "RolePolicy or RoleActionsPolicy",
+            "meaning": "No role of the subject is in the policy's role set, or has the action in its map of roles to actions. The policy abstains instead when the action is not one of its actions.",
             "fix": "Map the verified role claim into Subject.roles in the subject resolver; roles match exactly, including case."
           },
           "The subject does not own the resource.": {

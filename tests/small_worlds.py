@@ -26,6 +26,7 @@ from access_gate import (
     AuthorizationRequest,
     OwnerPolicy,
     Resource,
+    RoleActionsPolicy,
     RoleHierarchy,
     RolePolicy,
     SessionAssurancePolicy,
@@ -743,12 +744,19 @@ def policy(rng: random.Random, world: World, name: str) -> Any:
     on_miss = rng.choice(list(MissEffect))
     kind = rng.randrange(14 if world.sessions else 12)
     if kind < 3 and ROLES in world.lists:
+        above = hierarchy(rng, world.names) if rng.random() < 0.6 else None
+        some = rng.sample(world.names, rng.randint(1, len(world.names)))
+        if kind == 0:
+            grants = {
+                role: rng.sample(world.actions, rng.randint(1, len(world.actions))) for role in some
+            }
+            return RoleActionsPolicy(grants, on_miss=on_miss, hierarchy=above, name=name)
         return RolePolicy(
-            rng.sample(world.names, rng.randint(1, len(world.names))),
+            some,
             actions=actions,
             require_all=rng.random() < 0.5,
             on_miss=on_miss,
-            hierarchy=hierarchy(rng, world.names) if rng.random() < 0.6 else None,
+            hierarchy=above,
             name=name,
         )
     if kind == 3 and world.everyone:

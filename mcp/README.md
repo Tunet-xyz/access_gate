@@ -134,6 +134,7 @@ from working code:
 | `audit_log_and_metrics` | A log line and a counter for every decision |
 | `decisions_for_a_siem` | Decisions written as OCSF or ECS with a logging formatter, and a stored line translated |
 | `policy_files_in_ci` | `accessgate validate`, `test` and `fingerprint` on policy files |
+| `role_actions` | `RoleActionsPolicy`: one map of what each role may do, with owners and an administrator beside it |
 | `role_inheritance` | `RoleHierarchy` with `RolePolicy(hierarchy=...)`, and a policy without one that ignores inheritance |
 | `time_based_rules` | `time_facts()` in the context: office hours and a grant that expires, with policies that read no clock |
 | `audit_routes` | `access_gate.routes`: fail a test when a route has no AccessGate decision in front of it, with exemptions that carry their reason |

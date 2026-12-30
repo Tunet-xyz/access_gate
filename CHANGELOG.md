@@ -302,6 +302,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CallbackMetricsSink`. Subjects and resources are never metric labels.
 - `DjangoAuthorizer.check(..., resource_resolver=...)` resolves the resource
   under the authorizer's `resolver_error_mode`, as `require()` already did.
+- `RoleActionsPolicy` takes one map of what each role may do:
+  `RoleActionsPolicy({"viewer": {"report.read"}, "editor": {"report.read",
+  "report.update"}})`. It decides like one `RolePolicy` for each action, takes a
+  `RoleHierarchy` too, and refuses a wildcard. Proofs, the linter and resource
+  filters read it, and `compare_exactly()` shows that a map changes nothing when it
+  replaces such policies. See `docs/roles.md`.
 - `RoleHierarchy` (`access_gate.roles`) and `RolePolicy(..., hierarchy=...)`:
   role inheritance. A hierarchy maps each role to the roles it inherits, is
   immutable, refuses cycles, and holds at most 1,024 roles and 16,384 edges.
@@ -457,6 +463,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "A condition compares a member", FutureWarning)` has that effect today. This
   is so in every version; pass `.value`, or derive the class from `str` too.
   See "Ordinary enums" in `docs/abac.md`.
+- A map that is given to `RolePolicy` causes a `FutureWarning`. The policy has
+  always read its keys alone, so `RolePolicy({"viewer": {"report.read"}})` looks as
+  if viewers may read, and lets them do everything that the policy is about. Use
+  `RoleActionsPolicy` for such a map. A map in which a value is `False` or `0` causes
+  one as well where it stands for names, that is as the roles of a `Subject` or the
+  `actions` of a policy: `Subject("ada", roles={"admin": False})` has the role.
+  Decisions stay as they are, and AccessGate 2.0 will raise `TypeError` for both.
 - An attribute named by anything but text raises `TypeError`.
   `ResourceAttribute(Field.STATUS)` with a member of `class Field(Enum)` read
   `resource.attributes.Field.STATUS`, which no request has, so an allow rule

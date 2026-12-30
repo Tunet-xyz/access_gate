@@ -345,7 +345,7 @@ def test_at_most_so_many_violations_are_reported() -> None:
     many = {f"n{index}": index for index in range(100)}
 
     roles = SCHEMA.violations(
-        read(Subject("u", roles=many), document(**many), context=dict(many, mfa=1))
+        read(Subject("u", roles=[*many]), document(**many), context=dict(many, mfa=1))
     )
     names = SCHEMA.violations(read(resource=document(**many)))
     required = about("context", {"attributes": dict.fromkeys(many, "string")}).violations(

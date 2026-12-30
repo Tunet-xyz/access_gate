@@ -52,6 +52,7 @@ from .abac import (
 from .policies import (
     MissEffect,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
@@ -1067,11 +1068,14 @@ def _python_policy_findings(policy: object, scope: _Scope) -> list[PolicyFinding
                 f"The policy compares {source.value}.{path} as text, and it is {_words(declared)}.",
             )
 
-    if kind is RolePolicy:
-        roles = cast(RolePolicy, policy)
+    if kind is RolePolicy or kind is RoleActionsPolicy:
+        roles = cast(RolePolicy | RoleActionsPolicy, policy)
         known = scope.schema.roles
         if known is not None:
-            held, named = known, roles.required_roles
+            held = known
+            named = (
+                roles.required_roles if isinstance(roles, RolePolicy) else frozenset(roles.grants)
+            )
             if roles.hierarchy is not None:
                 # A role that is only ever inherited need not be declared.
                 held, named = roles.hierarchy.expand(known), named | roles.hierarchy.roles
@@ -1133,9 +1137,10 @@ def lint_policies(
 
     ``schema`` says what the application's requests hold. With it, the names,
     values and types in the policies that no such request has are reported,
-    also those that ``RolePolicy``, ``OwnerPolicy``, ``TenantBoundaryPolicy``
-    and ``SessionAssurancePolicy`` were given. Without it, the schema of a
-    ``RequestSchemaPolicy`` in the list is used, if there is one.
+    also those that ``RolePolicy``, ``RoleActionsPolicy``, ``OwnerPolicy``,
+    ``TenantBoundaryPolicy`` and ``SessionAssurancePolicy`` were given. Without
+    it, the schema of a ``RequestSchemaPolicy`` in the list is used, if there is
+    one.
 
     Raises ``TypeError`` for a list that is not policies and ``ValueError`` for
     more than ``MAX_LINT_POLICIES``.

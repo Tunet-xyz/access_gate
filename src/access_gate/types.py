@@ -30,6 +30,8 @@ _IMMUTABLE_SCALAR_TYPES = frozenset(
     {str, int, float, bool, bytes, type(None), Decimal, UUID, date, datetime}
 )
 _TEXT = frozenset({str})
+# What names usually come in, which is no mapping.
+_PLAIN_COLLECTIONS: Final = frozenset({frozenset, set, list, tuple})
 
 
 class _FrozenMapping(Mapping[object, object]):
@@ -240,6 +242,25 @@ _STATES: Final = frozenset({_STORED, _WRITTEN})
 _WRITE_POLICY: Final = "access_gate.write"
 
 
+def _warn_of_flags(names: Collection[str], field_name: str, *, stacklevel: int) -> None:
+    """Say so when names are the keys of a mapping that turns one of them off.
+
+    ``{"admin": False}`` is read as its keys, like any collection of names, so it
+    names ``admin``.
+    """
+
+    if type(names) in _PLAIN_COLLECTIONS or not isinstance(names, Mapping):
+        return
+    if any(isinstance(flag, int) and not flag for flag in names.values()):
+        warnings.warn(
+            f"{field_name} is a mapping, of which only the keys are read, so a name counts "
+            "although its value is false. Pass the names alone, as in [name for name, is_on in "
+            "flags.items() if is_on]. AccessGate 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=stacklevel,
+        )
+
+
 def _plain_text(value: str) -> str:
     """The text that ``value`` holds.
 
@@ -313,7 +334,10 @@ class Subject:
             raise ValueError("an authenticated subject must have a non-empty identifier.")
         if isinstance(self.roles, str):
             raise TypeError("subject.roles must be a collection of role names, not a string.")
-        names = self.roles if type(self.roles) is frozenset else tuple(self.roles)
+        names: Collection[str] = self.roles
+        if type(names) is not frozenset:
+            _warn_of_flags(names, "subject.roles", stacklevel=4)
+            names = tuple(names)
         # Before they become a set: numbers can be chosen so that a set of them
         # takes seconds.
         if not all(isinstance(role, str) and role for role in names):

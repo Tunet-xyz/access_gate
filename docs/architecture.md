@@ -75,9 +75,10 @@ names must be non-empty and unique within an engine so evidence is unambiguous.
 
 ## Authorization models
 
-RBAC is represented by exact `RolePolicy` rules. A `RolePolicy` that is given a
-`RoleHierarchy` also accepts a role that inherits a required one; inheritance
-applies inside that policy only ([role inheritance](roles.md)). For a list
+RBAC is represented by a `RoleActionsPolicy`, a map of roles to their actions, or
+by exact `RolePolicy` rules. One that is given a `RoleHierarchy` also accepts a
+role that inherits a required one; inheritance applies inside that policy only
+([roles](roles.md)). For a list
 view, `engine.enforce_filter()` evaluates the same policies with the resource
 unknown and returns a condition on stored columns, or refuses the list
 ([filtering lists by policy](filtering.md)). `engine.authorize_write()` evaluates

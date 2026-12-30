@@ -46,6 +46,7 @@ from .policies import (
     FunctionPolicy,
     MissEffect,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     SessionAssurancePolicy,
     TenantBoundaryPolicy,
@@ -83,6 +84,7 @@ _FIXED: Final[Mapping[AttributeSource, frozenset[str]]] = {
 _TARGETED: Final = (
     AttributePolicy,
     RolePolicy,
+    RoleActionsPolicy,
     AuthenticatedPolicy,
     OwnerPolicy,
     TenantBoundaryPolicy,
@@ -884,7 +886,14 @@ class _World:
                 },
             )
         if kind is RolePolicy:
-            return self._role_policy(cast(RolePolicy, policy))
+            role = cast(RolePolicy, policy)
+            return self._role_policy(role, role.required_roles, all_of_them=role.require_all)
+        if kind is RoleActionsPolicy:
+            grants = cast(RoleActionsPolicy, policy)
+            # A world of every action only has to know which roles there are.
+            named = frozenset(grants.grants)
+            having = named if self.action is None else grants._roles.get(self.action)
+            return None if having is None else self._role_policy(grants, having)
         if kind is AuthenticatedPolicy:
             signed_in = cast(AuthenticatedPolicy, policy)
             return self._decides(policy, _Question([_AUTHENTICATED], _effect_of(signed_in)))
@@ -939,8 +948,14 @@ class _World:
             _Question(refs, _effect_of(policy), constants=("",), textual=True),
         )
 
-    def _role_policy(self, policy: RolePolicy) -> _Rule:
-        required, hierarchy = policy.required_roles, policy.hierarchy
+    def _role_policy(
+        self,
+        policy: RolePolicy | RoleActionsPolicy,
+        required: frozenset[str],
+        *,
+        all_of_them: bool = False,
+    ) -> _Rule:
+        hierarchy = policy.hierarchy
         # The roles that have a part in it, and which of the required ones each includes.
         reached = {name: frozenset({name}) for name in sorted(required)}
         if hierarchy is not None:
@@ -948,7 +963,7 @@ class _World:
                 found = hierarchy.expand({name}) & required
                 if found:
                     reached[name] = found
-        if not policy.require_all:
+        if not all_of_them:
             follow = _has_any(_ROLES, frozenset(map(_key, reached)))
         elif all(found == {name} for name, found in reached.items()):
             follow = _has_all(_ROLES, frozenset(map(_key, reached)))
@@ -1415,7 +1430,11 @@ class _World:
 
 
 def _effect_of(
-    policy: AuthenticatedPolicy | OwnerPolicy | RolePolicy | TenantBoundaryPolicy,
+    policy: AuthenticatedPolicy
+    | OwnerPolicy
+    | RoleActionsPolicy
+    | RolePolicy
+    | TenantBoundaryPolicy,
 ) -> Callable[[AuthorizationRequest], object]:
     def ask(request: AuthorizationRequest) -> object:
         decision: Decision | None = policy.evaluate(request)

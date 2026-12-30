@@ -47,6 +47,7 @@ trusted; AccessGate decides what that caller is allowed to do.
 
 New after 1.2:
 
+- **Roles in one map:** what each role may do, and which roles include others.
 - **Proofs:** state a rule such as "a tenant mismatch is always denied", and
   AccessGate shows that the policies keep it for every request, or prints a
   request that breaks it.
@@ -168,6 +169,22 @@ assert decision.allowed
 Tenant boundaries deliberately do not grant access. They abstain when the
 tenant matches and deny when it is missing or different; another policy must
 positively allow the action.
+
+New after 1.2: one map can say what every role may do.
+
+```python
+from access_gate import RoleActionsPolicy
+
+roles = RoleActionsPolicy(
+    {
+        "viewer": {"incident.read"},
+        "incident_manager": {"incident.read", "incident.close"},
+    }
+)
+```
+
+[Roles](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md) shows it
+with roles that include others, with owners, and with a role that may do everything.
 
 ## Attribute-based access control
 
@@ -426,8 +443,9 @@ attempted. `ManagedPolicySet` has the same method and returns nothing while
 its policy set is expired. A call takes at most 256 actions.
 
 For mixed RBAC/ABAC grants, configure alternative grant policies to abstain on
-a miss (`on_miss` for `RolePolicy` and `OwnerPolicy`, `on_no_match` for
-`AttributePolicy`) and, unless missing facts should veto every other grant, on
+a miss (`on_miss` for `RolePolicy`, `RoleActionsPolicy` and `OwnerPolicy`,
+`on_no_match` for `AttributePolicy`) and, unless missing facts should veto every
+other grant, on
 an indeterminate `AttributePolicy` result (`on_indeterminate`). Explicit boundary denials still
 override every grant.
 
@@ -736,7 +754,7 @@ records the limits of mutation, fuzz, and deployment evidence.
 
 - [Documentation index](https://github.com/Tunet-xyz/access_gate/blob/main/docs/README.md): guides, security
   documents, and the [release procedure](https://github.com/Tunet-xyz/access_gate/blob/main/docs/RELEASE.md).
-- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [role inheritance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [deciding what a write stores](https://github.com/Tunet-xyz/access_gate/blob/main/docs/writes.md), [search and retrieval for AI assistants](https://github.com/Tunet-xyz/access_gate/blob/main/docs/retrieval.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md), [proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md), [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md), [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
+- Guides: [architecture](https://github.com/Tunet-xyz/access_gate/blob/main/docs/architecture.md), [attribute-based access control](https://github.com/Tunet-xyz/access_gate/blob/main/docs/abac.md), [customization](https://github.com/Tunet-xyz/access_gate/blob/main/docs/customization.md), [testing and explaining policies](https://github.com/Tunet-xyz/access_gate/blob/main/docs/testing-policies.md), [roles](https://github.com/Tunet-xyz/access_gate/blob/main/docs/roles.md), [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), [deciding what a write stores](https://github.com/Tunet-xyz/access_gate/blob/main/docs/writes.md), [search and retrieval for AI assistants](https://github.com/Tunet-xyz/access_gate/blob/main/docs/retrieval.md), [policy format](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-format.md), [reloading a signed policy set](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-source.md), [declaring what a request holds](https://github.com/Tunet-xyz/access_gate/blob/main/docs/request-schema.md), [proving a rule for every request](https://github.com/Tunet-xyz/access_gate/blob/main/docs/policy-proofs.md), [framework adapters](https://github.com/Tunet-xyz/access_gate/blob/main/docs/frameworks.md), [finding routes that nothing guards](https://github.com/Tunet-xyz/access_gate/blob/main/docs/route-audit.md), [MCP servers (FastMCP)](https://github.com/Tunet-xyz/access_gate/blob/main/docs/fastmcp.md), [AuthZEN decision point](https://github.com/Tunet-xyz/access_gate/blob/main/docs/authzen.md), [the `accessgate` command and editor support](https://github.com/Tunet-xyz/access_gate/blob/main/docs/command-line.md), [logs and metrics](https://github.com/Tunet-xyz/access_gate/blob/main/docs/observability.md), [decisions for a SIEM](https://github.com/Tunet-xyz/access_gate/blob/main/docs/siem.md), [MCP server](https://github.com/Tunet-xyz/access_gate/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/access_gate/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/access_gate/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/access_gate/blob/main/docs/SECURITY_ASSURANCE.md),

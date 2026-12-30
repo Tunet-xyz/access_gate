@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+import warnings
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -17,8 +18,14 @@ from .challenge import (
     STEP_UP,
     challenge_metadata,
 )
-from .roles import RoleHierarchy
-from .types import AuthorizationRequest, Decision, _plain_text
+from .roles import MAX_HIERARCHY_ROLES, RoleHierarchy, _Role, _role_name
+from .types import (
+    AuthorizationRequest,
+    Decision,
+    _FrozenMapping,
+    _plain_text,
+    _warn_of_flags,
+)
 
 
 class MissEffect(str, Enum):
@@ -29,6 +36,8 @@ class MissEffect(str, Enum):
 
 
 _MAX_CONFIGURED_NAMES = 4_096
+# Of a role with an action, in one map.
+_MAX_GRANTS = 65_536
 # The interoperability contract SessionArmor publishes as ASSURANCE_SCHEMA and
 # ASSURANCE_CONTEXT_KEY; AccessGate has no dependency on SessionArmor.
 SESSION_ASSURANCE_SCHEMA = "session-armor.assurance/v1"
@@ -128,7 +137,10 @@ def _names(
 
 
 def _actions(values: Collection[str] | None) -> frozenset[str] | None:
-    return None if values is None else _names(values, field_name="actions")
+    if values is None:
+        return None
+    _warn_of_flags(values, "actions", stacklevel=4)
+    return _names(values, field_name="actions")
 
 
 def _policy_name(value: str) -> str:
@@ -191,6 +203,15 @@ class RolePolicy:
         name: str = "role",
         hierarchy: RoleHierarchy | None = None,
     ) -> None:
+        if isinstance(required_roles, Mapping):
+            warnings.warn(
+                "RolePolicy reads only the names of the roles from a mapping, so each of them "
+                "may do everything that the policy is for. Give a map of roles to their actions "
+                "to RoleActionsPolicy, or pass the names alone. AccessGate 2.0 will raise "
+                "TypeError.",
+                FutureWarning,
+                stacklevel=2,
+            )
         object.__setattr__(
             self,
             "required_roles",
@@ -220,6 +241,95 @@ class RolePolicy:
             else bool(self.required_roles & roles)
         )
         if matches:
+            return Decision.allow("The subject has a required role.", policy=self.name)
+        if self.on_miss is MissEffect.ABSTAIN:
+            return None
+        return Decision.deny("The subject lacks a required role.", policy=self.name)
+
+
+@dataclass(frozen=True, slots=True)
+class RoleActionsPolicy:
+    """Allow what the roles of the subject may do, from one map of roles to their actions.
+
+    ``RoleActionsPolicy({"reader": {"paper:read"}, "editor": {"paper:read", "paper:update"}})``
+    decides like one :class:`RolePolicy` for each action, which requires a role that has it. On
+    an action that no role has it abstains, so that is denied if no other policy allows it.
+
+    With ``hierarchy`` a role has the actions of the roles that it inherits, too. An action is
+    its exact name: there are no wildcards.
+    """
+
+    grants: Mapping[str, frozenset[str]] = field(hash=False)
+    hierarchy: RoleHierarchy | None = None
+    on_miss: MissEffect = MissEffect.DENY
+    name: str = "role_actions"
+    #: Every action that a role has.
+    actions: frozenset[str] = field(init=False, repr=False)
+    _roles: Mapping[str, frozenset[str]] = field(init=False, repr=False, compare=False)
+
+    def __init__(
+        self,
+        grants: Mapping[_Role, Collection[str]],
+        *,
+        hierarchy: RoleHierarchy | None = None,
+        on_miss: MissEffect = MissEffect.DENY,
+        name: str = "role_actions",
+    ) -> None:
+        if not isinstance(grants, Mapping):
+            raise TypeError("grants must map each role to its actions.")
+        if hierarchy is not None and not isinstance(hierarchy, RoleHierarchy):
+            raise TypeError("hierarchy must be a RoleHierarchy or None.")
+        if not isinstance(on_miss, MissEffect):
+            raise TypeError("on_miss must be a MissEffect value.")
+        if len(grants) > MAX_HIERARCHY_ROLES:
+            raise ValueError("grants exceeds the maximum number of roles.")
+        granted: dict[object, object] = {}
+        roles: dict[str, set[str]] = {}
+        count = 0
+        for given, names in grants.items():
+            role = _role_name(given)
+            if role in granted:
+                raise ValueError(f"grants names the role {role!r} twice.")
+            if isinstance(names, str | bytes | Mapping) or not isinstance(names, Collection):
+                raise TypeError(
+                    "grants must map each role to a collection of action names. That of "
+                    f"{role!r} is of type {type(names).__name__}."
+                )
+            actions = _names(names, field_name="grants", allow_empty=True)
+            count += len(actions)
+            if count > _MAX_GRANTS:
+                raise ValueError("grants exceeds the maximum number of actions of its roles.")
+            for action in actions:
+                if "*" in action:
+                    raise ValueError(
+                        f"grants has the action {action!r}, but there are no wildcards: name each "
+                        "action, or let the role inherit others with a hierarchy."
+                    )
+                roles.setdefault(action, set()).add(role)
+            granted[role] = actions
+        if not roles:
+            raise ValueError("grants must give a role at least one action.")
+        if len(roles) > _MAX_CONFIGURED_NAMES:
+            raise ValueError("grants exceeds the maximum number of actions.")
+        object.__setattr__(self, "grants", _FrozenMapping(granted))
+        object.__setattr__(self, "hierarchy", hierarchy)
+        object.__setattr__(self, "on_miss", on_miss)
+        object.__setattr__(self, "name", _policy_name(name))
+        object.__setattr__(self, "actions", frozenset(roles))
+        object.__setattr__(
+            self,
+            "_roles",
+            _FrozenMapping({action: frozenset(those) for action, those in roles.items()}),
+        )
+
+    def evaluate(self, request: AuthorizationRequest) -> Decision | None:
+        required = self._roles.get(request.action)
+        if required is None:
+            return None
+        roles = request.subject.roles
+        if self.hierarchy is not None:
+            roles = self.hierarchy.expand(roles)
+        if not required.isdisjoint(roles):
             return Decision.allow("The subject has a required role.", policy=self.name)
         if self.on_miss is MissEffect.ABSTAIN:
             return None

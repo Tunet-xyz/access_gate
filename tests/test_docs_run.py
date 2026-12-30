@@ -74,7 +74,7 @@ from access_gate.adapters.chroma import chroma_where
 from access_gate.adapters.elasticsearch import elasticsearch_filter
 from access_gate.adapters.mongodb import mongodb_filter, mongodb_vector_filter
 from access_gate.adapters.qdrant import qdrant_filter
-from access_gate.proofs import Invariant, prove
+from access_gate.proofs import EQUIVALENT, Invariant, compare_exactly, prove
 from access_gate.testing import PolicyCase
 
 README = "README.md"
@@ -197,11 +197,11 @@ def test_each_document_with_examples_has_a_test_that_runs_them() -> None:
 
 
 def test_the_readme_from_its_first_policy_to_a_signed_release() -> None:
-    _, start, abac, serialize, identify, release, shadow, *_ = read(README)
+    _, start, roles, abac, serialize, identify, release, shadow, *_ = read(README)
     differences: list[Any] = []
 
     page = run(
-        *(start, abac, serialize, identify, release, shadow),
+        *(start, roles, abac, serialize, identify, release, shadow),
         signer=Key(),
         verifier=Key(),
         expires_at=int(time.time()) + 60,
@@ -219,8 +219,8 @@ def test_the_readme_from_its_first_policy_to_a_signed_release() -> None:
 
 
 def test_the_readme_explains_and_tests_policies_and_decides_what_a_page_shows() -> None:
-    explain, cases = read(README)[7:9]
-    function, permitted = read(README)[11:13]
+    explain, cases = read(README)[8:10]
+    function, permitted = read(README)[12:14]
     printed: list[str] = []
     engine = AuthorizationEngine(REPORTS)
 
@@ -399,14 +399,49 @@ def test_the_customization_guide() -> None:
 
 
 def test_the_guide_to_roles() -> None:
-    start, stored, resolver = read("docs/roles.md")
+    start, _, together, inherited, stored, resolver = read("docs/roles.md")
 
-    page = run(start, stored, resolver)
-
+    page = run(start)
+    may = page.engine.permitted_actions(page.editor, page.roles.actions)
+    assert may == {"report.read", "report.update"}
+    run(together)
+    page = run(inherited, resolver)
     user = SimpleNamespace(pk=1, role_names=["editor"])
     assert page.resolve_subject(user).roles == {"editor", "viewer"}
-    written = re.findall(r"(?m)^# (\{.*\})$", stored.source)
-    assert [page.text] == written
+    for row in table_under("docs/roles.md", "How a hierarchy reads")[2:]:
+        called, says = (cell.partition("`")[2].partition("`")[0] for cell in row)
+        assert eval(called, {"hierarchy": page.hierarchy}) == ast.literal_eval(says)  # noqa: S307
+    # What each role adds is what the first example gives it in full.
+    policy, first = run(stored).policy, AuthorizationEngine([run(start).roles])
+    assert compare_exactly(AuthorizationEngine([policy]), page.engine).relation == EQUIVALENT
+    assert compare_exactly(first, page.engine).relation == EQUIVALENT
+
+
+def test_the_guide_to_roles_on_owners_and_admins() -> None:
+    _, owners, *_ = read("docs/roles.md")
+    engine = run(owners).engine
+    whole = {"report.read", "report.update", "report.delete"}
+    own, others = report("r-1", tenant_id="acme", owner_id="ada"), report("r-2", tenant_id="acme")
+    foreign = report("r-3", tenant_id="globex", owner_id="ada")
+
+    def may(*roles: str) -> list[set[str]]:
+        ada = person("ada", *roles, tenant_id="acme")
+        return [set(engine.permitted_actions(ada, whole, one)) for one in (own, others, foreign)]
+
+    assert may() == [whole - {"report.delete"}, set(), set()]
+    assert may("viewer") == [whole - {"report.delete"}, {"report.read"}, set()]
+    assert may("editor") == [whole - {"report.delete"}, whole - {"report.delete"}, set()]
+    assert may("admin") == [whole, whole, set()]
+
+
+def test_the_guide_to_roles_on_maps_that_are_misread() -> None:
+    switches: Any = {"admin": False}
+
+    with pytest.warns(FutureWarning, match="RoleActionsPolicy"):
+        misread = RolePolicy({"viewer": {"report.read"}})
+    assert AuthorizationEngine([misread]).authorize(person("1", "viewer"), "report.delete").allowed
+    with pytest.warns(FutureWarning, match="although its value is false"):
+        assert Subject("user-3", roles=switches).roles == {"admin"}
 
 
 def test_the_guide_to_testing_policies() -> None:
@@ -721,7 +756,7 @@ READERS = [
 
 
 def test_the_readme_lists_what_the_policies_allow(stored: Any) -> None:
-    lists, search = read(README)[9:11]
+    lists, search = read(README)[10:12]
     ada, bob = (stored.User.objects.create(username=name) for name in ("ada m.", "bob m."))
     documents = [
         stored.Document.objects.create(owner=owner, tenant_id=tenant, status="draft")

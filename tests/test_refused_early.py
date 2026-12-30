@@ -49,6 +49,7 @@ from access_gate import (  # noqa: E402
     ResourceAttribute,
     ResourceField,
     ResourceSchema,
+    RoleActionsPolicy,
     RolePolicy,
     Subject,
     SubjectAttribute,
@@ -296,6 +297,7 @@ def rule(condition: Any, **options: Any) -> AttributePolicy:
     [
         (Subject("", authenticated=False), [AuthenticatedPolicy(name="user")], "user"),
         (STRAY, [RolePolicy({"editor"}, name="role")], "role"),
+        (STRAY, [RoleActionsPolicy({"editor": {"write"}}, name="roles")], "roles"),
         (ANN, [RolePolicy({"editor"}, name="role", **IS_READ)], "access_gate.default_deny"),
         (ANN, [], "access_gate.default_deny"),
         (ANN, [rule(S("level").greater_than(3))], "rule"),

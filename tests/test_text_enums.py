@@ -42,6 +42,7 @@ from access_gate import (
     Resource,
     ResourceField,
     ResourceSchema,
+    RoleActionsPolicy,
     RoleHierarchy,
     RolePolicy,
     SessionAssurancePolicy,
@@ -206,12 +207,20 @@ def policy_told(policy: Any, make: Callable[[str], str]) -> Any:
             on_indeterminate=policy.on_indeterminate,
             **common,
         )
-    if isinstance(policy, RolePolicy):
+    if isinstance(policy, RolePolicy | RoleActionsPolicy):
+        above = policy.hierarchy and RoleHierarchy(told(policy.hierarchy.to_dict(), make))
+        if isinstance(policy, RoleActionsPolicy):
+            return RoleActionsPolicy(
+                told(policy.grants, make),
+                on_miss=policy.on_miss,
+                hierarchy=above,
+                name=make(policy.name),
+            )
         return RolePolicy(
             told(policy.required_roles, make),
             require_all=policy.require_all,
             on_miss=policy.on_miss,
-            hierarchy=policy.hierarchy and RoleHierarchy(told(policy.hierarchy.to_dict(), make)),
+            hierarchy=above,
             **common,
         )
     if isinstance(policy, OwnerPolicy):
@@ -303,7 +312,7 @@ def test_a_policy_holds_the_text(make: Callable[[str], str]) -> None:
                     assert dumps_policy(written) == dumps_policy(policy)
                     assert policy_fingerprint(written) == policy_fingerprint(policy)
             assert repr(lint_policies([written])) == repr(lint_policies([policy]))
-    assert len(seen) == 6 and dumped > 20
+    assert len(seen) == 7 and dumped > 20
 
 
 @makers

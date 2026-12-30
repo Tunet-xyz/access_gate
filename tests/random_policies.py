@@ -21,6 +21,7 @@ from access_gate import (  # noqa: E402
     Effect,
     MissEffect,
     OwnerPolicy,
+    RoleActionsPolicy,
     RolePolicy,
     Subject,
     TenantBoundaryPolicy,
@@ -212,7 +213,7 @@ miss = st.sampled_from([MissEffect.DENY, MissEffect.ABSTAIN])
 
 @st.composite
 def policy(draw: st.DrawFn, index: int, hints: list[Any]) -> Any:
-    kind = draw(st.sampled_from(["abac"] * 6 + ["owner", "tenant", "role", "auth"]))
+    kind = draw(st.sampled_from(["abac"] * 6 + ["owner", "tenant", "role", "roles", "auth"]))
     actions = draw(st.sampled_from([None, None, ["read"], ["write"], ["read", "write"]]))
     name = f"p{index}"
     if kind == "abac":
@@ -248,6 +249,10 @@ def policy(draw: st.DrawFn, index: int, hints: list[Any]) -> Any:
     if kind == "role":
         roles = draw(st.sampled_from([["admin"], ["user"], ["admin", "user"]]))
         return RolePolicy(roles, actions=actions, on_miss=draw(miss), name=name)
+    if kind == "roles":
+        some = st.sets(st.sampled_from(["read", "write"]), min_size=1)
+        grants = draw(st.dictionaries(st.sampled_from(["admin", "user"]), some, min_size=1))
+        return RoleActionsPolicy(grants, on_miss=draw(miss), name=name)
     return AuthenticatedPolicy(actions=actions, name=name)
 
 

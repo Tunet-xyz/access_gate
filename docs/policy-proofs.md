@@ -193,7 +193,7 @@ invariant's `when`, is one of these:
 | `in`, `not_in`, `contains`, `not_contains` | An attribute in a list of such constants, a constant in a list the request holds, or one attribute in another |
 | `intersects`, `subset_of`, `superset_of` | A list the request holds with a list of such constants, or two lists it holds with each other |
 | Any built-in operator on `subject.roles` | With a constant. The list operators also with another list |
-| `RolePolicy` | With and without a hierarchy |
+| `RolePolicy`, `RoleActionsPolicy` | With and without a hierarchy |
 | `AuthenticatedPolicy`, `OwnerPolicy`, `TenantBoundaryPolicy` | |
 | `SessionAssurancePolicy` | With any options, for any evidence |
 | `RequestSchemaPolicy` | |
