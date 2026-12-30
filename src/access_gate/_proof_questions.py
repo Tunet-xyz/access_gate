@@ -37,6 +37,7 @@ from .abac import (
     OperatorRegistry,
     _exact_key,
     _frozen_builtin_registry,
+    _is_ordinary_enum,
 )
 from .engine import AuthorizationEngine
 from .policies import (
@@ -98,6 +99,13 @@ _INDETERMINATE: Final = ConditionState.INDETERMINATE
 
 def _label(ref: _Ref) -> str:
     return f"{ref[0].value}.{ref[1]}"
+
+
+def _advice(*constants: object) -> str:
+    """What to do if one of them is a member of an ordinary enum, which is no value here."""
+
+    members = any(_is_ordinary_enum(type(constant)) for constant in constants)
+    return " Pass the value of an Enum member." if members else ""
 
 
 def _key(value: object) -> object:
@@ -1114,6 +1122,7 @@ class _World:
             if not _is_scalar(value):
                 self.limit(
                     f"{where} compares {_label(ref)} with a value that is not a single value."
+                    + _advice(value)
                 )
                 return _INDETERMINATE
             return _Question(refs, ask, constants=[value])
@@ -1143,7 +1152,7 @@ class _World:
             if not all(map(_is_scalar, members)):
                 self.limit(
                     f"{where} looks for {_label(looked_for)} in something other than a list of "
-                    "values."
+                    "values." + _advice(*members)
                 )
                 return _INDETERMINATE
             return _Question([looked_for], ask, constants=members)
@@ -1156,6 +1165,7 @@ class _World:
             if not _is_scalar(value):
                 self.limit(
                     f"{where} looks for something other than a single value in {_label(container)}."
+                    + _advice(value)
                 )
                 return _INDETERMINATE
             follow = _has_any(container, frozenset({_key(value)}))
@@ -1207,6 +1217,7 @@ class _World:
         if ref != _ROLES and not all(map(_is_scalar, members)):
             self.limit(
                 f"{where} compares {_label(ref)} with something other than a list of values."
+                + _advice(*members)
             )
             return _INDETERMINATE
         known = frozenset(map(_key, members))

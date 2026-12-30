@@ -278,14 +278,15 @@ def test_a_list_over_the_size_limit_is_indeterminate(member: object) -> None:
         assert states == {expected}, (member, length)
 
 
-def test_complex_collection_comparison_budget_fails_closed() -> None:
+@pytest.mark.parametrize("operator", ["intersects", "subset_of", "superset_of"])
+def test_complex_collection_comparison_budget_fails_closed(operator: str) -> None:
     left = [{"value": index} for index in range(317)]
     right = [{"value": index} for index in range(317, 634)]
     value = request(context={"left": left, "right": right})
 
-    assert state(ContextAttribute("left").intersects(ContextAttribute("right")), value) is (
-        ConditionState.INDETERMINATE
-    )
+    assert state(
+        Comparison(ContextAttribute("left"), operator, ContextAttribute("right")), value
+    ) is (ConditionState.INDETERMINATE)
 
 
 @pytest.mark.parametrize(

@@ -350,8 +350,7 @@ class _Plain(Enum):
         ("eq", _Role.ADMIN, "admin", ConditionState.MATCH),
         ("in", _Role.ADMIN, ["admin"], ConditionState.MATCH),
         ("intersects", [_Role.ADMIN, ["x"]], ["admin"], ConditionState.MATCH),
-        ("eq", _Plain.ADMIN, "admin", ConditionState.NO_MATCH),
-        ("intersects", [_Plain.ADMIN], ["admin"], ConditionState.NO_MATCH),
+        # One of another enum is only itself; tests/test_plain_enums.py has more.
         ("intersects", [_Plain.ADMIN], [_Plain.ADMIN], ConditionState.MATCH),
     ],
 )

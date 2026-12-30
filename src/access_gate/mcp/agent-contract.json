@@ -301,6 +301,11 @@
           },
           "howItShows": "1.3 or later: FutureWarning where a condition or an attribute is used as a boolean or an attribute is compared with a value by == or !=, and TypeError where something else stands in place of a condition. Run the tests with -W error::FutureWarning.",
           "partsOfEveryRequest": "SUBJECT_ID, SUBJECT_ROLES, SUBJECT_AUTHENTICATED, RESOURCE_ID, RESOURCE_KIND, ACTION_NAME (1.3 or later); before, AttributeRef(AttributeSource.SUBJECT, \"id\") and so on"
+        },
+        "enumerations": {
+          "textEnum": "class Status(str, Enum), StrEnum, Django's TextChoices: a member is its text (1.3 or later; before, pass .value)",
+          "numberEnum": "IntEnum, IntegerChoices: a member is its number",
+          "ordinaryEnum": "class Status(Enum), as in SQLAlchemy's documentation: a member equals only itself, so a rule that denies \"archived\" lets Status.ARCHIVED pass. Pass .value in the attributes of a request and in the policy, or derive the class from str too. 1.3 or later warns with a FutureWarning, and warnings.filterwarnings(\"error\", \"A condition compares a member\", FutureWarning) makes such a comparison indeterminate, which denies by default"
         }
       }
     },

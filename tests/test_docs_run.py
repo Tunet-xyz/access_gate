@@ -18,6 +18,7 @@ import signal
 import sys
 import time
 import urllib.request
+import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
@@ -318,7 +319,7 @@ def test_the_abac_guide_on_joining_conditions() -> None:
 
 
 def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
-    _, archived, _, grant, boundary, *_ = read("docs/abac.md")
+    _, archived, strict, _, grant, boundary, *_ = read("docs/abac.md")
     everyone = AuthenticatedPolicy()
 
     class Status(str, Enum):
@@ -328,6 +329,13 @@ def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
     engine = AuthorizationEngine([value(archived, Status=Status), everyone])
     for status, allowed in ((Status.ARCHIVED, False), ("archived", False), (Status.DRAFT, True)):
         assert engine.authorize(GUEST, "read", report("r-1", status=status)).allowed is allowed
+
+    member = report("r-1", status=Enum("Ordinary", {"ARCHIVED": "archived"})("archived"))
+    with pytest.warns(FutureWarning, match="compares a member of .*Ordinary with a plain"):
+        assert engine.authorize(GUEST, "read", member).allowed
+    with warnings.catch_warnings():
+        run(strict)
+        assert not engine.authorize(GUEST, "read", member).allowed
 
     engine = AuthorizationEngine([run(grant).policy])
     for clearance, allowed in ((1, False), (2, True), (3, True)):
@@ -341,7 +349,7 @@ def test_the_abac_guide_on_enums_grants_and_boundaries() -> None:
 
 def test_the_abac_guide_on_time_operators_and_shadowing() -> None:
     zoneinfo = pytest.importorskip("zoneinfo")
-    about_time, in_context, operator, shadow = read("docs/abac.md")[5:]
+    about_time, in_context, operator, shadow = read("docs/abac.md")[6:]
     try:
         zoneinfo.ZoneInfo("Europe/London")
     except zoneinfo.ZoneInfoNotFoundError:
@@ -692,7 +700,7 @@ def test_a_sequence_store_of_ones_own(stored: Any) -> None:
 
 
 def test_a_user_without_a_team_has_a_list_with_a_null(stored: Any) -> None:
-    _, _, teams, *_ = read("docs/abac.md")
+    _, _, _, teams, *_ = read("docs/abac.md")
     user = stored.User.objects.create(username="without a team")
     # Django's own groups are such a relation.
     source = teams._replace(source=teams.source.replace("teams__id", "groups__id"))
@@ -1001,6 +1009,9 @@ def test_the_guide_to_filters_in_sqlmodel() -> None:
         with pytest.raises(AuthorizationDenied):
             page.visible_reports(session, person("7"))
     database.dispose()
+    engine = AuthorizationEngine([AttributePolicy(ResourceAttribute("status").equals(public))])
+    with pytest.warns(FutureWarning, match="compares a member of .*Status with a plain"):
+        assert engine.resource_filter(subject, "report:read", page.REPORTS).is_never
 
 
 # -- frameworks --------------------------------------------------------------

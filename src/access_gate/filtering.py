@@ -989,6 +989,10 @@ class _Evaluator:
                 and _rests_on_null(operator, matched, left, right)
             ):
                 return ConditionState.INDETERMINATE
+        except FutureWarning as warning:
+            # The application has made it an error. Then the comparison fails
+            # for some stored lists and not for others, and says why.
+            raise FilterNotSupported(str(warning)) from None
         except Exception:
             return ConditionState.INDETERMINATE
         return ConditionState.MATCH if matched else ConditionState.NO_MATCH

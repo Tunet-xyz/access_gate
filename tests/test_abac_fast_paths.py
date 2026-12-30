@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import math
 import operator
+import warnings
 from collections import UserList
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -52,6 +53,15 @@ class _TextEnum(str, enum.Enum):
 
 class _NumberEnum(enum.IntEnum):
     ONE = 1
+
+
+class _Plain(enum.Enum):
+    A = "a"
+    ONE = 1
+
+
+class _Other(enum.Enum):
+    A = "a"
 
 
 class _Ref(AttributeRef):
@@ -262,7 +272,37 @@ def _by_definition(name: str, left: object, right: object) -> bool:
     return any(found) if name == "intersects" else all(found)
 
 
+def _is_confusion(name: str, left: object, right: object) -> bool:
+    """Whether members of an ordinary enum meet other values, and none of their enum.
+
+    Said of each pair of values, for a comparison that finds no equal ones.
+    """
+
+    lists = (list, tuple, set, frozenset)
+    if name in _ORDER:
+        return False
+    if name in {"eq", "neq"}:
+        left, right = ([side] if not isinstance(side, lists) else side for side in (left, right))
+    elif name in {"in", "not_in"}:
+        left = [left]
+    elif name in {"contains", "not_contains"}:
+        right = [right]
+
+    def kind(value: object) -> object:
+        return type(value) if isinstance(value, _Plain | _Other) else "plain"
+
+    assert isinstance(left, Collection) and isinstance(right, Collection)
+    met = [
+        (kind(one), kind(other))
+        for one in left
+        for other in right
+        if one is not None and other is not None
+    ]
+    return bool(met) and all(mine != theirs for mine, theirs in met)
+
+
 _IDS = st.integers(-3, 5) | st.sampled_from([-1, -2, 2**61 - 1, 2**62 - 2, -(2**61), 2**70])
+_ENUMS = st.sampled_from([_Plain.A, _Plain.ONE, _Other.A])
 _MEMBERS = (
     st.none()
     | st.booleans()
@@ -271,6 +311,7 @@ _MEMBERS = (
     | st.sampled_from(["a", "b", "", "1", b"a", b"", _Text("a"), _TextEnum.A])
     | st.sampled_from([_Number(1), _NumberEnum.ONE, Decimal("1"), Decimal("NaN")])
     | st.sampled_from([UUID(int=1), date(2026, 1, 1)])
+    | _ENUMS
 )
 
 
@@ -293,6 +334,7 @@ _COMPARED = (
     | _collections(_IDS)
     | _collections(st.booleans())
     | _collections(st.none() | st.sampled_from([b"a", b"b"]))
+    | _collections(st.none() | _ENUMS)
     | _collections(_MEMBERS)
     | st.lists(st.lists(_MEMBERS, max_size=2), max_size=3)
 )
@@ -307,7 +349,12 @@ def test_operators_match_their_definition(name: str, left: object, right: object
     except Exception as error:  # noqa: BLE001 - the error itself is compared
         expected = (type(error), str(error))
 
-    assert _evaluate(OperatorRegistry(), name, left, right) == expected
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert _evaluate(OperatorRegistry(), name, left, right) == expected
+    finds_none = expected is (name in _NEGATED)
+    assert bool(caught) == (finds_none and _is_confusion(name, left, right))
+    assert {warning.category for warning in caught} <= {FutureWarning}
 
 
 def test_a_collection_of_one_type_is_compared_without_a_call_for_each_member(

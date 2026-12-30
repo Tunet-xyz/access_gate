@@ -46,6 +46,8 @@ from .abac import (
     Not,
     OperatorRegistry,
     _exact_key,
+    _is_ordinary_enum,
+    _kinds,
 )
 from .policies import (
     MissEffect,
@@ -110,6 +112,10 @@ LINT_CODES: Final[Mapping[str, str]] = MappingProxyType(
             "not list."
         ),
         "undeclared-action": "A policy for an action that the request schema does not declare.",
+        "enum-literal": (
+            "A comparison with a member of an ordinary Enum, which equals only itself and not "
+            "its value."
+        ),
     }
 )
 
@@ -117,7 +123,7 @@ LINT_CODES: Final[Mapping[str, str]] = MappingProxyType(
 #: Every other code is a warning: something in the policies cannot do what it
 #: was written to do.
 LINT_NOTES: Final = frozenset(
-    {"deny-rule-skips-unknown", "grants-every-action", "grant-by-exclusion"}
+    {"deny-rule-skips-unknown", "grants-every-action", "grant-by-exclusion", "enum-literal"}
 )
 
 # Comparisons that say what a value must be, and those that say what it must not be.
@@ -391,11 +397,12 @@ class _Analysis:
             return key, frozenset({state})
         if left.literal or right.literal:
             literal = left.value if left.literal else right.value
+            unnamed = _unnamed(literal)
             if all(
                 _applied(
                     evaluate,
-                    literal if left.literal else sample,
-                    sample if left.literal else literal,
+                    unnamed if left.literal else sample,
+                    sample if left.literal else unnamed,
                 )
                 == _INDETERMINATE
                 for sample in _SAMPLES
@@ -606,6 +613,8 @@ class _Analysis:
             self._report("undeclared-value", self._unlisted(side, declared, value), path)
         elif reason == "type":
             self._report("type-mismatch", self._mistyped(side, declared, value, operator), path)
+        else:
+            self._enums(_items(value) if isinstance(value, tuple | frozenset) else (value,), path)
         return reason is not None
 
     def _refused_values(
@@ -641,7 +650,23 @@ class _Analysis:
                 f"values of this list for {_part(side, declared)}.",
                 container.path,
             )
+        if not mistyped:
+            self._enums(values, container.path)
         return len(mistyped) + len(unlisted)
+
+    def _enums(self, values: Iterable[object], path: str) -> None:
+        """Note members of ordinary enums, unless another value stands beside them."""
+
+        kinds = _kinds(values)
+        if kinds and str not in kinds:
+            names = ", ".join(sorted(kind.__name__ for kind in kinds))
+            self._report(
+                "enum-literal",
+                f"A member of {names} equals only itself. A request that has its value does not "
+                "match, and no policy document can hold the member. Compare with its value, or "
+                "derive the class from str or int as well.",
+                path,
+            )
 
     def _mistyped(
         self, side: _Side, declared: tuple[_Declared, ...], value: object, operator: str
@@ -651,7 +676,7 @@ class _Analysis:
         # Bytes and the like never equal text.
         other = f"a value of the type {type(value).__name__}" if kind is None else _TYPES[kind][0]
         whole = declared is side.declared
-        advice = ""
+        advice = " Pass its value." if _is_ordinary_enum(type(value)) else ""
         if whole and any(item.unordered for item in declared):
             words = "a set"
             advice = " Use contains, intersects, subset_of or superset_of."
@@ -703,6 +728,18 @@ def _presence(reference: AttributeRef) -> str:
     if reference.source is AttributeSource.RESOURCE or rest:
         return _MAYBE  # A request may carry no resource, or not this attribute.
     return _ALWAYS
+
+
+def _unnamed(literal: object) -> object:
+    """``literal`` with an object of its own for each member of an ordinary enum.
+
+    An operator fails beside it for the same samples. Beside the member it would
+    also warn that the policy compares it with text, which only a sample is.
+    """
+
+    if isinstance(literal, tuple | frozenset):
+        return type(literal)(map(_unnamed, literal))
+    return object() if _is_ordinary_enum(type(literal)) else literal
 
 
 def _applied(evaluate: Callable[[object, object], bool], left: object, right: object) -> str:

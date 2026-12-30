@@ -149,9 +149,7 @@ keeps what you pass, so a policy in Python can still ask for the member itself.
 
 Every other subclass of `str` is its text as well, such as Django's
 `SafeString`: only the characters of a value count, whatever the class says of
-equality. Two kinds of enum are no text. A member of an `IntEnum` or of
-`IntegerChoices` is its number, and one of `class Status(Enum)` equals nothing
-but itself, so pass its `value`.
+equality. A member of an `IntEnum` or of `IntegerChoices` is its number.
 
 **Up to 1.2** a condition finds a member different from its text, and a rule
 like the one above does not deny the object that holds one. Pass
@@ -159,6 +157,37 @@ like the one above does not deny the object that holds one. Pass
 which also takes the text. On Python 3.11 and later, `ResourceAttribute` finds
 no attribute that a member of `class Field(str, Enum)` names, so pass its
 `value` as well.
+
+### Ordinary enums
+
+A member of `class Status(Enum)` is neither text nor a number, and equals
+nothing but itself. SQLAlchemy's documentation writes enumerations that way, so
+a model can hold `Status.ARCHIVED` where the policy says `"archived"`: the rule
+above finds no match, and the archived document passes. Derive the class from
+`str` as well, or pass the `value` of its members.
+
+A comparison of such a member with anything but a null or a member of the same
+enum causes a `FutureWarning` that points to the line which asked for the
+decision (*New after 1.2*). The decision stays what it was. AccessGate 2.0 will
+find the comparison indeterminate, which denies by default, and this has the
+same effect today:
+
+```python
+import warnings
+
+warnings.filterwarnings("error", "A condition compares a member", FutureWarning)
+```
+
+A [filter](filtering.md) for such a rule then raises `FilterNotSupported`, and
+does not list what a decision would refuse. A list that holds both the member
+and its text causes no warning.
+
+Write policies with the value, too. A rule that says `equals(Status.ARCHIVED)`
+holds only for requests with the member, and no policy document can contain it;
+the [linter](testing-policies.md#checking-policies-without-a-request) reports it as
+`enum-literal`. A member of an ordinary enum as the name of an attribute raises
+`TypeError`. Up to 1.2, `ResourceAttribute` took one and read an attribute that
+no request has.
 
 ### Nulls
 

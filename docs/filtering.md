@@ -487,7 +487,9 @@ def visible_reports(session: Session, subject):
     return session.exec(filter_select(select(Report), rows)).all()
 ```
 
-A policy for it says `ResourceAttribute("status").equals("published")`.
+A policy for it says `ResourceAttribute("status").equals("published")`. With
+`Status.PUBLISHED`, a member of an [ordinary enum](abac.md#ordinary-enums), it
+would match no row, and a warning says so.
 
 ## Text and collations
 

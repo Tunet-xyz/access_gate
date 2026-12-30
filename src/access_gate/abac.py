@@ -10,7 +10,7 @@ from cmath import isnan as _complex_isnan
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, EnumMeta
 from importlib.resources import files
 from inspect import isawaitable
 from math import isfinite, isnan
@@ -31,7 +31,6 @@ from .types import (
     AuthorizationRequest,
     Decision,
     Effect,
-    _as_text,
     _freeze_value,
     _FrozenMapping,
     _plain_text,
@@ -195,6 +194,7 @@ def _reject_nested_nan(*members: Iterable[object]) -> None:
 _PLAIN_COLLECTION_TYPES = frozenset({tuple, frozenset, list, set})
 
 
+_LISTS: Final = (tuple, list, frozenset, set)
 _BY_CHARACTERS: Final[tuple[object, object]] = (str.__eq__, str.__hash__)
 
 
@@ -208,6 +208,57 @@ def _is_text(kind: type) -> bool:
     return kind is str or (kind.__eq__, kind.__hash__) == _BY_CHARACTERS
 
 
+def _is_ordinary_enum(kind: type) -> bool:
+    """Whether it is an enum whose members are neither text nor numbers."""
+
+    return isinstance(kind, EnumMeta) and not issubclass(kind, (str, int, float))
+
+
+def _kinds(values: Iterable[object]) -> set[type]:
+    """The ordinary enums of these values, and ``str`` for all others together but null."""
+
+    types = set(map(type, values)) - {type(None)}
+    return {kind if _is_ordinary_enum(kind) else str for kind in types}
+
+
+def _named(kinds: set[type]) -> str:
+    """What ``_kinds()`` found, in words."""
+
+    names = sorted(f"a member of {kind.__module__}.{kind.__qualname__}" for kind in kinds - {str})
+    return " or ".join(names + ["a plain value"] * (str in kinds))
+
+
+def _outside() -> int:
+    """The ``stacklevel`` at which a warning is about the line that called this package."""
+
+    frame, level = sys._getframe(1), 1
+    while frame.f_back and f"{frame.f_globals.get('__name__')}.".startswith(f"{__package__}."):
+        frame, level = frame.f_back, level + 1
+    return level
+
+
+def _apart(left: Iterable[object], right: Iterable[object]) -> bool:
+    """False, since these are not equal, and a warning if they never can be.
+
+    A member of an ordinary enum equals only itself. So a rule that denies what
+    is "archived" lets an object with State.ARCHIVED pass, and a rule that
+    allows what is not "archived" allows it.
+    """
+
+    mine, theirs = _kinds(left), _kinds(right)
+    if mine and theirs and mine.isdisjoint(theirs):
+        # "a member of ..." comes before "a plain value" in the alphabet, too.
+        one, other = sorted((_named(mine), _named(theirs)))
+        warnings.warn(
+            f"A condition compares {one} with {other}. A member of an ordinary Enum equals only "
+            "itself, not its value: pass its value, or derive the class from str or int as "
+            "well. AccessGate 2.0 will find the comparison indeterminate.",
+            FutureWarning,
+            stacklevel=_outside(),
+        )
+    return False
+
+
 def _equals(left: object, right: object) -> bool:
     left_type, right_type = type(left), type(right)
     if left_type in _NAN_FREE_SCALAR_TYPES and right_type in _NAN_FREE_SCALAR_TYPES:
@@ -215,7 +266,13 @@ def _equals(left: object, right: object) -> bool:
     if isinstance(left, str) and isinstance(right, str):
         return _plain_text(left) == _plain_text(right)
     _reject_nested_nan((left, right))
-    return _equal(left, right)
+    equal = _equal(left, right)
+    if equal or (left_type is right_type and left_type not in _PLAIN_COLLECTION_TYPES):
+        return equal
+    return _apart(
+        left if isinstance(left, _LISTS) else (left,),
+        right if isinstance(right, _LISTS) else (right,),
+    )
 
 
 def _equal(left: object, right: object, budget: _ComparisonBudget | None = None) -> bool:
@@ -447,7 +504,8 @@ def _contains(container: object, member: object) -> bool:
     values = _required_collection(container, operand="collection")
     _reject_nested_nan(values, (member,))
     budget = _ComparisonBudget()
-    return any(_equal(candidate, member, budget) for candidate in values)
+    found = any(_equal(candidate, member, budget) for candidate in values)
+    return found or _apart(values, (member,))
 
 
 def _intersects(left: object, right: object) -> bool:
@@ -461,9 +519,11 @@ def _intersects(left: object, right: object) -> bool:
     left_keys = _exact_key_set(left_values, budget)
     right_keys = _exact_key_set(right_values, budget)
     if left_keys is not None and right_keys is not None:
-        return not left_keys.isdisjoint(right_keys)
-    budget.charge(len(left_values) * len(right_values))
-    return any(_equal(a, b, budget) for a in left_values for b in right_values)
+        shared = not left_keys.isdisjoint(right_keys)
+    else:
+        budget.charge(len(left_values) * len(right_values))
+        shared = any(_equal(a, b, budget) for a in left_values for b in right_values)
+    return shared or _apart(left_values, right_values)
 
 
 def _subset_of(left: object, right: object) -> bool:
@@ -477,11 +537,14 @@ def _subset_of(left: object, right: object) -> bool:
     left_keys = _exact_key_set(left_values, budget)
     right_keys = _exact_key_set(right_values, budget)
     if left_keys is not None and right_keys is not None:
-        return left_keys <= right_keys
-    budget.charge(len(left_values) * len(right_values))
-    return all(
-        any(_equal(item, candidate, budget) for candidate in right_values) for item in left_values
-    )
+        held = left_keys <= right_keys
+    else:
+        budget.charge(len(left_values) * len(right_values))
+        held = all(
+            any(_equal(item, candidate, budget) for candidate in right_values)
+            for item in left_values
+        )
+    return held or _apart(left_values, right_values)
 
 
 def _ordered(left: object, right: object, operation: str) -> bool:
@@ -724,6 +787,8 @@ class AttributeRef:
     path: str
 
     def __post_init__(self) -> None:
+        if not isinstance(self.path, str):
+            raise TypeError("An attribute path is text. Pass the value of an Enum member.")
         if not self.path or any(not part for part in self.path.split(".")):
             raise ValueError("Attribute paths must contain non-empty dot-separated segments.")
         object.__setattr__(self, "path", _plain_text(self.path))
@@ -835,16 +900,21 @@ class AttributeRef:
         return self.compare("not_exists")
 
 
+def _attribute(source: AttributeSource, path: str) -> AttributeRef:
+    # In an f-string a member of an enum can be "Field.STATUS", whatever its value is.
+    return AttributeRef(source, f"attributes.{AttributeRef(source, path).path}")
+
+
 def SubjectAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.SUBJECT, f"attributes.{_as_text(path)}")
+    return _attribute(AttributeSource.SUBJECT, path)
 
 
 def ResourceAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.RESOURCE, f"attributes.{_as_text(path)}")
+    return _attribute(AttributeSource.RESOURCE, path)
 
 
 def ActionAttribute(path: str) -> AttributeRef:
-    return AttributeRef(AttributeSource.ACTION, f"attributes.{_as_text(path)}")
+    return _attribute(AttributeSource.ACTION, path)
 
 
 def ContextAttribute(path: str) -> AttributeRef:

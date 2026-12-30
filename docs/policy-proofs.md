@@ -207,6 +207,7 @@ Anything else makes the answer `unknown`, with the reason in `limits`:
 - lists or objects that are compared as one value: `eq` with a list, a list
   that is looked for in another list, or an attribute that one policy reads as
   a list and another one compares with an attribute;
+- a member of an [ordinary enum](abac.md#ordinary-enums) in a policy;
 - more than four lists that are compared with each other;
 - an attribute that lies inside another one that is also read
   (`context.device` and `context.device.id`);

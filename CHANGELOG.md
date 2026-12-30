@@ -125,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values differ or are absent, such as `status neq "archived"`, which allows
   every other value and a null. It is a note, so it changes the exit status
   of `accessgate lint` only with `--strict`.
+- Lint note `enum-literal`: a policy in Python that compares with a member of
+  an ordinary `Enum`, which equals only itself and never its value.
 - Reports for CI: `accessgate test --junit` prints a JUnit XML report with one
   test for each case (and, with `--require-exercised` or `--min-coverage`,
   one for each unexercised policy and for the percentage), and
@@ -429,6 +431,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   condition were accepted, and the policy then failed for every request, which
   the engine denies by default. An application that has such a policy now
   fails at start.
+- A comparison of a member of an ordinary `Enum` with anything but a null or a
+  member of the same enum causes a `FutureWarning`. A member of
+  `class Status(Enum)`, as SQLAlchemy's documentation writes it, equals only
+  itself. So a rule that denies what is `"archived"` lets a document pass that
+  holds `Status.ARCHIVED`, and `status neq "archived"` allows it. Decisions
+  stay as they are, and AccessGate 2.0 will find such a comparison
+  indeterminate, which denies by default. `warnings.filterwarnings("error",
+  "A condition compares a member", FutureWarning)` has that effect today. This
+  is so in every version; pass `.value`, or derive the class from `str` too.
+  See "Ordinary enums" in `docs/abac.md`.
+- An attribute named by anything but text raises `TypeError`.
+  `ResourceAttribute(Field.STATUS)` with a member of `class Field(Enum)` read
+  `resource.attributes.Field.STATUS`, which no request has, so an allow rule
+  allowed nothing and a deny rule that abstains when an attribute is missing
+  never denied. An application that has such a policy now fails at start.
 - Decisions of attribute policies are about twice as fast, with the same
   results: four policies with six comparisons took 27 instead of 63
   microseconds on the machine it was measured on. How many roles a subject has

@@ -235,9 +235,10 @@ it never equals `subject.id`.
 declare `integer`.
 
 **Text enums.** A member of one is [its text](abac.md#text-enums), so it
-conforms to `string` and to an `enum` with that text. A schema that is made in
-Python can take the names and values from the application, and
-`schema.to_dict()` is the document for a file:
+conforms to `string` and to an `enum` with that text. A member of an
+[ordinary enum](abac.md#ordinary-enums) conforms to neither: pass its `value`.
+A schema that is made in Python can take the names and values from the
+application, and `schema.to_dict()` is the document for a file:
 
 ```python
 schema = RequestSchema(

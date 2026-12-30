@@ -233,6 +233,7 @@ literal value from a policy.
 | `undeclared-value` | warning | *New after 1.2, with a request schema.* A role, a resource kind, an action or a value that does not exist. |
 | `undeclared-action` | warning | *New after 1.2, with a request schema.* A policy for an action that does not exist. |
 | `grant-by-exclusion` | note | *New after 1.2.* A grant whose condition asks only that values differ or are absent (`neq`, `not_in`, `not_contains`, `not_exists`, or a negation of their opposites), such as `status neq "archived"`. Every other value is allowed, and so is a null: `null` is not `"archived"`. Require what the request must be and exclude with a deny rule. A grant that also requires something (`all_of` with a role) is not reported. |
+| `enum-literal` | note | *New after 1.2.* A comparison with a member of an [ordinary enum](abac.md#ordinary-enums). It equals that member alone and never its value, and no policy document can contain it. |
 
 A warning is something that cannot do what it was written to do. A note is a
 choice that is sometimes right: filter the codes you have reviewed, and never
