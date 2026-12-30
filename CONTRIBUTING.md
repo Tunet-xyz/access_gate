@@ -23,5 +23,11 @@ not run automatically on pull requests: only the owner starts the manual
 workflows, so include the commands you ran locally and their results. Do not
 ask an automated agent to approve or merge its own work.
 
+The tests of resource filters use SQLite. After a change to one of the two
+database adapters, run them on a server too: name its database in
+`ACCESS_GATE_TEST_DATABASE`, as `tests/conftest.py` shows, and run
+`python -m pytest tests/test_filtering_databases.py tests/test_filtering_related.py`.
+Use an empty database: the tests make tables there and drop them.
+
 See [VERSIONING.md](VERSIONING.md) for the common versioning and release policy
 and the README's development instructions for this package's local checks.

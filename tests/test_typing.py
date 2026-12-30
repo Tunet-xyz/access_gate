@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 mypy_api = pytest.importorskip("mypy.api")
+pytest.importorskip("sqlalchemy")
 
 ROOT = Path(__file__).resolve().parents[1]
 

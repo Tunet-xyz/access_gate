@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Final, cast
 from .abac import (
     _BUILTIN_OPERATORS,
     _LIST_OPERATORS,
+    MAX_COLLECTION_ITEMS,
     MISSING,
     AllOf,
     AnyOf,
@@ -44,6 +45,8 @@ from .abac import (
     Not,
     Operand,
     OperatorRegistry,
+    _ComparisonBudget,
+    _exact_key_set,
     _rests_on_null,
 )
 from .engine import AuthorizationEngine, ErrorMode
@@ -82,6 +85,11 @@ __all__ = [
 ]
 
 MAX_IN_VALUES: Final = 1_000
+# A stored list that has to hold all of these values takes a test for each.
+_MAX_REQUIRED_VALUES: Final = 100
+# The most that a list of 10,000 integers of 64 bits takes from the budget the
+# engine has for one comparison: at most ten of them have the same hash.
+_COST_OF_A_STORED_LIST: Final = 90_000
 _INT64_MIN: Final = -(2**63)
 _INT64_MAX: Final = 2**63 - 1
 _CANONICAL_INTEGER: Final = re.compile(r"(?:0|-?[1-9][0-9]*)")
@@ -133,6 +141,11 @@ def _name(value: object, what: str) -> str:
 class ResourceField:
     """One stored column: its name for the translator, its type, and whether it can be null.
 
+    With ``many=True`` the attribute is a list of values of that type: the
+    people a document is shared with, its groups, its labels. ``column`` then
+    names what holds them, an array or related rows. The list has no null in
+    it, and its order does not count.
+
     Declare ``nullable=False`` only for a column the database itself keeps
     non-null. A null in a column declared non-null is not matched correctly.
     """
@@ -140,6 +153,7 @@ class ResourceField:
     column: str
     type: FieldType
     nullable: bool = True
+    many: bool = False
 
     def __post_init__(self) -> None:
         _name(self.column, "column")
@@ -147,6 +161,8 @@ class ResourceField:
             raise TypeError("type must be a FieldType value.")
         if not isinstance(self.nullable, bool):
             raise TypeError("nullable must be a boolean.")
+        if not isinstance(self.many, bool):
+            raise TypeError("many must be a boolean.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +205,7 @@ class ResourceSchema:
         if self.identifier is not None:
             if not isinstance(self.identifier, ResourceField):
                 raise TypeError("identifier must be a ResourceField or None.")
-            if self.identifier.type not in _TEXT_TYPES:
+            if self.identifier.type not in _TEXT_TYPES or self.identifier.many:
                 raise ValueError(
                     "identifier must have a text form: resource.id is always a string."
                 )
@@ -202,6 +218,41 @@ class ResourceSchema:
             raise ValueError("An attribute cannot be both declared and absent.")
         object.__setattr__(self, "attributes", MappingProxyType(attributes))
         object.__setattr__(self, "absent", absent)
+
+    def resource(self, stored: Mapping[str, object], identifier: object = None) -> Resource:
+        """The resource that a row with these stored values is to the policies.
+
+        ``stored`` holds the value of each declared attribute as its column
+        stores it, and ``identifier`` that of the key: the integer ``7``
+        where the attribute is the text ``"7"``, a ``uuid.UUID``, ``None``
+        for a null, a list (or any other iterable) for a field that holds
+        many. What else ``stored`` holds is left out. A value that is missing
+        or that its column cannot store raises ``ValueError``. A row that is
+        not stored yet has no ``identifier``.
+
+        Build the resources you pass to ``decide()`` with it, and they have
+        the form that the filter takes them to have.
+        """
+
+        if not isinstance(stored, Mapping):
+            raise TypeError("stored must map attribute names to stored values.")
+        attributes: dict[str, object] = {}
+        for name, column in self.attributes.items():
+            if name not in stored:
+                raise ValueError(f"stored has no value for the attribute {name!r}.")
+            attributes[name] = _attribute_value(column, stored[name], f"The value of {name!r}")
+        identity: object
+        if identifier is None:
+            identity = None
+        elif self.identifier is not None:
+            identity = _attribute_value(self.identifier, identifier, "The identifier")
+        elif isinstance(identifier, str):
+            identity = identifier
+        elif type(identifier) is int or isinstance(identifier, uuid.UUID):
+            identity = str(identifier)
+        else:
+            raise ValueError("The identifier must be a string, an integer, a UUID or None.")
+        return Resource(self.kind, cast("str | None", identity), attributes)
 
 
 # -- the filter: a condition on stored values --------------------------------
@@ -229,8 +280,14 @@ _COMPLEMENT: Final = MappingProxyType(
         "lt": "gte",
         "any": "none",
         "none": "any",
+        "overlaps": "disjoint",
+        "disjoint": "overlaps",
+        "within": "beyond",
+        "beyond": "within",
     }
 )
+_OF_LISTS: Final = frozenset({"overlaps", "disjoint", "within", "beyond"})
+_WITH_VALUES: Final = _OF_LISTS | {"in", "not_in"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +299,12 @@ class FieldTest:
     value). ``value`` is in the column's own type (an ``int`` for
     ``INTEGER_TEXT``, a ``uuid.UUID`` for ``UUID_TEXT``), a tuple of such
     values for ``in`` and ``not_in``, and ``None`` for ``any`` and ``none``.
+
+    A field that holds many has tests of its own, each with a tuple of values:
+    ``overlaps`` (its list has one of them, or more), ``disjoint`` (it has
+    none of them), ``within`` (it has nothing but them, and may be empty) and
+    ``beyond`` (it has something else). Of the others it has only ``any`` and
+    ``none``, which ask whether there is a list, not whether it is empty.
 
     The operator speaks for non-null values only. A null matches exactly when
     ``matches_null`` is true, whatever the operator; so ``ne`` and ``not_in``
@@ -367,10 +430,18 @@ def _holds(predicate: Predicate, stored: Callable[[FieldTest], object]) -> bool:
         return value == predicate.value
     if operator == "ne":
         return value != predicate.value
-    if operator == "in":
-        return value in cast(tuple[object, ...], predicate.value)
-    if operator == "not_in":
-        return value not in cast(tuple[object, ...], predicate.value)
+    if operator in _WITH_VALUES:
+        values = cast(tuple[object, ...], predicate.value)
+        if operator == "in":
+            return value in values
+        if operator == "not_in":
+            return value not in values
+        held = frozenset(cast(tuple[object, ...], value))
+        if operator == "overlaps":
+            return not held.isdisjoint(values)
+        if operator == "disjoint":
+            return held.isdisjoint(values)
+        return held.issubset(values) is (operator == "within")
     left, right = cast(int, value), cast(int, predicate.value)
     if operator == "gt":
         return left > right
@@ -385,29 +456,84 @@ def _in_range(value: int) -> bool:
     return _INT64_MIN <= value <= _INT64_MAX
 
 
-def _stored_value(column: ResourceField, value: object, what: str) -> object:
-    """The column value behind a resource attribute value, or ``ValueError``."""
+def _fitting(values: object, bits: int) -> list[object]:
+    """The values of a test without the integers that so many bits cannot hold.
 
-    if value is None:
-        if column.nullable:
-            return None
-    elif column.type is FieldType.STRING:
-        if isinstance(value, str):
-            return _plain_text(value)
-    elif column.type is FieldType.BOOLEAN:
-        if type(value) is bool:
-            return value
-    elif column.type is FieldType.INTEGER:
-        if type(value) is int and _in_range(value):
-            return value
-    else:
-        target = _equal_target(column.type, value)
-        if target is not _NOTHING:
-            return target
-    raise ValueError(f"{what} does not have the form its schema declares ({column.type.value}).")
+    PostgreSQL refuses to compare an array with an item that is none of its type.
+    """
+
+    return [
+        value
+        for value in cast(tuple[object, ...], values)
+        if not isinstance(value, int) or -(2 ** (bits - 1)) <= value < 2 ** (bits - 1)
+    ]
 
 
 _NOTHING: Final = object()
+
+
+def _stored_item(column_type: FieldType, value: object) -> object:
+    """The column value behind one attribute value that is no null, or ``_NOTHING``."""
+
+    if column_type is FieldType.INTEGER:
+        # Unlike a number a policy names, an attribute is the integer itself.
+        return value if type(value) is int and _in_range(value) else _NOTHING
+    return _equal_target(column_type, value)
+
+
+def _attribute_item(column_type: FieldType, stored: object) -> object:
+    """The attribute value behind one stored value that is no null, or ``_NOTHING``."""
+
+    if column_type is FieldType.INTEGER_TEXT:
+        return str(stored) if type(stored) is int and _in_range(stored) else _NOTHING
+    if column_type is FieldType.UUID_TEXT:
+        return str(stored) if isinstance(stored, uuid.UUID) else _NOTHING
+    return _stored_item(column_type, stored)
+
+
+def _converted(
+    column: ResourceField,
+    value: object,
+    what: str,
+    item: Callable[[FieldType, object], object],
+    form: str,
+) -> object:
+    """``value`` with ``item`` applied to it, or to each value in a list of them."""
+
+    found: object = _NOTHING
+    if value is None:
+        found = None if column.nullable else _NOTHING
+    elif not column.many:
+        found = item(column.type, value)
+    elif isinstance(value, Iterable) and not isinstance(value, str | bytes | Mapping):
+        items = tuple(item(column.type, one) for one in islice(value, MAX_COLLECTION_ITEMS + 1))
+        if len(items) > MAX_COLLECTION_ITEMS:
+            raise ValueError(
+                f"{what} has more than {MAX_COLLECTION_ITEMS:,} items, "
+                "which is more than a policy compares."
+            )
+        if all(one is not _NOTHING for one in items):
+            found = items
+    if found is _NOTHING:
+        several = "a list of " if column.many else ""
+        raise ValueError(f"{what} {form} ({several}{column.type.value}).")
+    return found
+
+
+def _stored_value(column: ResourceField, value: object, what: str) -> object:
+    """The column value behind a resource attribute value, or ``ValueError``."""
+
+    return _converted(
+        column, value, what, _stored_item, "does not have the form its schema declares"
+    )
+
+
+def _attribute_value(column: ResourceField, stored: object, what: str) -> object:
+    """The resource attribute value behind a column value, or ``ValueError``."""
+
+    return _converted(
+        column, stored, what, _attribute_item, "is not one that its column stores"
+    )
 
 
 def _equal_target(column_type: FieldType, known: object) -> object:
@@ -473,21 +599,28 @@ def _sort_key(value: object) -> tuple[str, object]:
     return (type(value).__name__, value.int if isinstance(value, uuid.UUID) else value)
 
 
-def _listed_rows(column_type: FieldType, values: Iterable[object], max_in_values: int) -> _Rows:
-    """The column values whose attribute form equals one of ``values``, as one test."""
+def _targets(
+    column_type: FieldType, values: Iterable[object], max_in_values: int
+) -> tuple[object, ...]:
+    """The column values whose attribute form equals one of ``values``."""
 
     targets = {_equal_target(column_type, value) for value in values}
     targets.discard(_NOTHING)
-    if not targets:
-        return _NO_ROWS
-    if len(targets) == 1:
-        return ("eq", next(iter(targets)))
     if len(targets) > max_in_values:
         raise FilterNotSupported(
             f"it compares a stored attribute with {len(targets)} values; "
             f"the limit is {max_in_values}."
         )
-    return ("in", tuple(sorted(targets, key=_sort_key)))
+    return tuple(sorted(targets, key=_sort_key))
+
+
+def _listed_rows(column_type: FieldType, values: Iterable[object], max_in_values: int) -> _Rows:
+    """The column values whose attribute form equals one of ``values``, as one test."""
+
+    targets = _targets(column_type, values, max_in_values)
+    if len(targets) > 1:
+        return ("in", targets)
+    return ("eq", targets[0]) if targets else _NO_ROWS
 
 
 # -- partial evaluation -------------------------------------------------------
@@ -514,6 +647,15 @@ _CONSTANT: Final = MappingProxyType(
 )
 _NEGATED: Final = MappingProxyType({"neq": "eq", "not_in": "in", "not_contains": "contains"})
 _FLIPPED: Final = MappingProxyType({"gt": "lt", "gte": "lte", "lt": "gt", "lte": "gte"})
+# The same for a stored list; eq and intersects read alike from both sides.
+_FLIPPED_LISTS: Final = MappingProxyType(
+    {
+        "in": "contains",
+        "contains": "in",
+        "subset_of": "superset_of",
+        "superset_of": "subset_of",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,7 +746,7 @@ class _Evaluator:
             raise FilterNotSupported(
                 f"it reads resource.attributes.{name}, which the schema does not declare."
             )
-        # Declared attributes are scalars, so nothing lies below them either.
+        # A declared attribute is a scalar or a list, so nothing lies below it either.
         return _Stored(name, column) if len(segments) == 2 else _missing()
 
     def _comparison(self, comparison: Comparison) -> _Tri:
@@ -668,32 +810,88 @@ class _Evaluator:
             if column.nullable
             else ConditionState.INDETERMINATE
         )
-        rows: _Rows | None
+
+        def tests(rows: Iterable[_Rows], state: ConditionState) -> list[Predicate]:
+            null = null_state is state
+            return [_test(stored.attribute, column, *row, matches_null=null) for row in rows]
+
         # Whether a built-in operator fails never depends on which non-null
-        # scalar it is given, only on its type and on the other operand.
+        # scalar it is given, only on its type and on the other operand; nor on
+        # which list, if _list_rows() lets that other operand pass.
         sample = _sample_attribute(column.type, 0)
-        if self._state(operator, sample, known, stored_on_left) is ConditionState.INDETERMINATE:
-            rows = None
-        else:
-            rows = self._rows(_NEGATED.get(operator, operator), column, known, stored_on_left)
-            if operator in _NEGATED:
-                rows = (_COMPLEMENT[rows[0]], rows[1])
-        match_rows = _NO_ROWS if rows is None else rows
-        no_match_rows = _NO_ROWS if rows is None else (_COMPLEMENT[rows[0]], rows[1])
-        return _Tri(
-            _test(
-                stored.attribute,
-                column,
-                *match_rows,
-                matches_null=null_state is ConditionState.MATCH,
-            ),
-            _test(
-                stored.attribute,
-                column,
-                *no_match_rows,
-                matches_null=null_state is ConditionState.NO_MATCH,
-            ),
+        if (
+            self._state(operator, (sample,) if column.many else sample, known, stored_on_left)
+            is ConditionState.INDETERMINATE
+        ):
+            return _Tri(
+                _all(*tests([_NO_ROWS], ConditionState.MATCH)),
+                _all(*tests([_NO_ROWS], ConditionState.NO_MATCH)),
+            )
+        positive = _NEGATED.get(operator, operator)
+        rows = (
+            self._list_rows(positive, column, known, stored_on_left)
+            if column.many
+            else [self._rows(positive, column, known, stored_on_left)]
         )
+        # Where each of these tests holds, and where one of them does not.
+        others = [(_COMPLEMENT[name], value) for name, value in rows]
+        if operator in _NEGATED:
+            return _Tri(
+                _any(*tests(others, ConditionState.MATCH)),
+                _all(*tests(rows, ConditionState.NO_MATCH)),
+            )
+        return _Tri(
+            _all(*tests(rows, ConditionState.MATCH)),
+            _any(*tests(others, ConditionState.NO_MATCH)),
+        )
+
+    def _list_rows(
+        self, operator: str, column: ResourceField, known: _Known, stored_on_left: bool
+    ) -> list[_Rows]:
+        """The stored lists for which the comparison matches: those that pass each test."""
+
+        if not stored_on_left:
+            operator = _FLIPPED_LISTS.get(operator, operator)
+        if operator in {"eq", "in"}:
+            others = [known.value] if operator == "eq" else cast(Iterable[object], known.value)
+            if any(isinstance(other, tuple | frozenset) for other in others):
+                raise FilterNotSupported(
+                    "it compares a stored list with a list as a whole. Use contains, "
+                    "intersects, subset_of or superset_of."
+                )
+            return [_NO_ROWS]
+        if operator == "contains":
+            values = [known.value]
+        else:
+            values = list(cast(Collection[object], known.value))
+            # The engine bounds what a comparison of two lists may cost, and
+            # one of too many comparisons fails. Which stored list is one too
+            # many no query can tell, so none may be.
+            budget = _ComparisonBudget()
+            if (
+                _exact_key_set(values, budget) is None
+                or budget.remaining < _COST_OF_A_STORED_LIST
+            ):
+                raise FilterNotSupported(
+                    "it compares a stored list with values that the engine cannot compare "
+                    "with every list."
+                )
+        if operator == "superset_of":
+            required = {_equal_target(column.type, value) for value in values}
+            if _NOTHING in required:
+                return [_NO_ROWS]
+            if len(required) > _MAX_REQUIRED_VALUES:
+                raise FilterNotSupported(
+                    f"it requires {len(required)} values in a stored list; "
+                    f"the limit is {_MAX_REQUIRED_VALUES}."
+                )
+            return [("overlaps", (value,)) for value in sorted(required, key=_sort_key)] or [
+                _ALL_ROWS
+            ]
+        targets = _targets(column.type, values, self.max_in_values)
+        if operator == "subset_of":
+            return [("within", targets)]
+        return [("overlaps", targets) if targets else _NO_ROWS]
 
     def _rows(
         self, operator: str, column: ResourceField, known: _Known, stored_on_left: bool
@@ -730,7 +928,7 @@ class _Evaluator:
         samples: list[object] = [_sample_attribute(column.type, number) for number in (0, 1, 2)]
         candidates: list[object] = [known.value]
         if isinstance(known.value, Collection) and not isinstance(known.value, str | bytes):
-            candidates.extend(islice(iter(known.value), 16))
+            candidates.extend(islice(iter(known.value), 6 if column.many else 16))
         for candidate in candidates:
             if column.type is FieldType.INTEGER:
                 if (
@@ -746,6 +944,16 @@ class _Evaluator:
                 target = _equal_target(column.type, candidate)
                 if target is not _NOTHING:
                     samples.append(candidate)
+        if column.many:
+            # No item, each one alone and with one more, and all of them.
+            strange, *listed = samples[2:]
+            samples = [
+                (),
+                *((item,) for item in samples),
+                *((item, strange) for item in listed),
+                tuple(listed),
+                tuple(samples),
+            ]
         if column.nullable:
             samples.append(None)
         for sample in samples:
@@ -825,7 +1033,7 @@ def _text_equals(
             f"it reads resource.attributes.{attribute}, which the schema does not declare.",
             policy=policy,
         )
-    if column.type not in _TEXT_TYPES:
+    if column.many or column.type not in _TEXT_TYPES:
         # The policy requires a string attribute; this one never is.
         return NEVER
     target = _equal_target(column.type, value)
@@ -864,11 +1072,20 @@ def _conforming(
         declared.check(value, attribute, check)
         return not check.found
 
-    if declared.values is not None:
+    sample = _sample_attribute(column.type, 0)
+    if column.many:
+        items = declared.items
+        if not conforms(()):
+            rows = _NO_ROWS
+        elif items is not None and items.values is not None:
+            rows = ("within", _targets(column.type, items.values, max_in))
+        else:
+            rows = _ALL_ROWS if conforms((sample,)) else ("within", ())
+    elif declared.values is not None:
         rows = _listed_rows(column.type, declared.values, max_in)
     else:
         # Without a list of values only the type counts, and a column has one.
-        rows = _ALL_ROWS if conforms(_sample_attribute(column.type, 0)) else _NO_ROWS
+        rows = _ALL_ROWS if conforms(sample) else _NO_ROWS
     return _test(attribute, column, *rows, matches_null=conforms(None))
 
 
@@ -895,7 +1112,8 @@ def _request_schema_policy(
         else:
             part = _conforming(name, column, declared, max_in)
         if part == NEVER:
-            wrong[name] = _sample_attribute(column.type, 0)
+            sample = _sample_attribute(column.type, 0)
+            wrong[name] = (sample,) if column.many else sample
         parts.append(part)
 
     def violations(suggest: bool) -> list[SchemaViolation]:
@@ -1015,7 +1233,7 @@ def _describe(predicate: Predicate) -> str:
             return f"{name} is not null"
         size = (
             f"[{len(cast(tuple[object, ...], predicate.value))}]"
-            if predicate.operator in {"in", "not_in"}
+            if predicate.operator in _WITH_VALUES
             else ""
         )
         text = f"{name} {predicate.operator} ?{size}"

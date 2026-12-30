@@ -7,8 +7,8 @@ the resulting filter::
     DOCUMENTS = model_schema(
         Document,
         kind="document",
-        attributes={"owner_id": "owner", "status": "status"},
-        text=("owner_id",),   # resources carry str(owner_id)
+        attributes={"owner_id": "owner", "status": "status", "readers": "shared_with"},
+        text=("owner_id", "readers"),   # resources carry str(owner_id)
     )
 
     def visible_documents(engine, subject):
@@ -16,18 +16,38 @@ the resulting filter::
         return filter_queryset(Document.objects.all(), rows)
 
 The attribute values your code passes to ``decide()`` for one object must be
-the column values this schema names, in the form its types describe.
+the column values this schema names, in the form its types describe:
+``model_resource(document, DOCUMENTS)`` reads them.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from typing import Any, cast
+import sys
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, TypeVar, cast
 
+from django.apps import apps
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import models
-from django.db.models import Q, QuerySet
+from django.db.models import (
+    Case,
+    Exists,
+    ExpressionWrapper,
+    F,
+    Func,
+    OuterRef,
+    Q,
+    QuerySet,
+    Value,
+    When,
+    lookups,
+)
 
+from ..abac import MAX_COLLECTION_ITEMS
 from ..filtering import (
+    _OF_LISTS,
     AllTests,
     Constant,
     FieldTest,
@@ -37,9 +57,21 @@ from ..filtering import (
     ResourceField,
     ResourceFilter,
     ResourceSchema,
+    _fitting,
 )
+from ..types import Resource
 
-__all__ = ["filter_queryset", "model_schema", "to_q"]
+__all__ = [
+    "ModelSchema",
+    "RelatedValues",
+    "filter_queryset",
+    "model_resource",
+    "model_schema",
+    "related",
+    "to_q",
+]
+
+_Queryset = TypeVar("_Queryset", bound="QuerySet[Any]")
 
 # Exact classes only: a subclass may store or return another form of the value.
 _INTEGER_FIELDS = (
@@ -53,6 +85,14 @@ _INTEGER_FIELDS = (
     models.PositiveBigIntegerField,
     models.PositiveSmallIntegerField,
 )
+_BITS = {
+    models.SmallAutoField: 16,
+    models.SmallIntegerField: 16,
+    models.PositiveSmallIntegerField: 16,
+    models.AutoField: 32,
+    models.IntegerField: 32,
+    models.PositiveIntegerField: 32,
+}
 _STRING_FIELDS = (
     models.CharField,
     models.TextField,
@@ -60,18 +100,88 @@ _STRING_FIELDS = (
     models.EmailField,
     models.URLField,
 )
+_RELATIONS = (models.ForeignKey, models.ManyToManyField, models.ManyToOneRel, models.ManyToManyRel)
+_VALUE = "access_gate_value"
+_NOT_NULL = {f"{_VALUE}__isnull": False}
+# Every row. An empty Q() is that as well, but only alone: Q() | other is other.
+_ALL = ~Q(pk__in=[])
 
 
-def _field(model: type[models.Model], name: str) -> Any:
-    if name == "pk" and model._meta.pk is not None:
-        return model._meta.pk
-    try:
-        field: Any = model._meta.get_field(name)
-    except Exception:
-        raise ValueError(f"{model.__name__} has no field {name!r}.") from None
-    if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
-        raise ValueError(f"{model.__name__}.{name} is not a column of this model.")
-    return field
+@dataclass(frozen=True, slots=True)
+class ModelSchema(ResourceSchema):
+    """What :func:`model_schema` returns: a ``ResourceSchema`` that knows its model."""
+
+    model: type[models.Model] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _OfSomeRows(ResourceField):
+    """A list of what related rows hold, of those that meet the condition."""
+
+    condition: Q = field(default_factory=Q)
+
+
+def _condition(column: ResourceField) -> Q | None:
+    return column.condition if isinstance(column, _OfSomeRows) else None
+
+
+@dataclass(frozen=True, slots=True)
+class RelatedValues:
+    """What :func:`related` returns: a path to related rows, and which of them count."""
+
+    path: str
+    condition: Q
+
+
+def related(path: str, condition: Q) -> RelatedValues:
+    """The values of only some of the related rows, for :func:`model_schema`.
+
+    ``condition`` is about the rows that the first relation to many on the
+    path leads to, and says which of them count::
+
+        related("shares__user", Q(revoked=False, expires_at__gt=Now()))
+        related("shared_with", Q(is_active=True))
+
+    A schema is made once, so a time in it has to be the database's ``Now()``:
+    ``timezone.now()`` would stay the time at which the process began.
+    """
+
+    if not isinstance(path, str) or not isinstance(condition, Q):
+        raise TypeError('related() requires a path and a Q object, as in related("shares", Q()).')
+    return RelatedValues(path, condition)
+
+
+def _steps(model: type[models.Model], path: str) -> list[Any]:
+    """The fields and relations on a path such as ``"project__tenant_id"``."""
+
+    found: list[Any] = []
+    at: Any = model
+    for name in path.split("__"):
+        if at is None:
+            raise ValueError(f"{model.__name__}.{path}: {found[-1].name!r} is not a relation.")
+        if name == "pk" and at._meta.pk is not None:
+            field: Any = at._meta.pk
+        else:
+            try:
+                field = at._meta.get_field(name)
+            except Exception:
+                yet = (
+                    ""
+                    if apps.models_ready
+                    else " Django is still loading the models, and does not know what refers to "
+                    "them: make the schema in a module other than models.py."
+                )
+                raise ValueError(f"{at.__name__} has no field {name!r}.{yet}") from None
+        related = isinstance(field, _RELATIONS)
+        if not related and (field.is_relation or not getattr(field, "concrete", False)):
+            raise ValueError(f"{at.__name__}.{name} is not a column of this model.")
+        found.append(field)
+        at = field.related_model if related else None
+    return found
+
+
+def _has_many(step: Any) -> bool:
+    return bool(step.many_to_many or step.one_to_many)
 
 
 def _stored_kind(field: Any) -> type:
@@ -80,32 +190,64 @@ def _stored_kind(field: Any) -> type:
     return type(field)
 
 
-def _column(model: type[models.Model], name: str, *, text: bool) -> ResourceField:
-    field = _field(model, name)
-    column = cast(str, field.attname)
-    nullable = bool(field.null)
+def _arrays() -> Any:
+    """Django's module for array columns, or ``None`` if no model can have one."""
+
+    return sys.modules.get("django.contrib.postgres.fields.array")
+
+
+def _array(field: Any) -> Any:
+    """What a PostgreSQL array column holds, or ``None`` for any other column."""
+
+    arrays = _arrays()
+    if arrays is None or type(field) is not arrays.ArrayField:
+        return None
+    return field.base_field
+
+
+def _column(model: type[models.Model], path: str, *, text: bool) -> ResourceField:
+    steps = _steps(model, path)
+    where = f"{model.__name__}.{path}"
+    field = steps[-1]
+    many = any(map(_has_many, steps))
+    # A row that is not there has nothing: a null, or no values in a list.
+    nullable = not many and any(step.null for step in steps)
+    names = path.split("__")
+    if isinstance(field, (models.ManyToManyField, models.ManyToOneRel, models.ManyToManyRel)):
+        # A path that ends at related rows stands for their keys.
+        field = field.related_model._meta.pk
+        names.append("pk")
+    else:
+        names[-1] = field.attname
+        item = _array(field)
+        if item is not None:
+            if many or _array(item) is not None:
+                raise ValueError(
+                    f"{where} is a list of lists, which a resource filter cannot compare."
+                )
+            field, many = item, True
+    column = "__".join(names)
     kind = _stored_kind(field)
     if kind in _INTEGER_FIELDS:
         return ResourceField(
-            column, FieldType.INTEGER_TEXT if text else FieldType.INTEGER, nullable
+            column, FieldType.INTEGER_TEXT if text else FieldType.INTEGER, nullable, many
         )
     if kind is models.UUIDField:
         if not text:
             raise ValueError(
-                f"{model.__name__}.{name} is a UUID: name its attribute in text=, and give "
-                "resources str(value)."
+                f"{where} is a UUID: name its attribute in text=, and give resources str(value)."
             )
-        return ResourceField(column, FieldType.UUID_TEXT, nullable)
+        return ResourceField(column, FieldType.UUID_TEXT, nullable, many)
     if text:
-        raise ValueError(f"{model.__name__}.{name} is not an integer or UUID column.")
+        raise ValueError(f"{where} is not an integer or UUID column.")
     if kind in _STRING_FIELDS:
-        return ResourceField(column, FieldType.STRING, nullable)
+        return ResourceField(column, FieldType.STRING, nullable, many)
     if kind is models.BooleanField:
-        return ResourceField(column, FieldType.BOOLEAN, nullable)
+        return ResourceField(column, FieldType.BOOLEAN, nullable, many)
     raise ValueError(
-        f"{model.__name__}.{name} is a {kind.__name__}, which a resource filter cannot "
+        f"{where} is a {kind.__name__}, which a resource filter cannot "
         "compare. Supported: integer, text, boolean and UUID columns of Django's own "
-        "field classes, and foreign keys to them."
+        "field classes, arrays of them, and foreign keys to them."
     )
 
 
@@ -113,16 +255,25 @@ def model_schema(
     model: type[models.Model],
     *,
     kind: str,
-    attributes: Mapping[str, str] | Collection[str],
+    attributes: Mapping[str, str | RelatedValues] | Collection[str],
     identifier: str | None = None,
     text: Collection[str] = (),
     absent: Collection[str] = (),
-) -> ResourceSchema:
+) -> ModelSchema:
     """Describe ``model`` rows as resources of ``kind``.
 
     ``attributes`` maps each ``resource.attributes`` key to a model field
     name; a plain collection of names uses the same name for both. A foreign
     key is compared by its stored key (``owner`` and ``owner_id`` both work).
+
+    A path reaches a column of a related row: ``"project__tenant_id"``. If the
+    path crosses a relation to many rows, the attribute is a list of all the
+    values there are: ``"shared_with"`` of the keys of the users a document is
+    shared with, ``"groups__name"`` of the names of its groups. All related
+    rows count, one that their default manager hides included; to leave out
+    some, give :func:`related` instead of the path. An ``ArrayField`` is a list
+    as well.
+
     ``text`` names the attributes whose resources carry ``str(value)`` of an
     integer or UUID column, as in ``{"owner_id": str(document.owner_id)}``.
     ``identifier`` is the field behind ``resource.id``, which is always
@@ -133,37 +284,136 @@ def model_schema(
         raise TypeError("model must be a Django model class.")
     if isinstance(attributes, str) or isinstance(text, str):
         raise TypeError("attributes and text must be collections of names, not a string.")
-    names = (
-        dict(attributes) if isinstance(attributes, Mapping) else {name: name for name in attributes}
+    given: Mapping[str, str | RelatedValues] = (
+        attributes if isinstance(attributes, Mapping) else {name: name for name in attributes}
     )
     as_text = frozenset(text)
-    unknown = as_text - names.keys()
+    unknown = as_text - given.keys()
     if unknown:
         raise ValueError(f"text names attributes that are not declared: {sorted(unknown)}")
-    columns = {
-        attribute: _column(model, field_name, text=attribute in as_text)
-        for attribute, field_name in names.items()
-    }
+    columns: dict[str, ResourceField] = {}
+    for name, path in given.items():
+        some = path if isinstance(path, RelatedValues) else None
+        path = path.path if isinstance(path, RelatedValues) else path
+        column = _column(model, path, text=name in as_text)
+        if some is not None:
+            if not any(map(_has_many, _steps(model, path))):
+                raise ValueError(f"{model.__name__}.{path} does not lead to many rows.")
+            # A condition on a field that these rows do not have is an error
+            # here, and not in the first request.
+            _related_values(model, path, lambda key: None, some.condition)
+            column = _OfSomeRows(
+                column.column, column.type, column.nullable, column.many, some.condition
+            )
+        columns[name] = column
     identity = None
     if identifier is not None:
         # resource.id is always text: str(value) for an integer or UUID key.
-        is_string = _stored_kind(_field(model, identifier)) in _STRING_FIELDS
+        is_string = _stored_kind(_steps(model, identifier)[-1]) in _STRING_FIELDS
         identity = _column(model, identifier, text=not is_string)
-    return ResourceSchema(kind, columns, identity, frozenset(absent))
+    return ModelSchema(kind, columns, identity, frozenset(absent), model)
 
 
-def _test(test: FieldTest) -> Q:
-    column = test.field.column
+def _related_values(
+    model: type[models.Model],
+    path: str,
+    key_of: Callable[[str], object],
+    condition: Q | None = None,
+) -> QuerySet[Any]:
+    """What related rows hold at the end of ``path``, for one row of ``model``.
+
+    ``key_of`` gives what that row has at the end of another path, to which
+    the related rows refer. ``condition`` says which of them count.
+    """
+
+    steps, names = _steps(model, path), path.split("__")
+    crossing = next(position for position, step in enumerate(steps) if _has_many(step))
+    step, onward = steps[crossing], names[crossing + 1 :]
+    # Not a manager's queryset: were it to leave out a row, the list would lack
+    # its values, and "nothing but these" could be true of it.
+    counted: Any = None if condition is None else QuerySet(step.related_model).filter(condition)
+    if isinstance(step, models.ManyToOneRel):
+        others, back = step.related_model, step.field
+    else:
+        relation = step.field if isinstance(step, models.ManyToManyRel) else step
+        near, far = relation.m2m_field_name(), relation.m2m_reverse_field_name()
+        if relation is not step:
+            near, far = far, near
+        others = relation.remote_field.through
+        back, onward = others._meta.get_field(near), [far, *onward]
+    key = key_of("__".join([*names[:crossing], back.target_field.attname]))
+    rows: Any = QuerySet(others)
+    if counted is not None:
+        # The rows of a linking table count if the ones that they lead to do.
+        rows = counted if others is step.related_model else rows.filter(**{f"{far}__in": counted})
+    # To filter(), None would be every row that refers to nothing.
+    rows = rows.none() if key is None else rows.filter(**{back.attname: key}).order_by()
+    return cast("QuerySet[Any]", rows.annotate(**{_VALUE: F("__".join(onward))}))
+
+
+def _related_test(test: FieldTest, model: type[models.Model]) -> Q:
+    operator = test.operator
+    if operator in {"any", "none"}:
+        # Even of no rows there is a list, which is no null.
+        return _ALL if operator == "any" else ~_ALL
+    if operator not in _OF_LISTS:
+        raise FilterNotSupported(f"unknown filter operator {operator!r} for a list.")
+    among = {f"{_VALUE}__in": list(cast(tuple[object, ...], test.value))}
+    held = _related_values(model, test.field.column, OuterRef, _condition(test.field))
+    if operator in {"overlaps", "disjoint"}:
+        found = Q(Exists(held.filter(**among)))
+    else:
+        found = Q(Exists(held.filter(**_NOT_NULL).exclude(**among)))
+    return ~found if operator in {"disjoint", "within"} else found
+
+
+def _array_test(test: FieldTest, item: models.Field[Any, Any]) -> Q:
+    arrays, column, operator = _arrays(), F(test.field.column), test.operator
+    # PostgreSQL lets an array hold nulls, and arrays. Neither is in a list that
+    # the schema describes, so no test is true of a row with one.
+    number = models.IntegerField()
+    depth = Func(column, function="array_ndims", output_field=number)
+    null_at = Func(column, Value(None), function="array_position", output_field=number)
+    is_list = Case(
+        When(lookups.GreaterThan(depth, 1), then=Value(False)),
+        default=lookups.IsNull(null_at, True),
+        output_field=models.BooleanField(),
+    )
+    if operator == "any":
+        return Q(is_list)
+    if operator not in _OF_LISTS:
+        raise FilterNotSupported(f"unknown filter operator {operator!r} for a list.")
+    values = _fitting(test.value, _BITS.get(type(item), 64))
+    if isinstance(item, models.CharField):
+        # The values get the type of the array, and with its length PostgreSQL
+        # would cut what is longer, and then find it.
+        item = models.CharField()
+    typed = ExpressionWrapper(column, output_field=arrays.ArrayField(item))
+    if operator in {"overlaps", "disjoint"}:
+        found = Q(arrays.ArrayOverlap(typed, values))
+    else:
+        found = Q(arrays.ArrayContainedBy(typed, values))
+    return Q(is_list) & (~found if operator in {"disjoint", "beyond"} else found)
+
+
+def _test(test: FieldTest, model: type[models.Model]) -> Q:
+    column, operator = test.field.column, test.operator
+    item = _array(_steps(model, column)[-1]) if test.field.many else None
+    if test.field.many and item is None:
+        return _related_test(test, model)
     null = Q(**{f"{column}__isnull": True})
     not_null = Q(**{f"{column}__isnull": False})
-    operator = test.operator
-    if operator == "none":
-        return null
-    if operator == "any":
-        return not_null
     # Each test is false for a null unless matches_null adds it. Django's ~Q
     # already treats a null as "not equal", so ne and not_in say so explicitly.
-    if operator == "eq":
+    # So do the comparisons of size: greater than what is below all that the
+    # column can hold is, to Django, every row, one with a null included.
+    if operator == "none":
+        return null
+    if item is not None:
+        base = _array_test(test, item) & not_null
+    elif operator == "any":
+        base = not_null
+    elif operator == "eq":
         base = Q(**{column: test.value})
     elif operator == "ne":
         base = ~Q(**{column: test.value}) & not_null
@@ -172,34 +422,160 @@ def _test(test: FieldTest) -> Q:
     elif operator == "not_in":
         base = ~Q(**{f"{column}__in": list(cast(tuple[object, ...], test.value))}) & not_null
     elif operator in {"gt", "gte", "lt", "lte"}:
-        base = Q(**{f"{column}__{operator}": test.value})
+        base = Q(**{f"{column}__{operator}": test.value}) & not_null
     else:
         raise FilterNotSupported(f"unknown filter operator {operator!r}.")
     return base | null if test.matches_null else base
 
 
-def to_q(predicate: Predicate) -> Q:
-    """Turn a filter's predicate into a ``Q`` object."""
-
+def _to_q(predicate: Predicate, model: type[models.Model]) -> Q:
     if isinstance(predicate, Constant):
-        # An empty Q matches every row; pk__in=[] matches none.
-        return Q() if predicate.value else Q(pk__in=[])
+        return _ALL if predicate.value else ~_ALL
     if isinstance(predicate, FieldTest):
-        return _test(predicate)
-    parts = [to_q(part) for part in predicate.parts]
+        return _test(predicate, model)
+    parts = [_to_q(part, model) for part in predicate.parts]
     combined = parts[0]
     for part in parts[1:]:
         combined = combined & part if isinstance(predicate, AllTests) else combined | part
     return combined
 
 
-def filter_queryset(queryset: QuerySet[Any], rows: ResourceFilter) -> QuerySet[Any]:
-    """Return the part of ``queryset`` the filter matches."""
+def to_q(rows: ResourceFilter, model: type[models.Model] | None = None) -> Q:
+    """The filter as a ``Q`` object, only for a queryset of the schema's model.
+
+    On another model, what it says of related rows would be about the row that
+    happens to have the same key, and an annotation of the queryset can take
+    the place of a column. :func:`filter_queryset` checks both.
+
+    A schema that :func:`model_schema` built knows its model; give ``model``
+    for any other schema.
+    """
+
+    if not isinstance(rows, ResourceFilter):
+        raise TypeError("to_q requires a ResourceFilter.")
+    described = rows.schema.model if isinstance(rows.schema, ModelSchema) else None
+    model = model or described
+    if model is None:
+        raise TypeError("to_q needs the model whose rows the schema describes.")
+    if described is not None and not issubclass(
+        model._meta.concrete_model or model, described._meta.concrete_model or described
+    ):
+        raise TypeError(f"The filter is for rows of {described.__name__}, not of {model.__name__}.")
+    return _to_q(rows.predicate, model)
+
+
+def _paths(schema: ResourceSchema, model: type[models.Model]) -> list[str]:
+    """What a filter of this schema can read of a row, keys to related rows included."""
+
+    columns = list(schema.attributes.values())
+    if schema.identifier is not None:
+        columns.append(schema.identifier)
+    found = [column.column for column in columns]
+    for path in tuple(found):
+        if any(map(_has_many, _steps(model, path))):
+            _related_values(model, path, found.append)
+    return found
+
+
+def filter_queryset(queryset: _Queryset, rows: ResourceFilter) -> _Queryset:
+    """Return the part of ``queryset`` the filter matches.
+
+    Raises ``ValueError`` if an annotation of the queryset has the name of a
+    column that the schema reads, because Django would then compare what was
+    annotated instead of what is stored. Filter first, and annotate the result.
+    """
 
     if not isinstance(rows, ResourceFilter):
         raise TypeError("filter_queryset requires a ResourceFilter.")
-    if rows.is_never:
-        return cast("QuerySet[Any]", queryset.none())
+    if not isinstance(queryset, QuerySet):
+        raise TypeError("filter_queryset requires a queryset, as Document.objects.all() is.")
+    matching = to_q(rows, queryset.model)
+    if queryset.query.annotations:
+        for path in _paths(rows.schema, queryset.model):
+            names = path.split("__")
+            for count in range(1, len(names) + 1):
+                name = "__".join(names[:count])
+                if name in queryset.query.annotations:
+                    raise ValueError(
+                        f"The queryset has an annotation {name!r}, which hides the column of "
+                        "that name from the filter. Filter first, and annotate the result."
+                    )
     if rows.is_always:
         return queryset
-    return cast("QuerySet[Any]", queryset.filter(to_q(rows.predicate)))
+    kept = queryset.none() if rows.is_never else queryset.filter(matching)
+    return cast("_Queryset", kept)
+
+
+def _next(value: Any, step: Any) -> Any:
+    """The row that a relation to one row leads to, or ``None``."""
+
+    try:
+        return getattr(value, step.name if step.concrete else step.get_accessor_name())
+    except ObjectDoesNotExist:
+        model = step.related_model
+        if type(model._base_manager) is models.Manager:
+            return None
+    # A manager may have left it out. The database has it, and so has the filter.
+    if step.concrete:
+        near, far = step.attname, step.target_field.attname
+    else:
+        near, far = step.field.target_field.attname, step.field.attname
+    key = getattr(value, near)
+    rows: Any = QuerySet(model)
+    return None if key is None else rows.using(value._state.db).filter(**{far: key}).first()
+
+
+def _read(instance: Any, path: str, condition: Q | None = None) -> object:
+    """What one object has at the end of ``path``, as its column stores it."""
+
+    model, value = type(instance), instance
+    steps = _steps(model, path)
+    if any(map(_has_many, steps)):
+        held = _related_values(model, path, partial(_read, instance), condition)
+        held = held.using(instance._state.db).filter(**_NOT_NULL)
+        held = held.values_list(_VALUE, flat=True).distinct()
+        # One more than a policy compares: ResourceSchema.resource() refuses those.
+        return held[: MAX_COLLECTION_ITEMS + 1]
+    for step in steps[:-1]:
+        value = _next(value, step)
+        if value is None:
+            return None
+    field = steps[-1]
+    try:
+        # An object keeps what it was made with, the text "7" for a number.
+        return cast(object, field.get_prep_value(getattr(value, field.attname)))
+    except (TypeError, ValueError, ValidationError):
+        raise ValueError(
+            f"{type(value).__name__}.{field.name} has a value that its column cannot store."
+        ) from None
+
+
+def model_resource(instance: models.Model, schema: ModelSchema) -> Resource:
+    """The resource that one object is to the policies: what ``schema`` says of it.
+
+    It has the attributes as the filter takes them to be, so a view of one
+    object and a list of them decide alike::
+
+        engine.authorize(subject, "document:read", model_resource(document, DOCUMENTS))
+
+    What counts is what the object has in memory. Decide before anything is
+    assigned to it: a ``ModelForm`` writes what was submitted into its object
+    when it is validated, a new owner included.
+
+    An attribute that lists related rows takes a query of its own. Without an
+    ``identifier`` in the schema the resource has the key of the object, which
+    is ``None`` before the object is saved.
+    """
+
+    if not isinstance(schema, ModelSchema) or schema.model is None:
+        raise TypeError("model_resource requires a schema that model_schema() returned.")
+    if not isinstance(instance, schema.model):
+        raise TypeError(f"model_resource requires a {schema.model.__name__} object.")
+    stored = {
+        name: _read(instance, column.column, _condition(column))
+        for name, column in schema.attributes.items()
+    }
+    identity = schema.identifier
+    return schema.resource(
+        stored, instance.pk if identity is None else _read(instance, identity.column)
+    )

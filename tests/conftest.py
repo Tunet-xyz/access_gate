@@ -2,16 +2,26 @@
 
 Django's settings can be configured once for a process, so they are configured
 here, before any test module asks for them: the adapter tests need none, and
-the resource-filter tests need a database.
+the resource-filter tests need a database. That is SQLite in memory, unless
+``ACCESS_GATE_TEST_DATABASE`` names another one for Django and for SQLAlchemy::
+
+    {"django": {"ENGINE": "django.db.backends.postgresql", "NAME": "gate"},
+     "sqlalchemy": "postgresql+psycopg:///gate"}
+
+MySQL and MariaDB need a binary collation without padding, or they compare text
+differently from the engine.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Iterator
 
 import pytest
+
+DATABASE = json.loads(os.environ.get("ACCESS_GATE_TEST_DATABASE", "{}"))
 
 try:
     import django
@@ -22,17 +32,31 @@ else:
     if not settings.configured:
         settings.configure(
             DATABASES={
-                "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+                "default": DATABASE.get(
+                    "django", {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+                ),
+                "other": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"},
             },
             # The host a test request names. pytest-django would allow it, but
             # the suite does not need that to be installed.
             ALLOWED_HOSTS=["testserver"],
             # django.contrib.auth for its view mixins, which the route audit reads.
-            INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+            INSTALLED_APPS=[
+                "django.contrib.contenttypes",
+                "django.contrib.auth",
+                "filtering_tests",
+            ],
             DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
             USE_TZ=True,
         )
     django.setup()
+
+
+@pytest.fixture(scope="session")
+def sqlalchemy_url() -> str:
+    """The database that the tests of the SQLAlchemy adapter use."""
+
+    return str(DATABASE.get("sqlalchemy", "sqlite://"))
 
 
 class _Kept(logging.Handler):

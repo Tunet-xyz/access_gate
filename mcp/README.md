@@ -139,8 +139,8 @@ from working code:
 | `lint_policy_set` | `lint_policies()`: mistakes that hold for every request, and keeping a set clean in a test |
 | `declare_request_schema` | `RequestSchema` and `RequestSchemaPolicy`: finding a misspelled attribute and a value that does not exist, and denying a request that lacks what the policies read |
 | `prove_policy_invariants` | `access_gate.proofs.prove()`: rules that hold for every request, and the request that breaks one that does not |
-| `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see as a filter that agrees with `decide()`, and what is refused |
-| `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query, checked against `authorize()` row by row |
+| `filter_list_by_policy` | `engine.resource_filter()`: the rows a subject may see, shared ones included, as a filter that agrees with `decide()`, and what is refused |
+| `filter_sqlalchemy_query` | The filter applied to a SQLAlchemy query over documents and their shares, checked against `authorize()` row by row |
 | `managed_policy_set` | `ManagedPolicySet` loading a signed policy set from a file, accepting a newer release and rejecting a rollback |
 
 `denial-reasons` maps every built-in denial reason and every

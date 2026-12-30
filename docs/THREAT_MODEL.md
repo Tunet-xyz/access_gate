@@ -110,7 +110,9 @@ a key-management or cryptography policy.
   nullability, a view that builds resources in another form, a policy wrongly
   named in `resource_independent`, or a database that compares strings without
   regard to case or padding makes a list show rows that `decide()` refuses, or
-  hide rows it allows. Building a filter is not audited, and a filter does not
+  hide rows it allows. A list of related rows has all of them: a share that is
+  only marked as deleted, or that has expired, counts until the schema says
+  that it does not. Building a filter is not audited, and a filter does not
   replace the decision for a resource that is acted on
   ([filtering lists by policy](filtering.md)).
 - `ManagedPolicySet` resists rollback only as far as its sequence store does. A

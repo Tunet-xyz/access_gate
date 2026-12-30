@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hmac
 import importlib
+import importlib.util
 import json
 import logging
 import re
@@ -503,12 +504,15 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
         django.setup()
 
     # Dataclasses look their module up by name, so run the recipe as a script.
-    exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
+    code = compile(recipe["code"], f"recipe:{name}", "exec", dont_inherit=True)
+    exec(code, {"__name__": "__main__"})  # noqa: S102
 
 
 def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:
     pytest.importorskip("mypy")
     recipes = [Example(name, 1, each["code"]) for name, each in REFERENCE["recipes"].items()]
+    if importlib.util.find_spec("cryptography.hazmat.primitives.asymmetric.mldsa") is None:
+        recipes = [each for each in recipes if "mldsa" not in each.source]
 
     assert misfits(recipes, tmp_path / "recipes", whole=True) == []
 

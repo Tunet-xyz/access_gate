@@ -13,19 +13,29 @@ action and the context known and the resource unknown. What is left is a
 condition on the resource's stored attributes, which a database applies:
 
 ```python
-from access_gate.adapters.django_orm import filter_queryset, model_schema
+from access_gate.adapters.django_orm import filter_queryset, model_resource, model_schema
 
 DOCUMENTS = model_schema(
     Document,
     kind="document",
-    attributes=["owner_id", "tenant_id", "status"],
-    text=["owner_id"],  # resources carry str(document.owner_id)
+    attributes={
+        "owner_id": "owner",
+        "tenant_id": "tenant_id",
+        "status": "status",
+        "readers": "shared_with",  # a ManyToManyField: a list of keys
+    },
+    text=["owner_id", "readers"],  # resources carry str(document.owner_id)
 )
 
 
 def list_documents(request):
     rows = engine.resource_filter(subject_for(request), "document:read", DOCUMENTS)
     return filter_queryset(Document.objects.all(), rows)
+
+
+def may_read(request, document):
+    resource = model_resource(document, DOCUMENTS)
+    return engine.authorize(subject_for(request), "document:read", resource).allowed
 ```
 
 The filter matches a resource exactly when `decide()` would allow it, for
@@ -37,7 +47,9 @@ approximated, widened or narrowed.
 
 A filter can only be right if the resource a detail view passes to `decide()`
 and the row the list query reads are the same thing. The schema states that
-mapping once:
+mapping once. `model_schema()` above reads it from a Django model, and
+[`columns_schema()`](#sqlalchemy) from SQLAlchemy's columns. Written by hand,
+it is the same:
 
 ```python
 from access_gate import FieldType, ResourceField, ResourceSchema
@@ -48,6 +60,9 @@ DOCUMENTS = ResourceSchema(
         "owner_id": ResourceField("owner_id", FieldType.INTEGER_TEXT),
         "tenant_id": ResourceField("tenant_id", FieldType.STRING),
         "status": ResourceField("status", FieldType.STRING, nullable=False),
+        "readers": ResourceField(
+            "shared_with__pk", FieldType.INTEGER_TEXT, nullable=False, many=True
+        ),
     },
     identifier=ResourceField("id", FieldType.INTEGER_TEXT, nullable=False),
     absent=["legacy_flag"],
@@ -57,14 +72,16 @@ DOCUMENTS = ResourceSchema(
 | Part | Meaning |
 | --- | --- |
 | `kind` | `resource.kind` of these resources |
-| `attributes` | Each `resource.attributes` key, and the column that stores it |
+| `attributes` | Each `resource.attributes` key, and the column that stores it. With `many=True` the attribute is a list of such values |
 | `identifier` | The column behind `resource.id`, if a policy reads it |
 | `absent` | Attribute keys these resources never carry. A policy that reads one sees a missing attribute, as `decide()` does |
 
 Every resource of this kind that your application passes to `decide()` must
 carry exactly the declared attributes, with the stored values and `None` for a
-null. A policy that reads an attribute the schema neither declares nor lists
-as absent cannot be filtered.
+null. `model_resource(document, DOCUMENTS)` builds it from a Django object, and
+`DOCUMENTS.resource(stored, identifier)` from the stored values of any row. A
+policy that reads an attribute the schema neither declares nor lists as absent
+cannot be filtered.
 
 | `FieldType` | Column | The attribute a resource carries |
 | --- | --- | --- |
@@ -85,8 +102,51 @@ Declare `nullable=False` only for a column the database itself keeps non-null.
 There is no type for floating-point, decimal, date or JSON columns: a policy
 that reads one cannot be filtered.
 
-`model_schema()` (Django) and `columns_schema()` (SQLAlchemy) build the schema
-from the model, so the column names, types and nullability cannot be mistyped.
+## Shared documents, groups and labels
+
+An owner is one value. The people a document is shared with, its groups and
+its labels are lists, and the policies compare them as lists:
+
+```python
+from access_gate import (
+    AnyOf,
+    AttributePolicy,
+    AttributeRef,
+    AttributeSource,
+    AuthorizationEngine,
+    MissEffect,
+    OwnerPolicy,
+    ResourceAttribute,
+    SubjectAttribute,
+    TenantBoundaryPolicy,
+)
+
+me = AttributeRef(AttributeSource.SUBJECT, "id")
+
+engine = AuthorizationEngine([
+    TenantBoundaryPolicy(),
+    OwnerPolicy(on_miss=MissEffect.ABSTAIN),
+    AttributePolicy(
+        AnyOf(
+            ResourceAttribute("readers").contains(me),
+            ResourceAttribute("groups").intersects(SubjectAttribute("groups")),
+        ),
+        on_no_match=MissEffect.ABSTAIN,
+        name="shared",
+    ),
+])
+```
+
+| In a policy | The filter keeps a row whose list |
+| --- | --- |
+| `readers.contains(me)` | has me in it |
+| `readers.does_not_contain(me)` | does not |
+| `groups.intersects(mine)` | has at least one of mine |
+| `labels.subset_of(mine)` | has nothing but mine. **An empty list has nothing else either**: a rule that allows by `subset_of` allows a document without labels |
+| `labels.superset_of(["approved", "signed"])` | has all of these |
+
+The list can be in an array column or in rows of another table. The database
+looks into it with a subquery, so a document that matches twice is listed once.
 
 ## What can be filtered
 
@@ -110,7 +170,9 @@ is simply evaluated. These raise `FilterNotSupported`:
   replaced, applied to a stored attribute;
 - a custom condition or operand class;
 - a list of more than `max_in_values` values (1,000 by default) compared with a
-  stored attribute;
+  stored attribute, or `superset_of` more than 100 values;
+- a stored list compared as one value (`equals`, `is_in`), which would depend on
+  the order of its rows;
 - a decision strategy other than the default deny-overrides;
 - a subclass of a built-in policy. A subclass can change `evaluate()`, so it is
   not trusted to behave like its parent.
@@ -156,19 +218,57 @@ Before it returns, the builder also checks each translated comparison against
 the real operator on sample values, and refuses to produce a filter if they
 disagree.
 
+A list of related rows is never null: without rows it is empty, and a related
+row whose own column is null adds nothing to it. An array column can be null,
+and then the attribute is `None`. PostgreSQL also lets an array hold a null, or
+other arrays. Neither is a list that a schema describes: `model_resource()` and
+`resource()` raise `ValueError` for such a row, and it passes no test of that
+list in a filter.
+
 ## Django
 
 ```python
-from access_gate.adapters.django_orm import filter_queryset, model_schema, to_q
+from django.db.models import Q
+from django.db.models.functions import Now
+
+from access_gate.adapters.django_orm import (
+    filter_queryset,
+    model_resource,
+    model_schema,
+    related,
+    to_q,
+)
+
+DOCUMENTS = model_schema(
+    Document,
+    kind="document",
+    attributes={
+        "owner_id": "owner",
+        "tenant_id": "project__tenant_id",
+        "readers": related("shares__user", Q(revoked=False, expires_at__gt=Now())),
+        "groups": "groups__name",
+    },
+    text=["owner_id", "readers"],
+)
 ```
 
 `model_schema(model, kind=..., attributes=..., identifier=None, text=(), absent=())`
 reads a model:
 
 - `attributes` is a list of field names, or a mapping from attribute key to
-  field name when they differ.
+  field when they differ.
 - A foreign key is compared by its stored key; `"owner"` and `"owner_id"` name
   the same column.
+- A path reaches a related row: `"project__tenant_id"`. Where there may be no
+  such row, the attribute is `None`.
+- A path over a relation to many rows is a list: `"shared_with"` holds the keys
+  of the related rows, `"groups__name"` the names of its groups. An
+  `ArrayField` of supported values is a list too.
+- **All related rows count**, those that a default manager hides included: a
+  share that is only marked as deleted still grants what a policy says it does.
+  `related(path, condition)` leaves out the others. The condition is a `Q` about
+  the rows that the first relation to many leads to, here the shares. The schema
+  is made once, so write `Now()` in it and never `timezone.now()`.
 - `text` names the attributes whose resources carry `str(value)` of an integer
   or UUID column. A UUID column must be named there.
 - `identifier` is the field behind `resource.id` (`"pk"` works).
@@ -176,49 +276,109 @@ reads a model:
   store or return another form of the value, so it is refused.
 
 `filter_queryset(queryset, rows)` returns the narrowed queryset, `queryset.none()`
-when nothing is allowed, and the queryset unchanged when everything is.
-`to_q(rows.predicate)` gives the `Q` object, to combine with your own filters.
+when nothing is allowed, and the queryset unchanged when everything is. Give it
+the queryset before you annotate it. Django lets an annotation take the place of
+a column (`.values("id").annotate(status=Value("published"))`) and would then
+compare that for every row, so such a queryset raises `ValueError`.
 
-The same schema must describe the resources your views build:
+`model_resource(document, DOCUMENTS)` is the resource that one object is, in
+exactly the form the filter takes it to have. Each list of related rows takes a
+query, so call it through `sync_to_async` in asynchronous code. Without an
+`identifier` in the schema the resource has the object's primary key.
+
+**Decide before anything is assigned to the object.** What counts is what it
+holds in memory, and a `ModelForm` writes what was submitted into its object as
+soon as `is_valid()` runs. Someone who submits themselves as the owner would
+then be asked about a document of their own:
 
 ```python
-from access_gate import Resource
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import get_object_or_404
 
 
-def as_resource(document):
-    owner = document.owner_id
-    return Resource("document", str(document.pk), {
-        # A null stays None. str(None) is the text "None".
-        "owner_id": None if owner is None else str(owner),
-        "tenant_id": document.tenant_id,
-        "status": document.status,
-    })
+def edit_document(request, pk):
+    document = get_object_or_404(Document, pk=pk)
+    if not may_edit(request, document):  # before the form has the object
+        raise PermissionDenied
+    form = DocumentForm(request.POST, instance=document)
+    if form.is_valid():
+        form.save()
 ```
+
+A view of one object can also start from the narrowed queryset, as in
+`get_object_or_404(filter_queryset(Document.objects.all(), rows), pk=pk)`. An
+object that the subject may not see is then "not found", so nobody learns that
+it exists. Nothing is audited that way and there is no reason to report, so
+decide with `engine.authorize()` before an object is changed.
+
+`to_q(rows)` gives the `Q` object, to combine with your own conditions on the
+same model. It cannot see the queryset, so it cannot make these checks. For
+another model use the narrowed queryset, which cannot be mixed up:
+`Comment.objects.filter(document__in=filter_queryset(Document.objects.all(), rows))`.
+
+Make the schema in a module other than `models.py`: while Django is still
+loading the models it does not know what refers to them.
 
 ## SQLAlchemy
 
-Install `AccessGate[sqlalchemy]` (SQLAlchemy 2.0 or later).
+Install `AccessGate[sqlalchemy]` (SQLAlchemy 2.0.8 or later).
 
 ```python
 from sqlalchemy import select
 
-from access_gate.adapters.sqlalchemy import IDENTIFIER, columns_schema, where_clause
+from access_gate.adapters.sqlalchemy import columns_schema, filter_select, related
 
-COLUMNS = {
-    "owner_id": Document.owner_id,
-    "tenant_id": Document.tenant_id,
-    "status": Document.status,
-}
-DOCUMENTS = columns_schema(COLUMNS, kind="document", text=["owner_id"], identifier=Document.id)
+DOCUMENTS = columns_schema(
+    {
+        "owner_id": Document.owner_id,
+        "tenant_id": related(Document.project, Project.tenant_id),
+        "readers": related(Document.shares, Share.user_id, Share.revoked.is_(False)),
+        "groups": related(Document.groups, Group.name),
+    },
+    kind="document",
+    text=["owner_id", "readers"],
+    identifier=Document.id,
+)
 
 rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
-statement = select(Document).where(where_clause(rows, {**COLUMNS, IDENTIFIER: Document.id}))
+statement = filter_select(select(Document), rows)
 ```
 
-`where_clause()` takes the same column mapping, plus the identifier's column
-under `IDENTIFIER` when the schema has one, and refuses a column that is not
-the one the schema was built from. Only SQLAlchemy's own column types are
-accepted, and a `Uuid` column must keep `as_uuid=True`.
+`related(relationship, column, *conditions)` gives the values of other rows: a
+list for a relationship to many, one value (or `None`) for a relationship to
+one. `related(Document.shared_with)` alone stands for their primary keys. The
+conditions say which rows count. Without a relationship, name the class that
+the attribute belongs to and the condition that relates the rows to it:
+
+```python
+MEMBERS = related(Document, members.c.user_id, members.c.project_id == Document.project_id)
+```
+
+Only SQLAlchemy's own column types are accepted, PostgreSQL arrays of them
+included, and a `Uuid` column must keep `as_uuid=True`.
+
+`filter_select()` raises `ValueError` if the statement does not select from the
+table that a column is of. `select(aliased(Document))` is such a statement: the
+columns of `Document` say nothing about the rows of the alias, and a subquery
+about "a document" would be true of every one. Build a schema from the alias's
+own columns for it. `where_clause(rows)` gives the condition alone, for an
+`update()`, a `delete()` or a `Query`. It cannot make that check.
+
+The resource for one object comes from the same schema, with the values as the
+columns store them:
+
+```python
+def as_resource(document):
+    return DOCUMENTS.resource(
+        {
+            "owner_id": document.owner_id,
+            "tenant_id": document.project and document.project.tenant_id,
+            "readers": [share.user_id for share in document.shares if not share.revoked],
+            "groups": [group.name for group in document.groups],
+        },
+        document.id,
+    )
+```
 
 ## Another database layer
 
@@ -230,6 +390,11 @@ speaks for non-null values only; a null row matches exactly when `matches_null`
 is true. A translator for another layer must keep that rule: emit the null test
 explicitly, and bind values as parameters.
 
+A field with `many=True` has four operators of its own, each with a tuple of
+values: `overlaps` (one of them is in the list), `disjoint` (none is), `within`
+(nothing else is, as in an empty list) and `beyond` (something else is). A
+translator must raise `FilterNotSupported` for an operator it does not know.
+
 ## Checking a filter
 
 `rows.matches(resource)` evaluates the filter in Python. Use it in tests to
@@ -237,7 +402,7 @@ state the contract directly:
 
 ```python
 for document in SAMPLE_DOCUMENTS:
-    resource = as_resource(document)
+    resource = as_resource(document)  # in Django, model_resource(document, DOCUMENTS)
     assert rows.matches(resource) is engine.authorize(subject, "document:read", resource).allowed
 ```
 
@@ -258,8 +423,15 @@ condition is needed.
   strings exactly. A column with a case-insensitive collation (MySQL's
   default, SQL Server's default, `citext`) or a padded `CHAR` type also matches
   `Acme` for `acme`, so the list can show a row that `decide()` refuses. Use a
-  case-sensitive, binary collation for columns that policies compare, or
-  recheck the rows with `rows.matches()` or `authorize()` before showing them.
+  case-sensitive, binary collation for columns that policies compare
+  (`utf8mb4_0900_bin` on MySQL, `utf8mb4_nopad_bin` on MariaDB), or recheck the
+  rows with `rows.matches()` or `authorize()` before showing them. Oracle stores
+  empty text as a null, so there the two differ for empty text. The adapters are
+  tested on SQLite, PostgreSQL 16 and MariaDB 10.11.
+- **It sets no limit to a stored list, and `decide()` does.** An object with
+  more than 10,000 related rows can be listed, but `model_resource()` and
+  `resource()` raise `ValueError` for it. Share such a document with a group
+  instead of its thousands of members.
 - **It selects rows, not fields.** Which columns of an allowed row a subject
   may see is a separate decision.
 - **A wrong schema gives a wrong filter.** If a view builds resources with an

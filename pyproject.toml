@@ -49,7 +49,8 @@ flask = ["Flask>=3.0,<4"]
 # For access_gate.adapters.fastmcp. FastMCP itself needs Python 3.11 or later.
 fastmcp = ["fastmcp>=4.2,<5; python_version >= '3.11'"]
 # Only for access_gate.adapters.sqlalchemy, which turns a resource filter into a WHERE clause.
-sqlalchemy = ["SQLAlchemy>=2.0,<3"]
+# Before 2.0.8 PostgreSQL cut compared text to the length of the column.
+sqlalchemy = ["SQLAlchemy>=2.0.8,<3"]
 # The accessgate command signs and verifies with Ed25519 keys.
 signing = ["cryptography>=42"]
 opentelemetry = ["opentelemetry-api>=1.20,<2"]
@@ -57,7 +58,7 @@ prometheus = ["prometheus-client>=0.19,<1"]
 dev = [
   "Django>=4.2,<7",
   "Flask>=3.0,<4",
-  "SQLAlchemy>=2.0,<3",
+  "SQLAlchemy>=2.0.8,<3",
   "cryptography>=42",
   "djangorestframework>=3.14,<4",
   "fastapi>=0.110,<1",

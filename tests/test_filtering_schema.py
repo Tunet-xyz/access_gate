@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -122,6 +123,31 @@ def test_a_row_whose_request_would_not_conform_is_left_out() -> None:
         ({"enum": [True]}, ResourceField("x", FieldType.BOOLEAN), "x eq ?"),
         ({"enum": ["1", "01"]}, ResourceField("x", FieldType.INTEGER_TEXT), "x eq ?"),
         ({"enum": [None, 5]}, ResourceField("x", FieldType.STRING), "x is null"),
+        # A list: by what its items may be. An empty one has none that is wrong.
+        ("array", ResourceField("x", FieldType.STRING, many=True), "x is not null"),
+        ("any", ResourceField("x", FieldType.STRING, many=True), "always"),
+        ("string", ResourceField("x", FieldType.STRING, many=True), "never"),
+        ({"enum": ["a", None]}, ResourceField("x", FieldType.STRING, many=True), "x is null"),
+        (
+            {"type": ["array", "null"], "items": "string"},
+            ResourceField("x", FieldType.INTEGER_TEXT, many=True),
+            "always",
+        ),
+        (
+            {"type": "array", "items": "integer"},
+            ResourceField("x", FieldType.INTEGER_TEXT, many=True, nullable=False),
+            "x within ?[0]",
+        ),
+        (
+            {"type": ["array", "null"], "items": {"enum": ["1", "2", "x"]}},
+            ResourceField("x", FieldType.INTEGER_TEXT, many=True),
+            "(x within ?[2] or x is null)",
+        ),
+        (
+            {"type": "array", "items": {"type": ["null", "array"]}},
+            ResourceField("x", FieldType.BOOLEAN, many=True, nullable=False),
+            "x within ?[0]",
+        ),
     ],
 )
 def test_each_type_of_column(declared: object, column: ResourceField, shape: str) -> None:
@@ -174,6 +200,10 @@ def test_values_in_the_type_of_the_column() -> None:
         (
             {"checking": changed(summary="string")},
             "resource.attributes.summary is missing.",
+        ),
+        (
+            {"stored": schema({**COLUMNS, "status": replace(COLUMNS["status"], many=True)})},
+            "resource.attributes.status is a list, not text.",
         ),
     ],
 )
@@ -233,10 +263,13 @@ def test_what_the_request_schema_leaves_out_filters_nothing(
 
 
 def test_too_many_listed_values_are_refused() -> None:
-    document = changed(status={"enum": [f"s{index}" for index in range(1_001)]})
+    values = {"enum": [f"s{index}" for index in range(1_001)]}
+    several = schema({**COLUMNS, "status": replace(COLUMNS["status"], many=True)})
 
     with pytest.raises(FilterNotSupported, match="1001 values; the limit is 1000"):
-        filtered(document)
+        filtered(changed(status=values))
+    with pytest.raises(FilterNotSupported, match="1001 values; the limit is 1000"):
+        filtered(changed(status={"type": "array", "items": values}), several)
 
 
 def test_a_subclass_of_the_policy_is_not_trusted_to_do_the_same() -> None:
@@ -276,9 +309,27 @@ _FITTING = {
 }
 
 
+def with_lists(rng: random.Random, document: dict[str, Any]) -> dict[str, Any]:
+    """The schema with some attributes of its resources turned into lists of what they were."""
+
+    for described in document.get("resources", {}).values():
+        for name, declared in described.get("attributes", {}).items():
+            if rng.random() < 0.3:
+                items = dict(declared) if isinstance(declared, dict) else {"type": declared}
+                items.pop("optional", None)
+                several = rng.choice(["array", ["array", "null"]])
+                described["attributes"][name] = {"type": several, "items": items}
+    return document
+
+
 def column(rng: random.Random, name: str, declared: Any) -> ResourceField:
     """A column, most often one of a type that is declared."""
 
+    listed = isinstance(declared, dict) and "array" in declared.get("type", ())
+    if listed or rng.random() < 0.05:
+        items = declared.get("items", "string") if listed else "any"
+        if not isinstance(items, dict) or "array" not in items.get("type", ()):
+            return replace(column(rng, name, items), many=True)
     if isinstance(declared, dict) and "enum" in declared:
         kinds = [
             FieldType.BOOLEAN
@@ -300,9 +351,9 @@ def column(rng: random.Random, name: str, declared: Any) -> ResourceField:
 @pytest.mark.parametrize("seed", range(6))
 def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> None:
     rng = random.Random(seed)
-    seen = dict.fromkeys(("constant", "rows", "True", "False"), 0)
+    seen = dict.fromkeys(("constant", "rows", "lists", "True", "False"), 0)
     for _ in range(300):
-        document = drawn.document(rng)
+        document = with_lists(rng, drawn.document(rng))
         request = drawn.request(rng, document)
         if request.resource is None:
             continue
@@ -340,14 +391,20 @@ def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> No
                 resource_independent=["all"],
             )
         except FilterNotSupported as error:
-            assert "compares two resource attributes" in str(error), error
+            assert (
+                "compares two resource attributes" in str(error)
+                or "a list as a whole" in str(error)
+            ), error
             continue
 
         seen["constant" if rows.is_never or rows.is_always else "rows"] += 1
+        seen["lists"] += "within" in rows.describe() or "overlaps" in rows.describe()
         for _ in range(20):
             values = {
                 name: None
                 if field.nullable and rng.random() < 0.3
+                else rng.choices(_STORED[field.type], k=rng.choice([0, 1, 1, 2, 3]))
+                if field.many
                 else rng.choice(_STORED[field.type])
                 for name, field in stored.attributes.items()
             }
@@ -363,7 +420,8 @@ def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> No
             )
             assert rows.matches(resource) is decision.allowed, (document, rows, values)
             seen[str(decision.allowed)] += 1
-    assert seen["rows"] > 15 and seen["True"] > 500 and seen["False"] > 500, seen
+    assert seen["rows"] > 15 and seen["lists"] > 5, seen
+    assert seen["True"] > 500 and seen["False"] > 500, seen
 
 
 def test_a_policy_that_only_logs_leaves_the_filter_as_it_was() -> None:

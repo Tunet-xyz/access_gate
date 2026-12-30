@@ -277,10 +277,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `describe()` gives its shape without values. Building a filter is not
   audited. `ManagedPolicySet.resource_filter()` matches nothing once the
   release has expired.
+- Resource filters over lists: the people a document is shared with, its
+  groups, its labels. `ResourceField(..., many=True)` declares an attribute
+  that is a list, and `contains`, `intersects`, `subset_of`, `superset_of` and
+  their negations work on it as they do in `decide()`.
+  `ResourceSchema.resource()` builds the resource that a stored row is, in the
+  form the filter takes it to have.
 - `access_gate.adapters.django_orm` (`model_schema`, `filter_queryset`,
-  `to_q`) and `access_gate.adapters.sqlalchemy` (`columns_schema`,
-  `where_clause`; `AccessGate[sqlalchemy]`, SQLAlchemy 2.0 or later) turn a
-  filter into a query condition with explicit null handling and bound values.
+  `model_resource`, `related`, `to_q`) and `access_gate.adapters.sqlalchemy`
+  (`columns_schema`, `filter_select`, `related`, `where_clause`;
+  `AccessGate[sqlalchemy]`, SQLAlchemy 2.0.8 or later) turn a filter into a
+  query condition with explicit null handling and bound values. An attribute
+  can be a column, a value of a related row (`"project__tenant_id"`), or a list:
+  the values of many related rows (`"shared_with"`, `"groups__name"`), of those
+  alone that a condition selects, or a PostgreSQL array. `model_resource()`
+  reads the resource of one Django object. `filter_select()` refuses a statement
+  that the filter's columns say nothing about, such as one of an alias.
 - `lint_policies()` (`access_gate.analysis`) and `accessgate lint`: mistakes in
   a policy set that hold for every request, found without one. Warnings:
   `unresolvable-path`, `constant-comparison`, `self-comparison`,

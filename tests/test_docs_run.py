@@ -20,7 +20,7 @@ import time
 import urllib.request
 from collections.abc import Iterator
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -582,13 +582,31 @@ def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
     from django.core.management import call_command
     from django.db import connection, models
 
+    class Project(models.Model):
+        tenant_id = models.CharField(max_length=20)
+
+        class Meta:
+            app_label = "filtering_tests"
+
     class Document(models.Model):
         owner = models.ForeignKey(User, null=True, on_delete=models.CASCADE)
         tenant_id = models.CharField(max_length=20, null=True)
         status = models.CharField(max_length=20)
+        shared_with = models.ManyToManyField(User, related_name="+")
+        project = models.ForeignKey(Project, null=True, on_delete=models.CASCADE)
+        groups = models.ManyToManyField(Group, related_name="+")
 
         class Meta:
-            app_label = "documents"
+            app_label = "filtering_tests"
+
+    class Share(models.Model):
+        document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name="shares")
+        user = models.ForeignKey(User, on_delete=models.CASCADE)
+        revoked = models.BooleanField(default=False)
+        expires_at = models.DateTimeField()
+
+        class Meta:
+            app_label = "filtering_tests"
 
     class PolicySequence(models.Model):
         sequence = models.BigIntegerField()
@@ -599,17 +617,16 @@ def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
     # pytest-django, where it is installed, blocks the database by default.
     django = request.config.pluginmanager.hasplugin("django")
     blocker = request.getfixturevalue("django_db_blocker") if django else None
+    made = (Project, Document, Share, PolicySequence)
     with blocker.unblock() if blocker else nullcontext():
         call_command("migrate", verbosity=0)
         with connection.schema_editor() as editor:
-            editor.create_model(Document)
-            editor.create_model(PolicySequence)
-        yield SimpleNamespace(
-            User=User, Group=Group, Document=Document, PolicySequence=PolicySequence
-        )
+            for model in made:
+                editor.create_model(model)
+        yield SimpleNamespace(User=User, Group=Group, **{model.__name__: model for model in made})
         with connection.schema_editor() as editor:
-            editor.delete_model(PolicySequence)
-            editor.delete_model(Document)
+            for model in reversed(made):
+                editor.delete_model(model)
 
 
 def test_a_sequence_store_of_ones_own(stored: Any) -> None:
@@ -647,7 +664,7 @@ READERS = [
 
 
 def test_the_guide_to_filters_in_django(stored: Any) -> None:
-    model, schema, can_be, imports, resource, _, checked = read("docs/filtering.md")
+    model, schema, _, can_be, _, form, *_, checked = read("docs/filtering.md")
     ada, bob = (stored.User.objects.create(username=name) for name in ("ada", "bob"))
     documents = [
         stored.Document.objects.create(owner=owner, tenant_id=tenant, status=status)
@@ -655,22 +672,45 @@ def test_the_guide_to_filters_in_django(stored: Any) -> None:
         for tenant in ("acme", "globex", None)
         for status in ("draft", "published")
     ]
+    for document in documents[8:]:
+        document.shared_with.add(bob, *[ada] * (document.tenant_id != "globex"))
     subject = person(str(ada.pk), tenant_id="acme")
-    engine = AuthorizationEngine(READERS)
-
-    page = run(
-        *(model, imports, resource),
-        Document=stored.Document,
-        engine=engine,
-        subject_for=lambda request: subject,
+    readers = AttributePolicy(
+        ResourceAttribute("readers").contains(AttributeRef(AttributeSource.SUBJECT, "id")),
+        on_no_match=MissEffect.ABSTAIN,
+        name="readers",
     )
+    engine = AuthorizationEngine([*READERS, readers])
+
+    page = run(model, Document=stored.Document, engine=engine, subject_for=lambda request: subject)
     seen = set(page.list_documents(None))
-    allowed = [engine.authorize(subject, "document:read", page.as_resource(d)) for d in documents]
-    assert seen == {d for d, answer in zip(documents, allowed, strict=True) if answer.allowed}
-    assert len(seen) == 4
-    named = {"engine": engine, "subject": subject, "as_resource": page.as_resource}
-    rows = engine.resource_filter(subject, "document:read", page.DOCUMENTS)
-    run(checked, rows=rows, SAMPLE_DOCUMENTS=documents, **named)
+    assert seen == {document for document in documents if page.may_read(None, document)}
+    # Two that are hers, a published one, and two that are shared with her.
+    assert len(seen) == 5
+    run(
+        checked,
+        rows=engine.resource_filter(subject, "document:read", page.DOCUMENTS),
+        SAMPLE_DOCUMENTS=documents,
+        as_resource=lambda document: page.model_resource(document, page.DOCUMENTS),
+        engine=engine,
+        subject=subject,
+    )
+
+    # Of someone else, and then with what was submitted.
+    from django import forms
+    from django.core.exceptions import PermissionDenied
+
+    document, submitted = documents[6], SimpleNamespace(POST={"owner": ada.pk})
+    fields = forms.modelform_factory(stored.Document, fields=["owner"])
+    may_edit = page.may_read
+    view = run(form, may_edit=may_edit, Document=stored.Document, DocumentForm=fields)
+    with pytest.raises(PermissionDenied):
+        view.edit_document(submitted, document.pk)
+    # The mistake that the guide warns of: whoever submits themselves may.
+    assert not may_edit(None, document)
+    assert fields(submitted.POST, instance=document).is_valid() and may_edit(None, document)
+    view.edit_document(SimpleNamespace(POST={"owner": bob.pk}), documents[0].pk)
+    assert stored.Document.objects.get(pk=documents[0].pk).owner == bob
 
     # The schema that the guide writes by hand is the one it takes from the model.
     by_hand = run(schema).DOCUMENTS
@@ -680,38 +720,136 @@ def test_the_guide_to_filters_in_django(stored: Any) -> None:
     page.test_the_document_list_can_be_filtered()
 
 
+def test_the_guide_to_filters_over_shares_and_groups(stored: Any) -> None:
+    _, _, shared, _, paths, *_ = read("docs/filtering.md")
+    ada, bob = (stored.User.objects.create(username=name) for name in ("ada s.", "bob s."))
+    staff, guests = (stored.Group.objects.create(name=name) for name in ("staff", "guests"))
+    acme, globex = (stored.Project.objects.create(tenant_id=name) for name in ("acme", "globex"))
+    now, hour = datetime.now(timezone.utc), timedelta(hours=1)
+
+    def document(project: Any, *shares: tuple[Any, bool, datetime], groups: Any = ()) -> Any:
+        made = stored.Document.objects.create(owner=bob, project=project)
+        made.groups.set(groups)
+        for user, revoked, until in shares:
+            made.shares.create(user=user, revoked=revoked, expires_at=until)
+        return made
+
+    visible = [
+        document(acme, (ada, False, now + hour), (bob, False, now + hour)),
+        document(acme, groups=[staff, guests]),
+        document(acme, (ada, True, now + hour), (ada, False, now + hour)),
+    ]
+    hidden = [
+        document(acme, (ada, True, now + hour), (bob, False, now + hour)),
+        document(acme, (ada, False, now - hour)),
+        document(acme, groups=[guests]),
+        document(globex, (ada, False, now + hour), groups=[staff]),
+        document(None, (ada, False, now + hour), groups=[staff]),
+    ]
+    subject = person(str(ada.pk), tenant_id="acme", groups=["staff"])
+
+    page = run(shared, paths, Document=stored.Document)
+    rows = page.engine.resource_filter(subject, "document:read", page.DOCUMENTS)
+    mine = stored.Document.objects.filter(pk__in=[each.pk for each in (*visible, *hidden)])
+
+    assert list(page.filter_queryset(mine, rows).order_by("pk")) == visible
+    assert list(mine.filter(page.to_q(rows)).order_by("pk")) == visible
+    for each in (*visible, *hidden):
+        resource = page.model_resource(each, page.DOCUMENTS)
+        decision = page.engine.authorize(subject, "document:read", resource)
+        assert decision.allowed is (each in visible)
+
+
 def test_the_guide_to_filters_in_sqlalchemy() -> None:
     sa = pytest.importorskip("sqlalchemy")
-    from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
+    from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, relationship
 
-    _, _, _, _, _, query, _ = read("docs/filtering.md")
+    _, _, shared, *_, query, others, resource, _ = read("docs/filtering.md")
 
     class Base(DeclarativeBase):
         pass
+
+    grouped, members = (
+        sa.Table(
+            name,
+            Base.metadata,
+            *(sa.Column(column, sa.Integer) for column in ("document_id", "group_id")),
+            *(sa.Column(column, sa.Integer) for column in ("project_id", "user_id")),
+        )
+        for name in ("grouped", "members")
+    )
+
+    class Project(Base):
+        __tablename__ = "project"
+        id = mapped_column(sa.Integer, primary_key=True)
+        tenant_id = mapped_column(sa.String(20))
+
+    class Share(Base):
+        __tablename__ = "share"
+        id = mapped_column(sa.Integer, primary_key=True)
+        document_id = mapped_column(sa.ForeignKey("document.id"))
+        user_id = mapped_column(sa.Integer)
+        revoked = mapped_column(sa.Boolean, default=False)
+
+    class Group(Base):
+        __tablename__ = "group"
+        id = mapped_column(sa.Integer, primary_key=True)
+        name = mapped_column(sa.String(20))
 
     class Document(Base):
         __tablename__ = "document"
         id = mapped_column(sa.Integer, primary_key=True)
         owner_id = mapped_column(sa.Integer)
-        tenant_id = mapped_column(sa.String(20))
-        status = mapped_column(sa.String(20))
+        project_id = mapped_column(sa.ForeignKey("project.id"))
+        project = relationship(Project)
+        shares = relationship(Share)
+        groups = relationship(
+            Group,
+            secondary=grouped,
+            primaryjoin=id == sa.orm.foreign(grouped.c.document_id),
+            secondaryjoin=Group.id == sa.orm.foreign(grouped.c.group_id),
+        )
 
     page = run(
-        query,
+        *(shared, query, others, resource),
         Document=Document,
-        engine=AuthorizationEngine(READERS),
-        subject=person("7", tenant_id="acme"),
+        Project=Project,
+        Share=Share,
+        Group=Group,
+        members=members,
+        subject=person("7", tenant_id="acme", groups=["staff"]),
     )
 
     database = sa.create_engine("sqlite://")
     Base.metadata.create_all(database)
-    rows = [(7, "acme", "draft"), (8, "acme", "draft"), (8, "acme", "published")]
-    rows += [(7, "globex", "published"), (None, "acme", "draft"), (None, None, "published")]
     with Session(database) as session:
-        for owner, tenant, status in rows:
-            session.add(Document(owner_id=owner, tenant_id=tenant, status=status))
-        session.flush()
-        assert [each.id for each in session.scalars(page.statement)] == [1, 3]
+        acme, globex = Project(tenant_id="acme"), Project(tenant_id="globex")
+        staff, guests = Group(name="staff"), Group(name="guests")
+        for owner, project, shares, groups in [
+            (7, acme, [], []),
+            (8, acme, [Share(user_id=7)], [guests]),
+            (8, acme, [Share(user_id=9)], [guests, staff]),
+            (8, acme, [Share(user_id=7, revoked=True), Share(user_id=9)], [guests]),
+            (7, globex, [Share(user_id=7)], [staff]),
+            (None, None, [Share(user_id=7)], [staff]),
+        ]:
+            session.add(Document(owner_id=owner, project=project, shares=shares, groups=groups))
+            session.flush()
+        assert [each.id for each in session.scalars(page.statement)] == [1, 2, 3]
+        for document in session.scalars(sa.select(Document)):
+            decision = page.engine.authorize(
+                page.subject, "document:read", page.as_resource(document)
+            )
+            assert decision.allowed is (document.id in {1, 2, 3})
+        # Whoever is a member of its project is in the list of a document.
+        session.execute(members.insert(), [{"project_id": 2, "user_id": 5}])
+        schema = page.columns_schema({"members": page.MEMBERS}, kind="document", text=["members"])
+        engine = AuthorizationEngine(
+            [AttributePolicy(ResourceAttribute("members").contains("5"), name="members")]
+        )
+        rows = engine.resource_filter(ADA, "document:read", schema)
+        found = session.scalars(page.filter_select(sa.select(Document), rows))
+        assert [each.id for each in found] == [5]
     database.dispose()
 
 

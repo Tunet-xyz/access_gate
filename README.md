@@ -56,7 +56,7 @@ New after 1.2:
 - **No forgotten route:** a test fails for a Django, Flask, FastAPI or
   Starlette route that no decision guards.
 - **Lists that match the policies:** the same policies become a condition for a
-  Django or SQLAlchemy query.
+  Django or SQLAlchemy query, over shared documents, groups and labels too.
 - **Signed policies, reloaded while running:** `ManagedPolicySet` takes a new
   release only when its signature, sequence, dates and your own rules hold.
 - **Wherever a decision is needed:** Django, Django REST Framework, FastAPI,
@@ -313,21 +313,33 @@ one. `engine.resource_filter()` turns the same policies into a condition on
 stored columns, so the list and the detail view cannot drift apart:
 
 ```python
-from access_gate.adapters.django_orm import filter_queryset, model_schema
+from access_gate.adapters.django_orm import filter_queryset, model_resource, model_schema
 
 DOCUMENTS = model_schema(
-    Document, kind="document", attributes=["owner_id", "tenant_id", "status"], text=["owner_id"]
+    Document,
+    kind="document",
+    attributes={"owner_id": "owner", "tenant_id": "tenant_id", "readers": "shared_with"},
+    text=["owner_id", "readers"],
 )
 
-rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
-documents = filter_queryset(Document.objects.all(), rows)
+
+def list_documents(subject):
+    rows = engine.resource_filter(subject, "document:read", DOCUMENTS)
+    return filter_queryset(Document.objects.all(), rows)
+
+
+def may_read(subject, document):
+    resource = model_resource(document, DOCUMENTS)
+    return engine.authorize(subject, "document:read", resource).allowed
 ```
 
-The filter matches a row exactly when `decide()` would allow the resource. A
-policy that cannot be translated with that certainty (a custom policy, a custom
-operator, a comparison between two stored columns) raises `FilterNotSupported`;
-nothing is approximated. `access_gate.adapters.sqlalchemy` does the same for
-SQLAlchemy 2. New after 1.2. See
+The filter matches a row exactly when `decide()` would allow the resource. An
+attribute can be a column, a value of a related row, or a list such as the
+people a document is shared with. A policy that cannot be translated with that
+certainty (a custom policy, a custom operator, a comparison between two stored
+columns) raises `FilterNotSupported`; nothing is approximated.
+`access_gate.adapters.sqlalchemy` does the same for SQLAlchemy 2. New after
+1.2. See
 [filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), including what your database's
 collation means for string comparisons.
 
