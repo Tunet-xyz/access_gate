@@ -469,6 +469,15 @@ def _fitting(values: object, bits: int) -> list[object]:
     ]
 
 
+def _hexadecimal(text: object) -> str:
+    """A text as ``HEX()`` writes its UTF-8 form: the same for no other text.
+
+    For a database that can take different texts for the same.
+    """
+
+    return cast(str, text).encode().hex().upper()
+
+
 _NOTHING: Final = object()
 
 
@@ -544,7 +553,16 @@ def _equal_target(column_type: FieldType, known: object) -> object:
     """
 
     if column_type is FieldType.STRING:
-        return _plain_text(known) if isinstance(known, str) else _NOTHING
+        if not isinstance(known, str):
+            return _NOTHING
+        known = _plain_text(known)
+        try:
+            known.encode()
+        except UnicodeEncodeError:
+            # Half of a surrogate pair, as JSON may have it. No column stores
+            # that, and to compare one with it is an error in every driver.
+            return _NOTHING
+        return known
     if column_type is FieldType.BOOLEAN:
         return known if type(known) is bool else _NOTHING
     if column_type is FieldType.INTEGER:
@@ -1179,7 +1197,8 @@ class ResourceFilter:
         """Whether the filter matches ``resource``, evaluated in Python.
 
         For tests, and for checking rows again when the database compares less
-        strictly than Python does (a case-insensitive collation). Raises
+        strictly than Python does, by a collation that the adapters for Django
+        and SQLAlchemy do not know of. Raises
         ``ValueError`` for a resource that does not fit the schema, whether or
         not this filter reads the part that does not fit: a resource built
         differently from the schema is one ``decide()`` and the database see

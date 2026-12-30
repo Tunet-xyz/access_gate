@@ -29,7 +29,7 @@ from functools import partial
 from typing import Any, TypeVar, cast
 
 from django.apps import apps
-from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.core.exceptions import FullResultSet, ObjectDoesNotExist, ValidationError
 from django.db import models
 from django.db.models import (
     Case,
@@ -44,6 +44,7 @@ from django.db.models import (
     When,
     lookups,
 )
+from django.db.models.functions import Collate
 
 from ..abac import MAX_COLLECTION_ITEMS
 from ..filtering import (
@@ -58,6 +59,7 @@ from ..filtering import (
     ResourceFilter,
     ResourceSchema,
     _fitting,
+    _hexadecimal,
 )
 from ..types import Resource
 
@@ -102,6 +104,7 @@ _STRING_FIELDS = (
 )
 _RELATIONS = (models.ForeignKey, models.ManyToManyField, models.ManyToOneRel, models.ManyToManyRel)
 _VALUE = "access_gate_value"
+_CHARACTERS = "access_gate_characters"
 _NOT_NULL = {f"{_VALUE}__isnull": False}
 # Every row. An empty Q() is that as well, but only alone: Q() | other is other.
 _ALL = ~Q(pk__in=[])
@@ -203,6 +206,70 @@ def _array(field: Any) -> Any:
     if arrays is None or type(field) is not arrays.ArrayField:
         return None
     return field.base_field
+
+
+def _collated(field: Any) -> bool:
+    """Whether a column declares a collation, or an array that of its items."""
+
+    while isinstance(field, models.ForeignKey):
+        field = field.target_field
+    return getattr(field, "db_collation", None) is not None
+
+
+class _Characters(Func):
+    """A text as the characters that it has.
+
+    A collation takes other texts for the same: the default ones of MySQL and of
+    MariaDB "ACME" for "acme", and most of theirs "acme " as well. This is a
+    form of the text that is the same for no other text.
+    """
+
+    output_field: models.Field[Any, Any] = models.TextField()
+
+    def form(self, connection: Any) -> str | None:
+        """What to write for the text ``{}``, or ``None`` for just that."""
+
+        if connection.vendor == "mysql":  # MariaDB as well
+            return "HEX(CONVERT({} USING utf8mb4))"
+        if not self.extra["collated"]:
+            return None
+        return {"postgresql": '{} COLLATE "C"', "sqlite": "{} COLLATE BINARY"}.get(
+            connection.vendor
+        )
+
+    def as_sql(self, compiler: Any, connection: Any, *_: Any, **__: Any) -> tuple[str, Any]:
+        text, parameters = compiler.compile(self.get_source_expressions()[0])
+        return (self.form(connection) or "{}").format(text), parameters
+
+
+class _SameText(_Characters):
+    """Whether a text is one of these values, by the characters that it has.
+
+    For use with the ordinary comparison, which can find them by an index.
+    Where that one is about the characters already, there is nothing to add.
+    """
+
+    output_field = models.BooleanField()
+    conditional = True
+
+    def as_sql(self, compiler: Any, connection: Any, *_: Any, **__: Any) -> tuple[str, Any]:
+        values = self.extra["values"]
+        if self.form(connection) is None:
+            raise FullResultSet
+        if connection.vendor == "mysql":
+            values = map(_hexadecimal, values)
+        text, parameters = super().as_sql(compiler, connection)
+        places = ", ".join(["%s"] * len(self.extra["values"]))
+        return f"({text} IN ({places}))", (*parameters, *values)
+
+
+def _is_one_of(name: str, values: tuple[Any, ...], *, text: bool, collated: bool) -> Q:
+    """Whether what a column or an annotation holds is one of these values."""
+
+    found = Q(**{name: values[0]}) if len(values) == 1 else Q(**{f"{name}__in": values})
+    if text:
+        found &= Q(_SameText(F(name), values=values, collated=collated))
+    return found
 
 
 def _column(model: type[models.Model], path: str, *, text: bool) -> ResourceField:
@@ -332,6 +399,7 @@ def _related_values(
     # Not a manager's queryset: were it to leave out a row, the list would lack
     # its values, and "nothing but these" could be true of it.
     counted: Any = None if condition is None else QuerySet(step.related_model).filter(condition)
+    others: Any
     if isinstance(step, models.ManyToOneRel):
         others, back = step.related_model, step.field
     else:
@@ -351,23 +419,24 @@ def _related_values(
     return cast("QuerySet[Any]", rows.annotate(**{_VALUE: F("__".join(onward))}))
 
 
-def _related_test(test: FieldTest, model: type[models.Model]) -> Q:
+def _related_test(test: FieldTest, model: type[models.Model], *, collated: bool) -> Q:
     operator = test.operator
     if operator in {"any", "none"}:
         # Even of no rows there is a list, which is no null.
         return _ALL if operator == "any" else ~_ALL
     if operator not in _OF_LISTS:
         raise FilterNotSupported(f"unknown filter operator {operator!r} for a list.")
-    among = {f"{_VALUE}__in": list(cast(tuple[object, ...], test.value))}
+    text, values = test.field.type is FieldType.STRING, cast(tuple[object, ...], test.value)
+    among = _is_one_of(_VALUE, values, text=text, collated=collated)
     held = _related_values(model, test.field.column, OuterRef, _condition(test.field))
     if operator in {"overlaps", "disjoint"}:
-        found = Q(Exists(held.filter(**among)))
+        found = Q(Exists(held.filter(among)))
     else:
-        found = Q(Exists(held.filter(**_NOT_NULL).exclude(**among)))
+        found = Q(Exists(held.filter(**_NOT_NULL).exclude(among)))
     return ~found if operator in {"disjoint", "within"} else found
 
 
-def _array_test(test: FieldTest, item: models.Field[Any, Any]) -> Q:
+def _array_test(test: FieldTest, item: models.Field[Any, Any], *, collated: bool) -> Q:
     arrays, column, operator = _arrays(), F(test.field.column), test.operator
     # PostgreSQL lets an array hold nulls, and arrays. Neither is in a list that
     # the schema describes, so no test is true of a row with one.
@@ -389,18 +458,22 @@ def _array_test(test: FieldTest, item: models.Field[Any, Any]) -> Q:
         # would cut what is longer, and then find it.
         item = models.CharField()
     typed = ExpressionWrapper(column, output_field=arrays.ArrayField(item))
-    if operator in {"overlaps", "disjoint"}:
-        found = Q(arrays.ArrayOverlap(typed, values))
-    else:
-        found = Q(arrays.ArrayContainedBy(typed, values))
+    compare = (
+        arrays.ArrayOverlap if operator in {"overlaps", "disjoint"} else arrays.ArrayContainedBy
+    )
+    found = Q(compare(typed, values))
+    if collated:
+        # As in _is_one_of(): by the characters too.
+        found &= Q(compare(Collate(typed, "C"), values))
     return Q(is_list) & (~found if operator in {"disjoint", "beyond"} else found)
 
 
 def _test(test: FieldTest, model: type[models.Model]) -> Q:
     column, operator = test.field.column, test.operator
-    item = _array(_steps(model, column)[-1]) if test.field.many else None
+    last = _steps(model, column)[-1]
+    item, collated = _array(last) if test.field.many else None, _collated(last)
     if test.field.many and item is None:
-        return _related_test(test, model)
+        return _related_test(test, model, collated=collated)
     null = Q(**{f"{column}__isnull": True})
     not_null = Q(**{f"{column}__isnull": False})
     # Each test is false for a null unless matches_null adds it. Django's ~Q
@@ -410,17 +483,16 @@ def _test(test: FieldTest, model: type[models.Model]) -> Q:
     if operator == "none":
         return null
     if item is not None:
-        base = _array_test(test, item) & not_null
+        base = _array_test(test, item, collated=collated) & not_null
     elif operator == "any":
         base = not_null
-    elif operator == "eq":
-        base = Q(**{column: test.value})
-    elif operator == "ne":
-        base = ~Q(**{column: test.value}) & not_null
-    elif operator == "in":
-        base = Q(**{f"{column}__in": list(cast(tuple[object, ...], test.value))})
-    elif operator == "not_in":
-        base = ~Q(**{f"{column}__in": list(cast(tuple[object, ...], test.value))}) & not_null
+    elif operator in {"eq", "ne", "in", "not_in"}:
+        one = operator in {"eq", "ne"}
+        values = (test.value,) if one else cast(tuple[object, ...], test.value)
+        text = test.field.type is FieldType.STRING
+        base = _is_one_of(column, values, text=text, collated=collated)
+        if operator in {"ne", "not_in"}:
+            base = ~base & not_null
     elif operator in {"gt", "gte", "lt", "lte"}:
         base = Q(**{f"{column}__{operator}": test.value}) & not_null
     else:
@@ -533,9 +605,13 @@ def _read(instance: Any, path: str, condition: Q | None = None) -> object:
     if any(map(_has_many, steps)):
         held = _related_values(model, path, partial(_read, instance), condition)
         held = held.using(instance._state.db).filter(**_NOT_NULL)
-        held = held.values_list(_VALUE, flat=True).distinct()
+        written: Any = F(_VALUE)
+        if _stored_kind(steps[-1]) in _STRING_FIELDS:
+            # To a collation "Staff" and "staff" may be one value. The list has both.
+            written = _Characters(written, collated=_collated(steps[-1]))
+        held = held.annotate(**{_CHARACTERS: written}).values_list(_VALUE, _CHARACTERS).distinct()
         # One more than a policy compares: ResourceSchema.resource() refuses those.
-        return held[: MAX_COLLECTION_ITEMS + 1]
+        return [value for value, _ in held[: MAX_COLLECTION_ITEMS + 1]]
     for step in steps[:-1]:
         value = _next(value, step)
         if value is None:

@@ -8,8 +8,8 @@ the resource-filter tests need a database. That is SQLite in memory, unless
     {"django": {"ENGINE": "django.db.backends.postgresql", "NAME": "gate"},
      "sqlalchemy": "postgresql+psycopg:///gate"}
 
-MySQL and MariaDB need a binary collation without padding, or they compare text
-differently from the engine.
+The default collations of MySQL and MariaDB compare text differently from the
+engine. The tests are for these too.
 """
 
 from __future__ import annotations

@@ -61,7 +61,8 @@ from access_gate.filtering import (  # noqa: E402
 from access_gate.policies import MissEffect  # noqa: E402
 
 UUIDS = [uuid.UUID(int=number) for number in (0xA1, 0xB2, 0xC3)]
-STRINGS = ["a", "b", "A", "", " a", "1", "0", "42"]
+# To many a collation "a", "A", "á" and "a " are one text.
+STRINGS = ["a", "b", "A", "", " a", "1", "0", "42", "á", "a "]
 # Longer than the columns below hold. Two of their values begin these.
 LONGER = ["42nd", " ab"]
 INTEGERS = [-2, -1, 0, 1, 2, 3, 42, 2**40]
@@ -298,7 +299,7 @@ def fill() -> None:
     rng = random.Random(7)
     Team.objects.bulk_create(
         Team(pk=number, name=name)
-        for number, name in enumerate(["a", "b", "A", "", "42", "a"], start=1)
+        for number, name in enumerate(["a", "b", "A", "", "42", "a", "á", "a "], start=1)
     )
     Doc.objects.bulk_create(
         Doc(
@@ -309,13 +310,13 @@ def fill() -> None:
             b1=rng.choice([True, False, None]),
             owner=rng.choice([*INTEGERS, None]),
             uid=rng.choice([*UUIDS, None]),
-            tenant=rng.choice(["a", "b", "", None]),
-            team_id=rng.choice([1, 2, 3, 4, 5, None]),
+            tenant=rng.choice(["a", "b", "", "A", None]),
+            team_id=rng.choice([1, 2, 3, 4, 5, 7, 8, None]),
         )
         for _ in range(260)
     )
     for row in Doc.objects.order_by("pk"):
-        row.tags.set(rng.sample(range(1, 7), rng.choice([0, 0, 1, 1, 2, 3])))
+        row.tags.set(rng.sample(range(1, 9), rng.choice([0, 0, 1, 1, 2, 3])))
         Note.objects.bulk_create(
             Note(
                 doc=row,
@@ -616,6 +617,7 @@ TESTS = [
         for name, field, values in (
             ("labels", LABELS, ("a", "", "x")),
             ("labels", LABELS, ("a", "b", "A", "", "42")),
+            ("labels", LABELS, ("a", "b", "A", "", "42", "á", "a ")),
             ("labels", LABELS, ("a", "b", "A", "", "42nd")),
             ("labels", LABELS, ("42nd",)),
             ("labels", LABELS, ()),
@@ -849,15 +851,15 @@ OPERATORS = [
 POOLS: dict[str, list[Any]] = {
     "s1": STRINGS + LONGER,
     "s2": STRINGS,
-    "tenant": ["a", "b", "", *LONGER],
+    "tenant": ["a", "b", "", "A", "a ", *LONGER],
     "i1": INTEGERS,
     "i2": INTEGERS,
     "b1": [True, False],
     "owner": [str(number) for number in INTEGERS],
     "uid": [str(value) for value in UUIDS],
-    "team": ["a", "b", "A", "", "42", *LONGER],
+    "team": ["a", "b", "A", "", "42", "á", "a ", *LONGER],
     "readers": ["1", "2", "3", "4", "9"],
-    "labels": ["a", "b", "A", "", "42", "x", *LONGER],
+    "labels": ["a", "b", "A", "", "42", "x", "á", "a ", *LONGER],
     "numbers": INTEGERS,
     "flags": [True, False],
     "uids": [str(value) for value in UUIDS],

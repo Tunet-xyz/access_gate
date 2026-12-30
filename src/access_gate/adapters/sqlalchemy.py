@@ -23,13 +23,16 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy import ColumnElement, Select, and_, false, not_, or_, true
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import RelationshipProperty
+from sqlalchemy.sql.expression import FunctionElement
 
 from ..filtering import (
     _OF_LISTS,
@@ -43,6 +46,7 @@ from ..filtering import (
     ResourceFilter,
     ResourceSchema,
     _fitting,
+    _hexadecimal,
 )
 
 __all__ = [
@@ -94,6 +98,11 @@ class ColumnsSchema(ResourceSchema):
     """What :func:`columns_schema` returns: a ``ResourceSchema`` that knows its columns."""
 
     columns: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    _prepared: Mapping[str, _Prepared] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        ResourceSchema.__post_init__(self)
+        object.__setattr__(self, "_prepared", _prepare(self.columns))
 
 
 def _tables(selectable: Any) -> Iterator[Any]:
@@ -303,9 +312,108 @@ def _bits(column_type: Any) -> int:
     return 32 if is_integer and not isinstance(column_type, sqlalchemy.BigInteger) else 64
 
 
-def _compare(operator: str, column: Any, value: Any) -> Any:
+class _Prepared:
+    """One column of a schema, with what is the same in every filter."""
+
+    def __init__(self, given: Any) -> None:
+        self.given = given
+        self.column = given.column if isinstance(given, RelatedValues) else given
+
+    @cached_property
+    def tables(self) -> frozenset[Any]:
+        """What a statement has to select from for a test of the column to be about its rows."""
+
+        if isinstance(self.given, RelatedValues):
+            return self.given.parent
+        return frozenset(_tables_of(self.given))
+
+    @cached_property
+    def characters(self) -> tuple[Any, ...]:
+        """The characters of a text, in the order of ``_DIALECTS``.
+
+        A collation takes other texts for the same: the default ones of MySQL
+        and of MariaDB "ACME" for "acme", and most of theirs "acme " as well.
+        Each of these expressions is the same for no other text. PostgreSQL and
+        SQLite need theirs only for a column that declares a collation.
+        """
+
+        utf8 = sqlalchemy.func.convert(
+            self.column.op("USING")(sqlalchemy.literal_column("utf8mb4"))
+        )
+        declared = () if self.column.type.collation is None else ("C", "BINARY")
+        return (
+            sqlalchemy.func.hex(utf8),
+            *(sqlalchemy.collate(self.column, binary) for binary in declared),
+        )
+
+
+def _prepare(columns: Mapping[str, Any]) -> dict[str, _Prepared]:
+    return {name: _Prepared(column) for name, column in columns.items()}
+
+
+class _ByDialect(FunctionElement[bool]):
+    """One condition in the form that each database needs.
+
+    First comes the form for all databases that have none of their own, and then
+    one for each of ``_DIALECTS``.
+    """
+
+    name = "access_gate_by_dialect"
+    type = sqlalchemy.Boolean()
+    inherit_cache = True
+
+    def __invert__(self) -> Any:
+        return _ByDialect(*(not_(form) for form in self.clauses))
+
+    def self_group(self, against: Any = None) -> Any:
+        # It has its parentheses. As for any function that returns a truth
+        # value, "= 1" would follow them, which hides the comparison from an
+        # index, and which not every database can read.
+        return self
+
+
+_DIALECTS = (("mysql", "mariadb"), ("postgresql",), ("sqlite",))
+
+
+def _form(number: int) -> Callable[..., str]:
+    def compiled(element: Any, compiler: Any, **options: Any) -> str:
+        forms = element.clauses.clauses
+        return f"({compiler.process(forms[number if number < len(forms) else 0], **options)})"
+
+    return compiled
+
+
+compiles(_ByDialect)(_form(0))
+for _number, _names in enumerate(_DIALECTS, start=1):
+    compiles(_ByDialect, *_names)(_form(_number))
+
+
+def _is_one_of(prepared: _Prepared, values: tuple[Any, ...]) -> Any:
+    """Whether a text is one of these values, by the characters that it has.
+
+    An index finds the texts, and of those only the ones with these very
+    characters count.
+    """
+
+    def among(text: Any, values: tuple[Any, ...]) -> Any:
+        return text == values[0] if len(values) == 1 else text.in_(values)
+
+    ordinary = among(prepared.column, values)
+    in_mysql, *declared = prepared.characters
+    return _ByDialect(
+        ordinary,
+        and_(ordinary, among(in_mysql, tuple(map(_hexadecimal, values)))),
+        *(and_(ordinary, among(text, values)) for text in declared),
+    )
+
+
+def _compare(operator: str, prepared: _Prepared, value: Any) -> Any:
     """Whether a stored value that is no null passes the test."""
 
+    column = prepared.column
+    if isinstance(column.type, sqlalchemy.String) and operator in {"eq", "ne", "in", "not_in"}:
+        found = _is_one_of(prepared, (value,) if operator in {"eq", "ne"} else tuple(value))
+        return found if operator in {"eq", "in"} else not_(found)
     if _bits(column.type) < 64:
         # A value takes the type of its column, and PostgreSQL refuses one that
         # is too large for it. This changes the type of the value alone.
@@ -341,33 +449,37 @@ def _array_test(test: FieldTest, column: Any) -> ColumnElement[bool]:
         return is_list
     if operator not in _OF_LISTS:
         raise FilterNotSupported(f"unknown filter operator {operator!r} for a list.")
-    values = _fitting(test.value, _bits(item))
+    values, arrays = _fitting(test.value, _bits(item)), [column]
     if isinstance(item, sqlalchemy.String):
+        if item.collation is not None:
+            # As in _is_one_of(): by the characters too. PostgreSQL knows that
+            # of an array of texts, and SQLAlchemy only of a text.
+            arrays.append(sqlalchemy.collate(sqlalchemy.type_coerce(column, item), "C"))
         # The values get the type of the array, and with its length PostgreSQL
         # would cut what is longer, and then find it.
         item = type(item)()
-    array = sqlalchemy.type_coerce(column, postgresql.ARRAY(item))
+    typed = [sqlalchemy.type_coerce(array, postgresql.ARRAY(item)) for array in arrays]
     if operator in {"overlaps", "disjoint"}:
-        found = array.overlap(values)
+        found = and_(*(array.overlap(values) for array in typed))
     else:
-        found = array.contained_by(values)
+        found = and_(*(array.contained_by(values) for array in typed))
     return and_(is_list, not_(found) if operator in {"disjoint", "beyond"} else found)
 
 
-def _related_test(test: FieldTest, rows: RelatedValues) -> ColumnElement[bool]:
-    operator, column = test.operator, rows.column
-    not_null = column.is_not(None)
+def _related_test(test: FieldTest, prepared: _Prepared) -> ColumnElement[bool]:
+    operator, rows = test.operator, cast(RelatedValues, prepared.given)
+    not_null = rows.column.is_not(None)
     if rows.many and operator in {"any", "none"}:
         # Even of no rows there is a list, which is no null.
         return and_(rows.guard, true() if operator == "any" else false())
     if operator in {"any", "none"}:
         found = rows.exists(not_null)
     elif operator in {"overlaps", "disjoint"}:
-        found = rows.exists(_compare("in", column, test.value))
+        found = rows.exists(_compare("in", prepared, test.value))
     elif operator in {"within", "beyond"}:
-        found = rows.exists(and_(not_null, _compare("not_in", column, test.value)))
+        found = rows.exists(and_(not_null, _compare("not_in", prepared, test.value)))
     else:
-        found = rows.exists(_compare(operator, column, test.value))
+        found = rows.exists(_compare(operator, prepared, test.value))
         if test.matches_null:
             found = or_(found, not_(rows.exists(not_null)))
     if operator in {"none", "disjoint", "within"}:
@@ -375,49 +487,49 @@ def _related_test(test: FieldTest, rows: RelatedValues) -> ColumnElement[bool]:
     return and_(rows.guard, found)
 
 
-def _test(test: FieldTest, column: Any) -> ColumnElement[bool]:
-    if isinstance(column, RelatedValues):
-        return _related_test(test, column)
-    null, not_null = column.is_(None), column.is_not(None)
+def _test(test: FieldTest, prepared: _Prepared) -> ColumnElement[bool]:
+    column = prepared.column
+    if isinstance(prepared.given, RelatedValues):
+        return _related_test(test, prepared)
     if test.operator == "none":
-        return cast("ColumnElement[bool]", null)
+        return cast("ColumnElement[bool]", column.is_(None))
     if test.field.many:
         base = _array_test(test, column)
     elif test.operator == "any":
-        return cast("ColumnElement[bool]", not_null)
+        return cast("ColumnElement[bool]", column.is_not(None))
     else:
-        base = _compare(test.operator, column, test.value)
+        base = _compare(test.operator, prepared, test.value)
     # A comparison with a null is neither true nor false in SQL. Each test is
     # written to be false for a null unless matches_null adds it, so the
     # clause stays right inside a larger expression, a NOT included.
     if test.field.nullable:
-        base = and_(base, not_null)
-    return or_(base, null) if test.matches_null else base
+        base = and_(base, column.is_not(None))
+    return or_(base, column.is_(None)) if test.matches_null else base
 
 
-def _clause(predicate: Predicate, columns: Mapping[str, Any]) -> ColumnElement[bool]:
+def _clause(predicate: Predicate, columns: Mapping[str, _Prepared]) -> ColumnElement[bool]:
     if isinstance(predicate, Constant):
         return true() if predicate.value else false()
     if isinstance(predicate, FieldTest):
         key = IDENTIFIER if predicate.attribute is None else predicate.attribute
         if key not in columns:
             raise ValueError(f"There is no column for {key!r}.")
-        column = columns[key]
-        if getattr(column, "key", None) != predicate.field.column:
+        prepared = columns[key]
+        if getattr(prepared.given, "key", None) != predicate.field.column:
             raise ValueError(f"The column given for {key!r} is not the one in the schema.")
-        return _test(predicate, column)
+        return _test(predicate, prepared)
     parts = [_clause(part, columns) for part in predicate.parts]
     return and_(*parts) if isinstance(predicate, AllTests) else or_(*parts)
 
 
-def _columns_of(rows: ResourceFilter, columns: Mapping[str, Any] | None) -> Mapping[str, Any]:
+def _columns_of(rows: ResourceFilter, columns: Mapping[str, Any] | None) -> Mapping[str, _Prepared]:
     if not isinstance(rows, ResourceFilter):
         raise TypeError("A ResourceFilter is required.")
     if columns is not None:
-        return columns
+        return _prepare(columns)
     if not isinstance(rows.schema, ColumnsSchema):
         raise TypeError("The columns are required for a schema not made by columns_schema().")
-    return rows.schema.columns
+    return rows.schema._prepared
 
 
 def where_clause(
@@ -433,8 +545,8 @@ def where_clause(
     any other schema, that of the identifier under ``IDENTIFIER``.
     """
 
-    columns = _columns_of(rows, columns)
-    return _clause(rows.predicate, columns)
+    prepared = _columns_of(rows, columns)
+    return _clause(rows.predicate, prepared)
 
 
 def filter_select(
@@ -450,20 +562,22 @@ def filter_select(
 
     if not isinstance(statement, Select):
         raise TypeError("filter_select requires a select() statement.")
-    columns = _columns_of(rows, columns)
-    clause = _clause(rows.predicate, columns)
-    # Without the columns, because eager loading may put the statement into a
-    # subquery of its own, and then into another one that selects from that.
-    plain: Select[Any] = statement.with_only_columns(
-        sqlalchemy.literal_column("1"), maintain_column_froms=True
-    )
-    selected = {table for selectable in plain.get_final_froms() for table in _tables(selectable)}
-    for name, column in columns.items():
-        needed = (
-            column.parent if isinstance(column, RelatedValues) else _tables_of(column)
-        ) - selected
-        if needed:
-            missing = min(str(table.description) for table in needed)
+    prepared = _columns_of(rows, columns)
+    clause = _clause(rows.predicate, prepared)
+    needed = {table for column in prepared.values() for table in column.tables}
+    selected = {table for found in statement.columns_clause_froms for table in _tables(found)}
+    if not needed <= selected:
+        # A join, or select_from(), can add more. Without the columns, because
+        # eager loading may put the statement into a subquery of its own, and
+        # then into another one that selects from that.
+        plain: Select[Any] = statement.with_only_columns(
+            sqlalchemy.literal_column("1"), maintain_column_froms=True
+        )
+        selected = {table for found in plain.get_final_froms() for table in _tables(found)}
+    for name, column in prepared.items():
+        absent = column.tables - selected
+        if absent:
+            missing = min(str(table.description) for table in absent)
             raise ValueError(
                 f"{missing!r}, which has the column of {name!r}, is not a table of the statement."
             )

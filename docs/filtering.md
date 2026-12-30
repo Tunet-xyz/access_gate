@@ -380,6 +380,41 @@ def as_resource(document):
     )
 ```
 
+## Text and collations
+
+AccessGate compares text by its characters: `Acme` is not `acme`. A database may
+think otherwise. The default collations of MySQL and MariaDB leave out case and
+accents, and most of theirs the spaces at the end as well, so a plain
+`tenant_id = 'acme'` lists the rows of the tenant `ACME`, which `decide()`
+refuses.
+
+The adapters keep the two together. On MySQL and MariaDB, and on PostgreSQL and
+SQLite for a column that declares a collation (`db_collation` in Django,
+`String(collation=...)` in SQLAlchemy), the condition compares the characters as
+well:
+
+```sql
+tenant_id = 'acme' AND hex(convert(tenant_id USING utf8mb4)) = '61636D65'
+```
+
+The first half finds the rows by an index, and the second keeps those that have
+this very text. On PostgreSQL and SQLite the second half names the binary
+collation, and for a column without a collation of its own it is not there:
+these two compare characters already.
+
+That leaves two cases to you:
+
+- A column of PostgreSQL or SQLite whose collation the model does not declare.
+  Declare it. A `citext` column is one too: make it a text column with a
+  collation that ignores case.
+- Another database. SQL Server ignores case unless a collation says otherwise,
+  and spaces at the end always. Oracle stores empty text as a null. Give columns
+  that policies compare a binary collation, or check the rows again with
+  `rows.matches()` or `authorize()` before you show them.
+
+The adapters are tested on SQLite, PostgreSQL 16, MariaDB 10.11, MySQL 8.0 and
+MySQL 9.7.
+
 ## Another database layer
 
 `rows.predicate` is a small tree: `ALWAYS`, `NEVER`, `FieldTest`, `AllTests`
@@ -388,7 +423,7 @@ operator (`eq`, `ne`, `in`, `not_in`, `gt`, `gte`, `lt`, `lte`, `any`, `none`),
 a value already in the column's own type, and `matches_null`. The operator
 speaks for non-null values only; a null row matches exactly when `matches_null`
 is true. A translator for another layer must keep that rule: emit the null test
-explicitly, and bind values as parameters.
+explicitly, compare text by its characters, and bind values as parameters.
 
 A field with `many=True` has four operators of its own, each with a tuple of
 values: `overlaps` (one of them is in the list), `disjoint` (none is), `within`
@@ -419,15 +454,8 @@ condition is needed.
 - **It answers for one subject, action and context.** Build it for each
   request. Do not cache it across subjects, or beyond a change of roles,
   attributes or policies.
-- **Your database's comparison rules apply to the rows.** AccessGate compares
-  strings exactly. A column with a case-insensitive collation (MySQL's
-  default, SQL Server's default, `citext`) or a padded `CHAR` type also matches
-  `Acme` for `acme`, so the list can show a row that `decide()` refuses. Use a
-  case-sensitive, binary collation for columns that policies compare
-  (`utf8mb4_0900_bin` on MySQL, `utf8mb4_nopad_bin` on MariaDB), or recheck the
-  rows with `rows.matches()` or `authorize()` before showing them. Oracle stores
-  empty text as a null, so there the two differ for empty text. The adapters are
-  tested on SQLite, PostgreSQL 16 and MariaDB 10.11.
+- **It does not know a collation that nobody tells it about.** See
+  [text and collations](#text-and-collations).
 - **It sets no limit to a stored list, and `decide()` does.** An object with
   more than 10,000 related rows can be listed, but `model_resource()` and
   `resource()` raise `ValueError` for it. Share such a document with a group

@@ -355,6 +355,21 @@ def test_uuid_text_compares_in_its_canonical_form_only() -> None:
         assert only(Comparison(ResourceAttribute("token"), "eq", Literal(other_form))).is_never
 
 
+def test_text_that_no_column_can_hold_is_in_none() -> None:
+    # JSON can have half of a surrogate pair. A database driver raises an error
+    # for it, where the engine just finds that it is no row's tenant.
+    half = "acme\ud83d"
+    tenant = ResourceAttribute("tenant_id")
+
+    assert only(Comparison(tenant, "eq", Literal(half))).is_never
+    assert only(Comparison(tenant, "in", Literal([half, "other"]))).predicate == FieldTest(
+        "tenant_id", TENANT, "eq", "other", False
+    )
+    assert len(matched(only(Comparison(tenant, "neq", Literal(half))))) == len(DOCUMENTS)
+    boundary = AuthorizationEngine([TenantBoundaryPolicy(), AuthenticatedPolicy()])
+    assert agrees(boundary, Subject("7", attributes={"tenant_id": half})).is_never
+
+
 def test_the_identifier_and_the_kind_can_be_read() -> None:
     identifier = AttributeRef(AttributeSource.RESOURCE, "id")
     kind = AttributeRef(AttributeSource.RESOURCE, "kind")

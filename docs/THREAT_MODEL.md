@@ -107,10 +107,12 @@ a key-management or cryptography policy.
   says so ([declaring what a request holds](request-schema.md)).
 - A resource filter agrees with `decide()` only for resources that fit the
   schema it was built with. A schema that misstates a column's type or
-  nullability, a view that builds resources in another form, a policy wrongly
-  named in `resource_independent`, or a database that compares strings without
-  regard to case or padding makes a list show rows that `decide()` refuses, or
-  hide rows it allows. A list of related rows has all of them: a share that is
+  nullability, a view that builds resources in another form, or a policy wrongly
+  named in `resource_independent` makes a list show rows that `decide()` refuses,
+  or hide rows it allows. So does a collation that takes other text for the same
+  where the adapters cannot know of it: on SQL Server or Oracle, and in a column
+  of PostgreSQL or SQLite whose model does not declare it. A list of related rows
+  has all of them: a share that is
   only marked as deleted, or that has expired, counts until the schema says
   that it does not. Building a filter is not audited, and a filter does not
   replace the decision for a resource that is acted on

@@ -375,7 +375,7 @@
         {
           "id": "filter_lists",
           "goal": "Show a list, search or export only the rows a subject may see by turning the policies into a query condition with engine.resource_filter() and the Django or SQLAlchemy translator, over columns, related rows and lists such as the people a document is shared with (recipes filter_list_by_policy, filter_sqlalchemy_query).",
-          "approval": "user reviews the schema (each attribute's column, type and nullability, and which related rows count: a share that is revoked, expired or only marked as deleted counts unless related() leaves it out), any policy named in resource_independent, and the database's collation for compared strings; a view that acts on one resource still calls authorize(), with the resource that model_resource() or ResourceSchema.resource() builds"
+          "approval": "user reviews the schema (each attribute's column, type and nullability, and which related rows count: a share that is revoked, expired or only marked as deleted counts unless related() leaves it out), any policy named in resource_independent, and the collation of compared text on SQL Server or Oracle, or in a PostgreSQL or SQLite column whose model does not declare it; a view that acts on one resource still calls authorize(), with the resource that model_resource() or ResourceSchema.resource() builds"
         },
         {
           "id": "lint_policy_set",

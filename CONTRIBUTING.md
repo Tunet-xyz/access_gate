@@ -24,10 +24,12 @@ workflows, so include the commands you ran locally and their results. Do not
 ask an automated agent to approve or merge its own work.
 
 The tests of resource filters use SQLite. After a change to one of the two
-database adapters, run them on a server too: name its database in
-`ACCESS_GATE_TEST_DATABASE`, as `tests/conftest.py` shows, and run
-`python -m pytest tests/test_filtering_databases.py tests/test_filtering_related.py`.
-Use an empty database: the tests make tables there and drop them.
+database adapters, run them on PostgreSQL and on MySQL or MariaDB too: name an
+empty database in `ACCESS_GATE_TEST_DATABASE`, as `tests/conftest.py` shows, and
+run `python -m pytest tests/test_filtering_databases.py
+tests/test_filtering_related.py tests/test_filtering_collations.py`. The tests
+make tables there and drop them. On MySQL or MariaDB leave the database its
+default collation, which is the one that compares text loosely.
 
 See [VERSIONING.md](VERSIONING.md) for the common versioning and release policy
 and the README's development instructions for this package's local checks.

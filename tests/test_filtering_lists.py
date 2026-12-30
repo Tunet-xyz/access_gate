@@ -361,6 +361,7 @@ def test_a_resource_has_the_form_that_the_schema_declares() -> None:
         ({"token": str(TOKEN)}, "'token'"),
         ({"status": None}, "'status'"),
         ({"status": 1}, "'status'"),
+        ({"status": "half of a pair: \ud83d"}, "'status'"),
         ({"level": True}, "'level'"),
         ({"level": 2.0}, "'level'"),
         ({"public": 1}, "'public'"),

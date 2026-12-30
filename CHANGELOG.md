@@ -292,7 +292,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the values of many related rows (`"shared_with"`, `"groups__name"`), of those
   alone that a condition selects, or a PostgreSQL array. `model_resource()`
   reads the resource of one Django object. `filter_select()` refuses a statement
-  that the filter's columns say nothing about, such as one of an alias.
+  that the filter's columns say nothing about, such as one of an alias. Text is
+  compared by its characters, as the engine does, also where a collation takes
+  `ACME` for `acme`: by default in MySQL and MariaDB, and in a column of
+  PostgreSQL or SQLite that declares one. An index still finds the rows.
 - `lint_policies()` (`access_gate.analysis`) and `accessgate lint`: mistakes in
   a policy set that hold for every request, found without one. Warnings:
   `unresolvable-path`, `constant-comparison`, `self-comparison`,

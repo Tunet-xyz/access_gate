@@ -337,11 +337,11 @@ The filter matches a row exactly when `decide()` would allow the resource. An
 attribute can be a column, a value of a related row, or a list such as the
 people a document is shared with. A policy that cannot be translated with that
 certainty (a custom policy, a custom operator, a comparison between two stored
-columns) raises `FilterNotSupported`; nothing is approximated.
-`access_gate.adapters.sqlalchemy` does the same for SQLAlchemy 2. New after
-1.2. See
-[filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md), including what your database's
-collation means for string comparisons.
+columns) raises `FilterNotSupported`; nothing is approximated. That includes
+text: to MySQL's default collation the tenants `acme` and `ACME` are one, and to
+the filter they are two. `access_gate.adapters.sqlalchemy` does the same for
+SQLAlchemy 2. New after 1.2. See
+[filtering lists by policy](https://github.com/Tunet-xyz/access_gate/blob/main/docs/filtering.md).
 
 ## Application-defined policies
 
