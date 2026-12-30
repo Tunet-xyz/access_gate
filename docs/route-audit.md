@@ -79,8 +79,10 @@ def health():
 Neither decorator changes the view. `@exempt` needs a reason, and
 `@checks_inside` the action or actions the handler decides: both are shown in
 the report, so a reviewer reads why a route is open without opening the code.
-On a class-based view, `@exempt` covers the class it decorates and not its
-subclasses.
+On a class-based view, each covers the class it decorates and not its
+subclasses. A Django view that stores something in a
+[`writing()`](writes.md) block decides it inside as well, so mark it with
+`@checks_inside`.
 
 For routes you do not own, such as the Django admin or another package's
 URLs, pass patterns. They are matched like shell globs against the whole path:

@@ -16,6 +16,7 @@ from test_siem import ALLOWED, DENIED, EVENTS, NOW, line, record
 from access_gate import (
     AuthenticatedPolicy,
     AuthorizationEngine,
+    OwnerPolicy,
     Resource,
     ResourceSchema,
     RolePolicy,
@@ -103,21 +104,26 @@ def test_the_versions_named_are_those_of_the_code() -> None:
 def test_the_table_of_fields_is_complete_and_right() -> None:
     fields, _verbs = tables("Where the fields go")
     # The text has the impersonator, and "event" is the name of every decision.
-    listed = EVENTS["a list"]
-    assert {CELL.findall(row[0])[0] for row in fields} == listed.keys() - {"event"}
+    listed, write = EVENTS["a list"], EVENTS["a write"]
+    everything = listed.keys() | write.keys()
+    assert {CELL.findall(row[0])[0] for row in fields} == everything - {"event"}
+    only_of = {
+        name: (event,) for event in (listed, write) for name in event.keys() - ALLOWED.keys()
+    }
 
     words = {"allow": {"allowed", "Success", "Allowed", "success"}}
     words["deny"] = {"denied", "Failure", "Denied", "Unauthorized", "failure"}
     for name, *columns in fields:
         field = CELL.findall(name)[0]
-        for event in (listed,) if field == "rows" else (ALLOWED, DENIED):
+        for event in only_of.get(field, (ALLOWED, DENIED)):
             for document, column in zip(both(event), columns, strict=True):
                 for path in CELL.findall(column):
                     values = at(document, path)
                     if field == "effect":
                         assert words[str(event[field])] & set(values), (path, values)
                     else:
-                        assert values == [event[field]], (path, values)
+                        given = event[field]
+                        assert values == (given if isinstance(given, list) else [given])
 
     event, document = both(EVENTS["impersonated"])
     assert at(event, "actor.user.uid") == at(document, "user.id") == ["support-7"]
@@ -162,6 +168,9 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
     yield "impersonated", *both(EVENTS["impersonated"])
     yield "every row", *both(EVENTS["a list"])
     yield "some rows", *both({**EVENTS["a list"], "rows": "some"})
+    yield "a write undone", *both(EVENTS["a write"], logging.WARNING)
+    yield "a write", *both({**EVENTS["a write"], "effect": "allow"})
+    yield "a write refused", *both({**EVENTS["a write"], "resource_state": "stored"}, 30)
     yield "own", *both(EVENTS["the application's own"])
     for policy in ("access_gate.default_deny", "access_gate.resolver"):
         yield policy, *both({**DENIED, "policy": policy}, logging.WARNING)
@@ -175,10 +184,17 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
 
 def test_each_rule_finds_what_it_says_and_nothing_else() -> None:
     expected = [
-        {"denied", "access_gate.default_deny", "access_gate.resolver"},
+        {
+            "denied",
+            "access_gate.default_deny",
+            "access_gate.resolver",
+            "a write undone",
+            "a write refused",
+        },
         {"access_gate.default_deny"},
         {"access_gate.resolver"},
         {"every row"},
+        {"a write undone"},
         {"impersonated"},
         {"unreadable"},
     ]
@@ -200,6 +216,10 @@ def test_the_rules_name_policies_that_the_engine_uses(caplog: pytest.LogCaptureF
     engine = AuthorizationEngine([AuthenticatedPolicy()], audit_sink=LoggingAuditSink())
     engine.enforce_filter(Subject("user-1"), "report.list", ResourceSchema("report", {}))
     assert '"policy":"access_gate.filter"' in caplog.text and '"rows":"all"' in caplog.text
+    engine = AuthorizationEngine([OwnerPolicy()], audit_sink=LoggingAuditSink())
+    mine, given = (Resource("report", "r-1", {"owner_id": owner}) for owner in ("7", "8"))
+    assert not engine.authorize_write(Subject("7"), "report.update", mine, given).allowed
+    assert '"resource_state":"written"' in caplog.text and '"changed":["owner_id"]' in caplog.text
 
     flask = pytest.importorskip("access_gate.adapters.flask")
     assert flask._RESOLVER_POLICY == "access_gate.resolver"

@@ -112,6 +112,7 @@ from .strategies import DenyOverrides
 from .timefacts import time_facts
 from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Effect, Resource, Subject
+from .writes import write_requests
 
 __all__ = [
     "ACTION_NAME",
@@ -219,6 +220,7 @@ __all__ = [
     "policy_set_fingerprint",
     "session_challenge",
     "time_facts",
+    "write_requests",
 ]
 
 __version__ = "1.2.0"

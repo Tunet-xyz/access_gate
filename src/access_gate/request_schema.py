@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -40,6 +40,7 @@ from .abac import (
 )
 from .policies import SESSION_ASSURANCE_CONTEXT_KEY
 from .types import AuthorizationRequest, Decision, _as_text, _plain_text
+from .writes import _CHANGED, _PREVIOUS
 
 __all__ = [
     "MAX_VIOLATIONS",
@@ -600,8 +601,10 @@ class _Reader:
             raise RequestSchemaError(f"{where}.enum has a value twice.")
         return tuple(_plain_text(item) if isinstance(item, str) else item for item in value)
 
-    def action(self, value: object, where: str, kinds: Collection[str] | None) -> _Action:
-        document = self.fields(value, where, ("resource", "attributes", "open", "description"))
+    def action(self, value: object, where: str, kinds: Mapping[str, _Attributes] | None) -> _Action:
+        document = self.fields(
+            value, where, ("resource", "writes", "attributes", "open", "description")
+        )
         found: frozenset[str | None] | None = None
         if "resource" in document:
             given = document["resource"]
@@ -623,7 +626,45 @@ class _Reader:
                     "resource it is null."
                 )
             found = frozenset(listed)
-        return _Action(found, self.attributes(document, where))
+        attributes = self.attributes(document, where)
+        if self.boolean(document, "writes", where):
+            if found == frozenset({None}):
+                raise RequestSchemaError(
+                    f"{where}.writes needs a resource: a write is decided on what it makes of one."
+                )
+            attributes = _of_a_write(attributes, found, kinds)
+        return _Action(found, attributes)
+
+
+def _of_a_write(
+    attributes: _Attributes,
+    names: frozenset[str | None] | None,
+    kinds: Mapping[str, _Attributes] | None,
+) -> _Attributes:
+    """The ``attributes`` of an action, and the two that the decision on a write adds."""
+
+    previous: _Attributes | None = None
+    if kinds is not None:
+        previous = _of_any_kind(
+            [found for name, found in kinds.items() if names is None or name in names]
+        )
+    of_the_write = {
+        _CHANGED: _Declared(frozenset({_ARRAY}), optional=True, items=_TEXT),
+        _PREVIOUS: _Declared(frozenset({_OBJECT}), optional=True, attributes=previous),
+    }
+    return _Attributes(MappingProxyType({**of_the_write, **attributes.declared}), attributes.open)
+
+
+def _of_any_kind(kinds: Sequence[_Attributes]) -> _Attributes | None:
+    """The attributes of a resource of one of these ``kinds``: of several, only the names."""
+
+    if not kinds or any(kind is _NOT_DESCRIBED for kind in kinds):
+        return None
+    if len(kinds) == 1:
+        return kinds[0]
+    names = {name for kind in kinds for name in kind.declared}
+    declared = dict.fromkeys(sorted(names), _Declared(optional=True))
+    return _Attributes(MappingProxyType(declared), any(kind.open for kind in kinds))
 
 
 # -- the schema ----------------------------------------------------------------------------------

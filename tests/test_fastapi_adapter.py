@@ -407,6 +407,66 @@ def test_check_honours_the_resolver_error_mode() -> None:
 
 
 @pytest.mark.parametrize("in_thread", [True, False])
+def test_check_write_decides_both_states_of_a_resource(in_thread: bool) -> None:
+    sink, threads = _Sink(), []
+
+    def noted(request: AuthorizationRequest) -> Decision | None:
+        threads.append(threading.get_ident())
+        return None
+
+    engine = AuthorizationEngine([OwnerPolicy(), FunctionPolicy("noted", noted)], audit_sink=sink)
+    authorizer = FastAPIAuthorizer(engine, _subject, engine_in_thread=in_thread)
+    denying = _authorizer(sink, subject_resolver=_boom, resolver_error_mode=ErrorMode.DENY)
+    app = FastAPI()
+
+    @app.patch("/reports/{owner}/{new_owner}")
+    async def change(owner: str, new_owner: str, request: Request) -> dict[str, object]:
+        before = Resource("report", "1", {"owner_id": owner})
+        after = Resource("report", "1", {"owner_id": new_owner})
+        names = await request.json()
+        decision = await authorizer.check_write(
+            request, "report.update", before=before, after=after, changed=names
+        )
+        unknown = await denying.check_write(request, "report.update", before=before, after=after)
+        assert (unknown.allowed, unknown.policy) == (False, "access_gate.resolver")
+        assert sink.records.pop()[0].resource is before
+        return {"allowed": decision.allowed, "loop": threading.get_ident()}
+
+    @app.post("/reports/{owner}")
+    async def create(owner: str, request: Request) -> bool:
+        after = Resource("report", "2", {"owner_id": owner})
+        unknown = await denying.check_write(request, "report.create", before=None, after=after)
+        assert not unknown.allowed and sink.records.pop()[0].resource is after
+        return (
+            await authorizer.check_write(request, "report.create", before=None, after=after)
+        ).allowed
+
+    # One event loop for all of them: the number of a thread that has ended is used again.
+    with TestClient(app) as client:
+        answers = [
+            client.patch(f"/reports/{path}", headers=MANAGER, json=["title"]).json()
+            for path in ("7/7", "7/8", "8/7")
+        ]
+        created = [client.post(f"/reports/{owner}", headers=MANAGER).json() for owner in "78"]
+
+    assert [answer["allowed"] for answer in answers] == [True, False, False]
+    assert created == [True, False]
+    assert [
+        (decision.allowed, decision.metadata["resource_state"], request.action_attributes)
+        for request, decision in sink.records
+    ] == [
+        (True, "written", {"changed": ("title",), "previous": {"owner_id": "7"}}),
+        (False, "written", {"changed": ("owner_id", "title"), "previous": {"owner_id": "7"}}),
+        (False, "stored", {"changed": (), "previous": {"owner_id": "8"}}),
+        (True, "written", {}),
+        (False, "written", {}),
+    ]
+    assert dict(sink.records[0][0].context) == {"method": "PATCH", "path": "/reports/7/7"}
+    loops = {answer["loop"] for answer in answers}
+    assert loops.isdisjoint(threads) is in_thread and threads
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
 def test_the_engine_runs_in_the_threadpool_unless_that_is_turned_off(in_thread: bool) -> None:
     policy_threads: list[int] = []
     sink_threads: list[int] = []

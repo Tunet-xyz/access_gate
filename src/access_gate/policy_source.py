@@ -44,6 +44,7 @@ from .integrity import (
 from .proofs import DEFAULT_MAX_REQUESTS, Invariant, ProofReport, ProofResult, prove
 from .trace import DecisionTrace, PolicyStep, StepOutcome
 from .types import AuthorizationRequest, Decision, Resource, Subject, _plain_text
+from .writes import _in_state, _states
 
 logger = logging.getLogger("access_gate.policy_source")
 
@@ -796,9 +797,67 @@ class ManagedPolicySet:
             raise AuthorizationDenied(decision)
         return decision
 
+    def authorize_write(
+        self,
+        subject: Subject,
+        action: str,
+        before: Resource | None,
+        after: Resource,
+        *,
+        changed: Collection[str] = (),
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> Decision:
+        """The serving engine's decision on both states of a write, audited; denied
+        while the policy set is expired. See :meth:`AuthorizationEngine.authorize_write`."""
+
+        asked = AuthorizationRequest(subject, action, None, context or {}, action_attributes or {})
+        return self._decide_write(asked, before, after, changed)
+
+    def enforce_write(
+        self,
+        subject: Subject,
+        action: str,
+        before: Resource | None,
+        after: Resource,
+        *,
+        changed: Collection[str] = (),
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> Decision:
+        decision = self.authorize_write(
+            subject,
+            action,
+            before,
+            after,
+            changed=changed,
+            context=context,
+            action_attributes=action_attributes,
+        )
+        if not decision.allowed:
+            raise AuthorizationDenied(decision)
+        return decision
+
     def record_denial(self, request: AuthorizationRequest, decision: Decision) -> Decision:
         serving, _ = self._current()
         return serving.engine.record_denial(request, decision)
+
+    def _deciding(self) -> tuple[AuthorizationEngine, Decision | None]:
+        serving, failure = self._current()
+        return serving.engine, None if failure is None else _DENIALS[failure]
+
+    def _decide_write(
+        self,
+        asked: AuthorizationRequest,
+        before: Resource | None,
+        after: Resource,
+        changed: Collection[str],
+    ) -> Decision:
+        engine, denial = self._deciding()
+        if denial is None:
+            return engine._decide_write(asked, before, after, changed)
+        state, request = _states(asked, before, after, changed)[0]
+        return engine.record_denial(request, _in_state(denial, state))
 
     def _current(self) -> tuple[_Serving, str | None]:
         """The release to decide with, and why it may not be served, if so."""

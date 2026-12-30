@@ -17,6 +17,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SUBJECT_AUTHENTICATED`, `RESOURCE_ID`, `RESOURCE_KIND` and `ACTION_NAME`
   are the parts that every request has, so that "shared with me" is
   `ResourceAttribute("readers").contains(SUBJECT_ID)`. See `docs/abac.md`.
+- Writes that are decided on what they store. Whoever may change a document
+  could also move it to another tenant, or give it to someone else, if the
+  request may name one: the rules were asked about the document as it was.
+  `engine.authorize_write(subject, action, before, after)` allows a write only if
+  the policies allow the action on the resource as it is stored and on what the
+  write makes of it. `enforce_write()` raises for a denial.
+  - `DjangoAuthorizer.writing(request, action, schema, instance)` is a block
+    around what stores an object. It reads both states from the database, in a
+    transaction and with the row locked, and undoes everything that the block
+    stored unless both are allowed. Without an object it decides each one that
+    the block creates. One of the model that nobody decided is not kept, nor is
+    a new one of a subclass that takes over the row of a stored one.
+  - `write_action("document:update")` in the `access_gate_actions` of a Django
+    REST Framework view does that with its handler. Neither the handler nor the
+    serializer changes.
+  - `check_write()` of the Django, FastAPI and Flask authorizers, and
+    `acheck_write()` for asynchronous Django views, decide the two states that
+    they are given.
+  - Policies can read what a write does. `action.attributes.changed` has the
+    names of what it changes, and `action.attributes.previous` the attributes as
+    they are stored: who may give a document away, which fields someone may
+    change, which steps a status takes.
+  - `write_requests()` returns the two requests, for `engine.explain()` and a
+    `PolicyCase`. `"writes": true` declares such an action in a request schema.
+    The log line, and OCSF and ECS events, have `resource_state` and the names in
+    `changed`.
+
+  See `docs/writes.md`.
 - Request schemas. A policy that reads `legl_hold`, asks for the role
   `editors` where there is only `editor`, or compares a number with `"5"` is
   valid, and does nothing. `RequestSchema` declares what an application puts

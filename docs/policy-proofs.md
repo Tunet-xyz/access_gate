@@ -342,6 +342,11 @@ in use keeps serving. See
   proof runs, so it is about one moment, with the same time for all of them. A
   session that runs out between two policies of one decision is not among the
   requests.
+- **A write as a whole.** [A write](writes.md) is decided on two requests, one
+  for each state of the resource, and a proof is about one request. An invariant
+  about the resource and the subject holds for both. One that compares the
+  resource with what it was before (`action.attributes.previous`) can get a
+  counterexample that no write leads to.
 - **Routes.** That every view asks the engine at all is what
   [route audit](route-audit.md) checks.
 

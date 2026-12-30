@@ -22,6 +22,7 @@ from .types import (
     _as_text,
     _plain_text,
 )
+from .writes import _in_state, _states
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -365,6 +366,74 @@ class AuthorizationEngine:
             )
         )
 
+    def authorize_write(
+        self,
+        subject: Subject,
+        action: str,
+        before: Resource | None,
+        after: Resource,
+        *,
+        changed: Collection[str] = (),
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> Decision:
+        """Decide a write on the resource as it is stored and on what it makes of it.
+
+        ``before`` is the resource as it is stored, ``None`` if the write
+        creates it, and ``after`` is the resource as it will be stored. The
+        write is allowed only if the policies allow the action on both. So
+        whoever may change the documents of one tenant cannot move one to
+        another, whichever fields the request had in it::
+
+            decision = engine.authorize_write(
+                subject, "document:update", before=stored, after=written
+            )
+
+        Two action attributes tell the policies more. ``changed`` has the
+        names of the attributes that differ (and ``id`` if the identifier
+        does), and those that you name in ``changed=`` because the resource
+        does not carry them, such as a title. ``previous`` has the attributes
+        of the resource as it is stored. In the decision on the stored state
+        ``changed`` is empty. For a new resource there is neither, and a rule
+        that reads one cannot be evaluated.
+
+        It is audited as one decision: the denial, or the one on the resource
+        as it will be. ``resource_state`` in the metadata says which of the two
+        states it is about, ``"stored"`` or ``"written"``.
+
+        Decide before the write is final: roll it back unless it is allowed. The
+        adapter for Django does all of that in ``writing()``.
+        """
+
+        asked = AuthorizationRequest(subject, action, None, context or {}, action_attributes or {})
+        return self._decide_write(asked, before, after, changed)
+
+    def enforce_write(
+        self,
+        subject: Subject,
+        action: str,
+        before: Resource | None,
+        after: Resource,
+        *,
+        changed: Collection[str] = (),
+        context: Mapping[str, object] | None = None,
+        action_attributes: Mapping[str, object] | None = None,
+    ) -> Decision:
+        """:meth:`authorize_write`, but a denial raises :class:`AuthorizationDenied`."""
+
+        decision = self.authorize_write(
+            subject,
+            action,
+            before,
+            after,
+            changed=changed,
+            context=context,
+            action_attributes=action_attributes,
+        )
+        if not decision.allowed:
+            raise AuthorizationDenied(decision)
+        return decision
+
     def record_denial(self, request: AuthorizationRequest, decision: Decision) -> Decision:
         """Audit a denial reached without policy evaluation and return it.
 
@@ -388,6 +457,31 @@ class AuthorizationEngine:
         if not decision.allowed:
             raise AuthorizationDenied(decision)
         return decision
+
+    def _deciding(self) -> tuple[AuthorizationEngine, Decision | None]:
+        """The engine that decides a write from beginning to end, and its denial of any."""
+
+        return self, None
+
+    def _decide_write(
+        self,
+        asked: AuthorizationRequest,
+        before: Resource | None,
+        after: Resource,
+        changed: Collection[str],
+    ) -> Decision:
+        """Decide a write, and audit the decision on the state that settled it."""
+
+        for state, request in _states(asked, before, after, changed):
+            decision = self._decide_state(request, state)
+            if not decision.allowed:
+                break
+        return self._record(request, decision)
+
+    def _decide_state(self, request: AuthorizationRequest, state: str) -> Decision:
+        """Decide one state of a write. Auditing it is up to the write."""
+
+        return _in_state(self._evaluate(request, None), state)
 
     def _record(self, request: AuthorizationRequest, decision: Decision) -> Decision:
         if self._audit_sink is None:

@@ -391,6 +391,44 @@ def test_check_returns_the_audited_decision_without_aborting() -> None:
     ]
 
 
+def test_check_write_decides_both_states_of_a_resource() -> None:
+    sink = _Sink()
+    engine = AuthorizationEngine([OwnerPolicy()], audit_sink=sink)
+    authorizer = FlaskAuthorizer(engine, _subject)
+    denying = _authorizer(sink, subject_resolver=_boom, resolver_error_mode=ErrorMode.DENY)
+
+    def report(owner: str) -> Resource:
+        return Resource("report", "1", {"owner_id": owner})
+
+    mine, theirs = report("7"), report("8")
+    with Flask(__name__).test_request_context("/reports", method="PATCH", headers=MANAGER):
+        decisions = [
+            authorizer.check_write("report.update", before=before, after=after, changed=["title"])
+            for before, after in ((mine, mine), (mine, theirs), (theirs, mine))
+        ]
+        decisions += [
+            authorizer.check_write("report.create", before=None, after=after)
+            for after in (mine, theirs)
+        ]
+        for before in (mine, None):
+            unknown = denying.check_write("report.update", before=before, after=theirs)
+            assert (unknown.allowed, unknown.policy) == (False, "access_gate.resolver")
+            assert sink.records.pop()[0].resource is (before or theirs)
+
+    assert [decision for _, decision in sink.records] == decisions
+    assert [
+        (decision.allowed, decision.metadata["resource_state"], audited.action_attributes)
+        for audited, decision in sink.records
+    ] == [
+        (True, "written", {"changed": ("title",), "previous": {"owner_id": "7"}}),
+        (False, "written", {"changed": ("owner_id", "title"), "previous": {"owner_id": "7"}}),
+        (False, "stored", {"changed": (), "previous": {"owner_id": "8"}}),
+        (True, "written", {}),
+        (False, "written", {}),
+    ]
+    assert dict(sink.records[0][0].context) == {"method": "PATCH", "path": "/reports"}
+
+
 def test_check_honours_the_resolver_error_mode() -> None:
     sink = _Sink()
     raising = _authorizer(sink, subject_resolver=_boom)

@@ -88,6 +88,10 @@
             }
           ]
         },
+        "writes": {
+          "description": "true if the action creates or changes the resource and is decided with authorize_write(). Its attributes then include changed, the names of what the write changes, and previous, the attributes of the resource as it is stored.",
+          "type": "boolean"
+        },
         "attributes": {"$ref": "#/$defs/attributes"},
         "open": {"$ref": "#/$defs/open"},
         "description": {"$ref": "#/$defs/description"}

@@ -20,6 +20,7 @@ import time
 import urllib.request
 from collections.abc import Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from itertools import takewhile
@@ -66,11 +67,13 @@ from access_gate import (
     dumps_signed_policy_set,
     routes,
     time_facts,
+    write_requests,
 )
 from access_gate.adapters.chroma import chroma_where
 from access_gate.adapters.elasticsearch import elasticsearch_filter
 from access_gate.adapters.mongodb import mongodb_filter, mongodb_vector_filter
 from access_gate.adapters.qdrant import qdrant_filter
+from access_gate.proofs import Invariant, prove
 from access_gate.testing import PolicyCase
 
 README = "README.md"
@@ -626,6 +629,7 @@ def stored(request: pytest.FixtureRequest) -> Iterator[Any]:
             app_label = "filtering_tests"
 
     class Document(models.Model):
+        title = models.CharField(max_length=20, default="", blank=True)
         owner = models.ForeignKey(User, null=True, on_delete=models.CASCADE)
         tenant_id = models.CharField(max_length=20, null=True)
         status = models.CharField(max_length=20)
@@ -776,17 +780,36 @@ def test_the_guide_to_filters_in_django(stored: Any) -> None:
     from django import forms
     from django.core.exceptions import PermissionDenied
 
-    document, submitted = documents[6], SimpleNamespace(POST={"owner": ada.pk})
-    fields = forms.modelform_factory(stored.Document, fields=["owner"])
-    may_edit = page.may_read
-    view = run(form, may_edit=may_edit, Document=stored.Document, DocumentForm=fields)
+    from access_gate.adapters.django import DjangoAuthorizer
+
+    fields = forms.modelform_factory(stored.Document, fields=["owner", "title"])
+    view = run(
+        form,
+        authorizer=DjangoAuthorizer(engine, lambda request: subject),
+        DOCUMENTS=page.DOCUMENTS,
+        Document=stored.Document,
+        DocumentForm=fields,
+    )
+
+    def submit(document: Any, **submitted: object) -> None:
+        request = SimpleNamespace(POST=submitted, method="POST", path="/")
+        view.edit_document(request, document.pk)
+        document.refresh_from_db()
+
+    document = documents[6]
     with pytest.raises(PermissionDenied):
-        view.edit_document(submitted, document.pk)
+        submit(document, owner=ada.pk)
     # The mistake that the guide warns of: whoever submits themselves may.
-    assert not may_edit(None, document)
-    assert fields(submitted.POST, instance=document).is_valid() and may_edit(None, document)
-    view.edit_document(SimpleNamespace(POST={"owner": bob.pk}), documents[0].pk)
-    assert stored.Document.objects.get(pk=documents[0].pk).owner == bob
+    assert not page.may_read(None, document)
+    assert fields({"owner": ada.pk}, instance=document).is_valid()
+    assert page.may_read(None, document)
+    submit(documents[0], owner=ada.pk, title="new")
+    assert documents[0].title == "new"
+    # Hers and a draft, so nobody else's rule lets her give it to him.
+    with pytest.raises(PermissionDenied):
+        submit(documents[0], owner=bob.pk, title="given away")
+    documents[0].refresh_from_db()
+    assert (documents[0].owner, documents[0].title) == (ada, "new")
 
     # The schema that the guide writes by hand is the one it takes from the model.
     by_hand = run(schema).DOCUMENTS
@@ -1528,6 +1551,371 @@ def test_the_guide_to_frameworks_with_django() -> None:
     assert ask(for_pages, status="unverified")["Location"] == "/login/?next=/payouts/1/"
     with pytest.raises(PermissionDenied):
         ask(for_pages, member=False)
+
+
+# -- writes ------------------------------------------------------------------
+
+WRITES = "docs/writes.md"
+A_MEMBERS = [
+    TenantBoundaryPolicy(),
+    AuthenticatedPolicy(actions={"document:read", "document:create", "document:update"}),
+]
+
+
+def test_the_guide_to_writes_on_both_states() -> None:
+    engine = AuthorizationEngine(A_MEMBERS)
+    title, _, *rows = table_under(WRITES, "`USING` and `WITH CHECK`")
+    assert title[0] == "Someone of the tenant `acme`" and len(rows) == 5
+
+    for what, stored_cell, written_cell, end in rows:
+        # The tenants that it names, in their order, are those before the write and after it.
+        named = re.findall(r"`(\w+)`", what)
+        before, after = (
+            Resource("document", "1", {"tenant_id": tenant}) for tenant in (named[0], named[-1])
+        )
+        if what.startswith("creates"):
+            before = None
+        decision = engine.authorize_write(ADA, "document:update", before, after)
+        found = [
+            engine.decide(request).allowed
+            for request in write_requests(ADA, "document:update", before, after)
+        ]
+        said = ["denied", "allowed"]
+        expected = [said[allowed] for allowed in found]
+        if before is None:
+            expected = ["there is none", *expected]
+        elif not found[0]:
+            expected = [expected[0], "not asked"]
+        assert [stored_cell, written_cell] == expected, what
+        refused = {"stored": "is not made", "written": "is undone"}
+        state = str(decision.metadata["resource_state"])
+        assert end == ("stays" if decision.allowed else refused[state]), what
+
+
+def a_form(stored: Any) -> Any:
+    from django import forms
+
+    fields = ["title", "status", "tenant_id", "owner"]
+    return forms.modelform_factory(stored.Document, fields=fields)
+
+
+def test_the_guide_to_writes_in_django(stored: Any) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.http import Http404
+    from django.test import RequestFactory
+
+    in_views, renaming, *_ = read(WRITES)
+    sink, ada = MemorySink(), stored.User.objects.create(username="ada w.")
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    page = run(
+        in_views,
+        engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
+        Document=stored.Document,
+        DocumentForm=a_form(stored),
+    )
+    documents = stored.Document.objects
+    ours, theirs = (
+        documents.create(title="one", tenant_id=tenant, owner=ada, status="draft")
+        for tenant in ("acme", "globex")
+    )
+
+    def submit(view: Any, tenant: str = "acme", **arguments: object) -> Any:
+        submitted = {"title": "two", "status": "draft", "tenant_id": tenant, "owner": ada.pk}
+        request = RequestFactory().post("/", submitted)
+        request.user = ada
+        return view.as_view()(request, **arguments)
+
+    def kept(document: Any) -> tuple[str, str]:
+        return documents.values_list("title", "tenant_id").get(pk=document.pk)
+
+    assert submit(page.DocumentUpdate, pk=ours.pk)["Location"] == "/documents/"
+    assert kept(ours) == ("two", "acme")
+    with pytest.raises(PermissionDenied):
+        submit(page.DocumentUpdate, "globex", pk=ours.pk)
+    with pytest.raises(Http404):
+        submit(page.DocumentUpdate, pk=theirs.pk)
+    assert (kept(ours), kept(theirs)) == (("two", "acme"), ("one", "globex"))
+    there_are = documents.count()
+    with pytest.raises(PermissionDenied):
+        submit(page.DocumentCreate, "globex")
+    assert documents.count() == there_are
+    assert submit(page.DocumentCreate).status_code == 302
+    assert documents.count() == there_are + 1
+    assert [(asked.action, decision.allowed) for asked, decision in sink.records] == [
+        ("document:update", True),
+        ("document:update", False),
+        ("document:create", False),
+        ("document:create", True),
+    ]
+
+    # What the user can do something about reaches them.
+    second_factor = SessionAssurancePolicy(required_authentication_methods={"otp"})
+    page = run(
+        in_views,
+        renaming,
+        engine=AuthorizationEngine([*A_MEMBERS, second_factor]),
+        Document=stored.Document,
+        DocumentForm=a_form(stored),
+    )
+
+    def rename(**session: Any) -> Any:
+        sent = json.dumps({"title": "three"})
+        request = RequestFactory().post("/", sent, content_type="application/json")
+        request.user = ada
+        request.session_assurance = Evidence(subject_identifier=str(ada.pk), **session)
+        return page.rename_document(request, ours.pk)
+
+    answer = rename(authentication={})
+    told = challenge_of(json.loads(answer.content))
+    assert (answer.status_code, told["action"], told["methods"]) == (403, *STEP_UP)
+    assert kept(ours) == ("two", "acme")
+    assert json.loads(rename().content) == {"title": "three"}
+    assert kept(ours) == ("three", "acme")
+
+
+def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
+    pytest.importorskip("rest_framework")
+    from rest_framework.serializers import ModelSerializer
+    from rest_framework.test import APIRequestFactory, force_authenticate
+
+    class DocumentSerializer(ModelSerializer):  # type: ignore[misc]
+        class Meta:
+            model = stored.Document
+            fields = ["id", "title", "status", "tenant_id", "owner"]
+
+    in_views, _, in_a_view_set, *_ = read(WRITES)
+    sink, ada = MemorySink(), stored.User.objects.create(username="ada v.")
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    page = run(
+        in_views,
+        in_a_view_set,
+        engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
+        Document=stored.Document,
+        DocumentForm=None,
+        DocumentSerializer=DocumentSerializer,
+    )
+    documents = stored.Document.objects
+    ours, theirs = (
+        documents.create(title="one", tenant_id=tenant, owner=ada, status="draft")
+        for tenant in ("acme", "globex")
+    )
+    there_are = documents.count()
+
+    def ask(
+        method: str, document: Any = None, view: Any = page.DocumentViewSet, **sent: object
+    ) -> int:
+        request = getattr(APIRequestFactory(), method)("/", sent, format="json")
+        force_authenticate(request, ada)
+        served = view.as_view(
+            {"post": "create"} if document is None else {"patch": "partial_update"}
+        )
+        answer = served(request, **({} if document is None else {"pk": document.pk}))
+        return int(answer.status_code)
+
+    new = {"title": "new", "status": "draft", "owner": ada.pk}
+    assert ask("patch", ours, title="two") == 200
+    assert ask("patch", ours, title="three", tenant_id="globex") == 403
+    assert ask("patch", theirs, tenant_id="acme") == 404
+    assert ask("post", **new, tenant_id="globex") == 403
+    recorded = len(sink.records)
+    # Without what a document needs there is nothing to decide.
+    assert ask("post", title="new") == 400 and len(sink.records) == recorded
+    assert documents.count() == there_are
+    assert ask("post", **new, tenant_id="acme") == 201
+    assert documents.count() == there_are + 1
+    ours.refresh_from_db()
+    assert (ours.title, ours.tenant_id) == ("two", "acme")
+
+    # With the policy for owners, a document of nobody is not stored.
+    class ForOwners(page.DocumentViewSet):  # type: ignore[misc,name-defined]
+        access_gate_authorizer = page.DjangoAuthorizer(AuthorizationEngine([OwnerPolicy()]))
+
+    class OfOnesOwn(ForOwners):
+        def perform_create(self, serializer: Any) -> None:
+            serializer.save(owner=self.request.user)
+
+    del new["owner"]
+    for view, status in ((ForOwners, 403), (OfOnesOwn, 201)):
+        assert ask("post", view=view, **new, tenant_id="acme") == status
+
+
+def test_the_guide_to_writes_with_sqlalchemy() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    pytest.importorskip("flask")
+    from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Document(Base):
+        __tablename__ = "document"
+        id = mapped_column(sa.Integer, primary_key=True)
+        title = mapped_column(sa.String(20))
+        owner_id = mapped_column(sa.Integer)
+        tenant_id = mapped_column(sa.String(20))
+        status = mapped_column(sa.String(20))
+
+    database = sa.create_engine("sqlite://")
+    Base.metadata.create_all(database)
+    _, _, _, in_flask, *_ = read(WRITES)
+    sink = MemorySink()
+    with Session(database) as session:
+        for tenant in ("acme", "globex"):
+            session.add(Document(title="one", owner_id=7, tenant_id=tenant, status="draft"))
+        session.commit()
+        page = run(
+            in_flask,
+            engine=AuthorizationEngine(A_MEMBERS, audit_sink=sink),
+            Document=Document,
+            database=session,
+            current_subject=lambda: person("7", tenant_id="acme"),
+        )
+        client = page.app.test_client()
+
+        def kept(number: int) -> Any:
+            row = session.execute(
+                sa.text(f"select title, tenant_id from document where id = {number}")  # noqa: S608
+            ).one()
+            session.rollback()
+            return tuple(row)
+
+        answer = client.patch("/documents/1", json={"title": "two", "id": 9})
+        assert answer.json == {"id": 1, "title": "two"}
+        assert client.patch("/documents/1", json={"tenant_id": "globex"}).status_code == 403
+        assert client.patch("/documents/2", json={"tenant_id": "acme"}).status_code == 403
+        assert client.patch("/documents/9", json={"title": "two"}).status_code == 404
+        assert (kept(1), kept(2)) == (("two", "acme"), ("one", "globex"))
+
+        # Someone else has moved it since the session loaded it.
+        known = session.get(Document, 1)
+        session.execute(sa.text("update document set tenant_id = 'globex' where id = 1"))
+        assert known is not None and known.tenant_id == "acme"
+        assert client.patch("/documents/1", json={"tenant_id": "acme"}).status_code == 403
+    assert [
+        (decision.metadata["resource_state"], asked.action_attributes["changed"])
+        for asked, decision in sink.records
+    ] == [
+        ("written", ("title",)),
+        ("written", ("tenant_id",)),
+        ("stored", ()),
+        ("stored", ()),
+    ]
+    database.dispose()
+
+
+def test_the_guide_to_writes_on_ones_own_account(
+    stored: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from django import forms
+    from django.contrib.auth.models import AnonymousUser
+    from django.core.exceptions import PermissionDenied
+    from django.test import RequestFactory, override_settings
+    from django.utils.functional import SimpleLazyObject
+
+    in_views, _, _, _, rules, own_account, *_ = read(WRITES)
+    ada, bob = (stored.User.objects.create(username=f"{name} a.") for name in ("ada", "bob"))
+    staff = stored.Group.objects.create(name="staff of the guide")
+    fields = ["first_name", "is_superuser", "groups"]
+    page = run(
+        in_views,
+        rules,
+        own_account,
+        engine=AuthorizationEngine([]),
+        Document=stored.Document,
+        DocumentForm=None,
+        AccountForm=forms.modelform_factory(stored.User, fields=fields),
+    )
+
+    def submit(user: Any, **sent: object) -> Any:
+        request = RequestFactory().post("/", {"first_name": "Ada", **sent})
+        # As the middleware of Django does it.
+        request.user = SimpleLazyObject(lambda: user)
+        with override_settings(ROOT_URLCONF=()):
+            return page.update_account(request)
+
+    assert submit(ada)["Location"] == "/account/"
+    for sent in ({"is_superuser": "on"}, {"groups": [staff.pk]}):
+        caplog.clear()
+        with pytest.raises(PermissionDenied), caplog.at_level("INFO", "access_gate.audit"):
+            submit(ada, **sent)
+        [line] = caplog.messages
+        assert json.loads(line.removeprefix("AUTHZ "))["changed"] == list(sent)
+    ada = stored.User.objects.get(pk=ada.pk)
+    assert (ada.first_name, ada.is_superuser, ada.groups.count()) == ("Ada", False, 0)
+    assert submit(AnonymousUser()).status_code == 302
+    # Nobody changes the account of someone else.
+    request = RequestFactory().post("/")
+    request.user = ada
+    with (
+        pytest.raises(PermissionDenied),
+        page.authorizer.writing(request, "account:update", page.ACCOUNTS, bob),
+    ):
+        pytest.fail("the block ran")
+
+
+def test_the_guide_to_writes_on_what_policies_can_ask() -> None:
+    _, _, _, _, rules, _, buttons, tests, proof = read(WRITES)
+    page = run(rules)
+    policies = [
+        TenantBoundaryPolicy(),
+        page.steps,
+        page.owners,
+        OwnerPolicy(actions={"document:read", "document:delete"}),
+    ]
+    engine = AuthorizationEngine(policies)
+    ada, mine = person("7", tenant_id="acme"), {"owner_id": "7", "tenant_id": "acme"}
+
+    def write(changed: tuple[str, ...] = (), *, by: Any = engine, was: str = "draft", **now: str):
+        before = Resource("document", "1", {**mine, "status": was})
+        after = Resource("document", "1", {**mine, "status": was, **now})
+        return by.authorize_write(ada, "document:update", before, after, changed=changed)
+
+    assert write(("title",)).allowed and not write(("title", "number")).allowed
+    # She may give it away, and not take it: then it was not hers before.
+    assert write(owner_id="8").allowed
+    theirs = Resource("document", "1", {**mine, "owner_id": "8", "status": "draft"})
+    taken = Resource("document", "1", {**mine, "status": "draft"})
+    assert not engine.authorize_write(ada, "document:update", theirs, taken).allowed
+    # With the policy for owners, nobody may.
+    kept = AuthorizationEngine([OwnerPolicy()])
+    assert write(by=kept).allowed and not write(by=kept, owner_id="8").allowed
+
+    steps = {("draft", "review"), ("review", "draft"), ("review", "published")}
+    for was in ("draft", "review", "published"):
+        for status in ("draft", "review", "published"):
+            decision = write(was=was, status=status)
+            assert decision.allowed is (was == status or (was, status) in steps), (was, status)
+            assert decision.allowed or decision.policy == "status-steps"
+
+    # What has neither attribute: a create, a read, a list.
+    before = Resource("document", "1", {**mine, "status": "draft"})
+    assert not engine.authorize_write(ada, "document:update", None, before).allowed
+    everywhere = AttributePolicy(page.owners.condition, name="owners")
+    assert not AuthorizationEngine([everywhere]).authorize(ada, "document:read", before).allowed
+    text = {name: ResourceField(name, FieldType.STRING) for name in before.attributes}
+    documents = ResourceSchema("document", text)
+    assert engine.resource_filter(ada, "document:update", documents).is_never
+    assert not engine.resource_filter(ada, "document:read", documents).is_never
+
+    for subject, shown in ((ada, {"document:update", "document:delete"}), (ADA, set())):
+        page = run(buttons, engine=engine, subject=subject, resource=before)
+        assert page.buttons == shown
+
+    page = run(tests, engine=engine)
+    page.test_a_document_stays_in_its_tenant()
+    page.test_a_draft_is_not_published_without_a_review()
+    [proved] = run(proof, engine=engine).report.results
+    assert proved.proved and not proved.vacuous
+    moved = ResourceAttribute("tenant_id").not_equals(
+        AttributeRef(AttributeSource.ACTION, "attributes.previous.tenant_id")
+    )
+    [refuted] = prove(engine, [Invariant("moved", expect="deny", when=moved)]).results
+    assert refuted.counterexample is not None
+    asked = refuted.counterexample
+    assert asked.resource is not None
+    was = replace(asked.resource, attributes=asked.action_attributes["previous"])
+    whole = engine.authorize_write(asked.subject, asked.action, was, asked.resource)
+    assert not whole.allowed and whole.metadata["resource_state"] == "stored"
 
 
 def test_the_guide_to_route_audits(monkeypatch: pytest.MonkeyPatch) -> None:

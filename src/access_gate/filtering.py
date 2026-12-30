@@ -78,6 +78,7 @@ from .types import (
     _as_text,
     _plain_text,
 )
+from .writes import _CHANGED, _PREVIOUS
 
 __all__ = [
     "ALWAYS",
@@ -1139,6 +1140,8 @@ def _missing() -> _Known:
 
 # Stands for the text that a resource holds where a policy asks for that text.
 _WANTED: Final = object()
+# For a test that is about no column.
+_NO_COLUMN: Final = ResourceField("none", FieldType.BOOLEAN)
 
 
 def _either_way(attribute: str | None, column: ResourceField) -> Predicate:
@@ -1158,6 +1161,32 @@ class _Hopeful(_Evaluator):
             return _INDETERMINATE
         test = _either_way(stored.attribute, stored.column)
         return _Tri(test, _negate(test), ALWAYS)
+
+
+class _BeforeAWrite(_Evaluator):
+    """What the conditions come to for a write of which nothing is known yet: not what
+    it will change, nor whether there is anything that it changes."""
+
+    def _comparison(self, comparison: Comparison) -> _Tri:
+        if any(map(self._is_open, (comparison.left, comparison.right))):
+            # Any of the three outcomes: tests that have nothing to do with each other.
+            return _Tri(*(_either_way(None, _NO_COLUMN) for _ in range(3)))
+        return super()._comparison(comparison)
+
+    def _is_open(self, operand: Operand | None) -> bool:
+        if type(operand) is not AttributeRef or operand.source is not AttributeSource.ACTION:
+            return False
+        first, *further = operand.path.split(".")
+        return first == "attributes" and (not further or further[0] in {_CHANGED, _PREVIOUS})
+
+
+class _BeforeAnyWrite(_BeforeAWrite):
+    """The same if nothing is known of the resource, either."""
+
+    def _is_open(self, operand: Operand | None) -> bool:
+        return super()._is_open(operand) or (
+            type(operand) is AttributeRef and operand.source is AttributeSource.RESOURCE
+        )
 
 
 # -- policies -----------------------------------------------------------------
@@ -1183,6 +1212,8 @@ _ABSTAINS: Final = _PolicyPart(NEVER, ALWAYS, final=True)
 _ALLOWS: Final = _PolicyPart(ALWAYS, ALWAYS, final=True)
 # It failed, and ErrorMode.IGNORE makes that an abstention that is reported.
 _IGNORED: Final = _PolicyPart(NEVER, ALWAYS, final=True)
+# Nothing can be said of it without a resource.
+_UNKNOWN: Final = _PolicyPart(_either_way(None, _NO_COLUMN), _either_way(None, _NO_COLUMN), True)
 _RESOURCE_INDEPENDENT: Final = (RolePolicy, AuthenticatedPolicy, SessionAssurancePolicy)
 
 
@@ -1191,12 +1222,11 @@ def _attribute_policy(
     schema: ResourceSchema,
     probe: AuthorizationRequest,
     max_in: int,
-    hopeful: bool,
+    evaluator: type[_Evaluator],
 ) -> _PolicyPart:
     if policy.actions is not None and probe.action not in policy.actions:
         return _ABSTAINS
-    evaluator = (_Hopeful if hopeful else _Evaluator)(schema, probe, policy.operators, max_in)
-    outcome = evaluator.condition(policy.condition)
+    outcome = evaluator(schema, probe, policy.operators, max_in).condition(policy.condition)
     no_match_denies = policy.on_no_match is MissEffect.DENY
     indeterminate_denies = policy.on_indeterminate is MissEffect.DENY
     # Each resource has one of three outcomes; what is left are those that do
@@ -1260,6 +1290,10 @@ def _tenant_policy(
     return _PolicyPart(NEVER, same)
 
 
+# What an action that writes has only when it is decided.
+_KNOWN_LATER: Final = frozenset(f"action.attributes.{name}" for name in (_CHANGED, _PREVIOUS))
+
+
 def _conforming(
     attribute: str, column: ResourceField, declared: _Declared, max_in: int
 ) -> Predicate:
@@ -1288,10 +1322,17 @@ def _conforming(
 
 
 def _request_schema_policy(
-    policy: RequestSchemaPolicy, schema: ResourceSchema, probe: AuthorizationRequest, max_in: int
+    policy: RequestSchemaPolicy,
+    schema: ResourceSchema,
+    probe: AuthorizationRequest,
+    max_in: int,
+    before_a_write: bool,
 ) -> _PolicyPart:
     """Where the request conforms to the request schema."""
 
+    if before_a_write and not policy.enforce:
+        # It only logs, and does so when the write is decided.
+        return _ABSTAINS
     kinds = policy.schema._kinds
     described = _NOT_DESCRIBED if kinds is None else kinds.get(schema.kind, _NOT_DESCRIBED)
     unknown = described.declared.keys() - schema.attributes.keys() - schema.absent
@@ -1322,6 +1363,9 @@ def _request_schema_policy(
         for name, declared in described.declared.items():
             if name in schema.absent and not declared.optional:
                 check.missing(f"resource.attributes.{name}")
+        if before_a_write:
+            # What is not known yet is not missing.
+            return [each for each in check.found if each.path not in _KNOWN_LATER]
         return check.found
 
     found = violations(False)
@@ -1537,7 +1581,15 @@ def enforce_filter(
     )
     decision = None
     if rows.is_never:
-        decision = _refusal(engine, probe, schema, parts, max_in_values)
+        hopeful = (
+            (policy, part)
+            if part.final
+            else (policy, _policy(policy, schema, probe, max_in_values, _Hopeful))
+            for policy, part in parts
+        )
+        decision = _refusal(engine, probe, schema, hopeful)
+        if decision is None and not subject.authenticated:
+            decision = engine._strategy.combine(probe, ())
     if decision is None:
         extent = "all" if rows.is_always else "none" if rows.is_never else "some"
         decision = Decision.allow(
@@ -1683,16 +1735,17 @@ def _policy(
     schema: ResourceSchema,
     probe: AuthorizationRequest,
     max_in_values: int,
-    hopeful: bool = False,
+    evaluator: type[_Evaluator] = _Evaluator,
 ) -> _PolicyPart:
-    kind = type(policy)
+    kind, hopeful = type(policy), issubclass(evaluator, _Hopeful)
     if kind is AttributePolicy:
         return _attribute_policy(
-            cast(AttributePolicy, policy), schema, probe, max_in_values, hopeful
+            cast(AttributePolicy, policy), schema, probe, max_in_values, evaluator
         )
     if kind is RequestSchemaPolicy:
+        before_a_write = issubclass(evaluator, _BeforeAWrite)
         return _request_schema_policy(
-            cast(RequestSchemaPolicy, policy), schema, probe, max_in_values
+            cast(RequestSchemaPolicy, policy), schema, probe, max_in_values, before_a_write
         )
     if kind is OwnerPolicy:
         owner = cast(OwnerPolicy, policy)
@@ -1713,19 +1766,16 @@ def _refusal(
     probe: AuthorizationRequest,
     schema: ResourceSchema,
     parts: Iterable[tuple[Policy, _PolicyPart]],
-    max_in_values: int,
 ) -> Decision | None:
-    """Why a subject may see nothing, or ``None`` if that is for what the resources hold.
+    """Why a subject may do nothing, or ``None`` if that is for what the resources hold.
 
-    Each policy is asked again, as if a resource could hold whatever that
-    policy wants of one. If it denies even that, it has something against the
-    subject; and if no policy allows that, none allows the action.
+    ``parts`` says of each policy what it can come to. If it denies whatever a
+    resource holds, it has something against the subject; and if no policy
+    allows any, none allows the action.
     """
 
     allowed = False
     for policy, part in parts:
-        if not part.final:
-            part = _policy(policy, schema, probe, max_in_values, hopeful=True)
         if part.permits == NEVER:
             # Asked about a resource that lacks nothing, a policy tells what
             # the subject lacks.
@@ -1734,6 +1784,44 @@ def _refusal(
                 denial = policy.evaluate(replace(probe, resource=_sample_resource(schema)))
             return denial
         allowed = allowed or part.allows != NEVER
-    if allowed and probe.subject.authenticated:
+    return None if allowed else engine._strategy.combine(probe, ())
+
+
+def _refused_anyway(
+    engine: AuthorizationEngine,
+    asked: AuthorizationRequest,
+    schema: ResourceSchema,
+    *,
+    is_described: bool = True,
+) -> tuple[AuthorizationRequest, Decision] | None:
+    """The denial that a write gets whatever it stores, and the request that is about.
+
+    ``None`` if it may be allowed. That is a first answer, before anything has
+    happened: what the write stores is still to be decided. ``is_described``
+    says whether ``schema`` is what the resources come from. An application
+    that makes them itself can have others.
+    """
+
+    if type(engine._strategy) is not DenyOverrides:
         return None
-    return engine._strategy.combine(probe, ())
+    probe = replace(asked, resource=Resource(schema.kind))
+    known = schema if is_described else ResourceSchema(schema.kind, {})
+    evaluator = _BeforeAWrite if is_described else _BeforeAnyWrite
+    parts: list[tuple[Policy, _PolicyPart]] = []
+    for policy in engine._policies_for_action(asked.action):
+        try:
+            if type(policy) in _RESOURCE_INDEPENDENT:
+                part = _constant_policy(engine, policy, probe)
+            elif type(policy) is RequestSchemaPolicy and not is_described:
+                part = _UNKNOWN
+            else:
+                part = _policy(policy, known, probe, MAX_IN_VALUES, evaluator)
+        except FilterNotSupported:
+            # Such as one that reads an attribute that the schema does not know.
+            part = _UNKNOWN
+        parts.append((policy, part))
+    decision = _refusal(engine, probe, known, parts)
+    if decision is None or decision.allowed:
+        return None
+    ignored = [_as_text(policy.name) for policy, part in parts if part is _IGNORED]
+    return probe, engine._annotate(decision, ignored_policy_errors=ignored)

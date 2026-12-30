@@ -5,34 +5,40 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from functools import partial
-from typing import Any, ClassVar, Final
+from functools import partial, wraps
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from django.http import Http404
 from rest_framework.exceptions import (  # type: ignore[import-untyped]
+    APIException,
     NotFound,
     PermissionDenied,
 )
 from rest_framework.permissions import BasePermission  # type: ignore[import-untyped]
 from rest_framework.response import Response  # type: ignore[import-untyped]
 
+from ..exceptions import AuthorizationDenied
 from ..filtering import ResourceFilter, ResourceSchema, _check_options, _Listing
 from ..types import Decision, Resource
 from .django import DjangoAuthorizer
 from .django_orm import ModelSchema, model_resource
 from .django_orm import filter_queryset as _narrowed
 
+if TYPE_CHECKING:
+    from ._django_writes import Write
+
 logger = logging.getLogger("access_gate.adapters.drf")
 
 # What AccessGatePermission has said of the DRF request, on the request: _DENIED;
-# the key and the action while an object action waits for its object decision, or a
-# filtered action for its queryset; None once all of it is allowed. Without the
-# attribute the permission was not asked.
+# the key and the action while an object action waits for its object decision, a
+# filtered action for its queryset, or a write action for what is stored; None once
+# all of it is allowed. Without the attribute the permission was not asked.
 _STATE_ATTRIBUTE = "_access_gate_state"
 _DENIED: Final = object()
 _NOT_ASKED: Final = object()
-# The filter of a filtered action, on the same request.
+# The filter of a filtered action and the write of a write action, on the same request.
 _ROWS_ATTRIBUTE = "_access_gate_rows"
+_WRITE_ATTRIBUTE = "_access_gate_write"
 _NO_FILTER = (
     "%s has a filtered action for which AccessGatePermission did not run, so there is no "
     "filter; the request is denied."
@@ -95,6 +101,37 @@ def filtered_action(
     return FilteredAction(action, resource_independent, max_in_values)
 
 
+@dataclass(frozen=True, slots=True)
+class WriteAction:
+    """An action that stores objects, and is decided on what it makes of them, too."""
+
+    note: ClassVar[str] = "decided on what it stores, too"
+
+    action: str
+    using: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, str) or not self.action:
+            raise TypeError("write_action requires a non-empty action string.")
+
+
+def write_action(action: str, *, using: str | None = None) -> WriteAction:
+    """Mark an action in ``access_gate_actions`` as one that creates or changes objects.
+
+    It is decided as ``DjangoAuthorizer.writing()`` does it, with the handler of
+    the view as the block: in a transaction, on the object that
+    ``get_object()`` finds as it is stored, and once the handler is done on
+    what is stored then, or on each object that it has created. A denial undoes
+    everything that the handler has stored. Nothing in the handler or in the
+    serializer changes for that.
+
+    ``access_gate_schema`` of the view says what the resource of an object is.
+    ``using`` names the database of the transaction if the routers do not.
+    """
+
+    return WriteAction(action, using)
+
+
 def _view_name(view: object) -> str:
     return type(view).__name__
 
@@ -122,7 +159,7 @@ class _Requirement:
 
     authorizer: DjangoAuthorizer
     key: str
-    entry: str | ObjectAction | FilteredAction
+    entry: str | ObjectAction | FilteredAction | WriteAction
     # Makes the resource of an object, if the view says how.
     resolver: Callable[[Any], object] | None
     # The action without which an object is hidden from the caller.
@@ -151,11 +188,35 @@ class _Requirement:
             action_attributes=resolved.action_attributes,
         )
 
+    def write(self, request: Any, view: Any, entry: WriteAction) -> Write | None:
+        """The write that the view is to make, or ``None`` for one that is denied already."""
+
+        from ._django_writes import Denied, Write
+
+        try:
+            write = Write(
+                self.authorizer,
+                request,
+                entry.action,
+                view.access_gate_schema,
+                resource_of=_own_resolver(view),
+                using=entry.using,
+            )
+            write.refuse_early()
+        except Denied:
+            return None
+        return write
+
+
+def _own_resolver(view: Any) -> Callable[[Any], object] | None:
+    own = getattr(view, "get_access_gate_resource", None)
+    return own if callable(own) else None
+
 
 def _resource_resolver(view: Any) -> Callable[[Any], object] | None:
-    own = getattr(view, "get_access_gate_resource", None)
-    if callable(own):
-        return own  # type: ignore[no-any-return]
+    own = _own_resolver(view)
+    if own is not None:
+        return own
     schema = getattr(view, "access_gate_schema", None)
     if isinstance(schema, ModelSchema):
         return partial(model_resource, schema=schema)
@@ -191,10 +252,14 @@ def _requirement(request: Any, view: Any) -> _Requirement | None:
         # Default deny: an action or method without an entry is not allowed.
         return None
     entry: Any = actions[key]
-    if not (isinstance(entry, str) and entry or isinstance(entry, ObjectAction | FilteredAction)):
+    if not (
+        isinstance(entry, str)
+        and entry
+        or isinstance(entry, ObjectAction | FilteredAction | WriteAction)
+    ):
         logger.error(
-            "%s.access_gate_actions[%r] is not an action string, object_action() or "
-            "filtered_action(); the request is denied.",
+            "%s.access_gate_actions[%r] is not an action string, object_action(), "
+            "filtered_action() or write_action(); the request is denied.",
             _view_name(view),
             key,
         )
@@ -207,6 +272,8 @@ def _requirement(request: Any, view: Any) -> _Requirement | None:
         if isinstance(entry, ObjectAction)
         else "a filtered action"
         if isinstance(entry, FilteredAction)
+        else "a write action"
+        if isinstance(entry, WriteAction)
         else "access_gate_hidden_without"
     )
     if not isinstance(view, AccessGateViewMixin):
@@ -218,12 +285,17 @@ def _requirement(request: Any, view: Any) -> _Requirement | None:
             what,
         )
         return None
-    if isinstance(entry, FilteredAction):
-        if not isinstance(getattr(view, "access_gate_schema", None), ResourceSchema):
+    if isinstance(entry, FilteredAction | WriteAction):
+        schema = getattr(view, "access_gate_schema", None)
+        if not isinstance(schema, ResourceSchema) or (
+            isinstance(entry, WriteAction)
+            and (not isinstance(schema, ModelSchema) or schema.model is None)
+        ):
             logger.error(
-                "%s has a filtered action but no access_gate_schema, as model_schema() "
-                "returns one; the request is denied.",
+                "%s has %s but no access_gate_schema, as model_schema() returns one; the "
+                "request is denied.",
                 _view_name(view),
+                what,
             )
             return None
     elif resolver is None:
@@ -273,6 +345,13 @@ def _undecided(request: Any, view: Any) -> bool:
             "%s handled %r without the filter for %r, so the response was replaced "
             "with 403. Answer with what filter_queryset() returns."
         )
+    elif isinstance(_entry(request, view), WriteAction):
+        problem = (
+            "%s handled %r without storing an object that %r could be decided on, so it is "
+            "undone and the response was replaced with 403. Name an object that exists by "
+            "get_object() or check_object_permissions(). What bulk_create() stores and what "
+            "get_or_create() finds is not seen."
+        )
     else:
         problem = (
             "%s handled %r without the object decision for %r, so the response was "
@@ -315,18 +394,23 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
           does;
         - ``filtered_action("...")`` for a list, which is decided once and
           leaves the view the rows for which the policies allow the action, in
-          ``filter_queryset()``. DRF's ``list()`` calls that.
+          ``filter_queryset()``. DRF's ``list()`` calls that;
+        - ``write_action("...")`` for whatever creates or changes an object,
+          which is decided on the object as it is stored and on what the view
+          makes of it: a client who sends another owner or another tenant is
+          refused, and what the view has stored is undone. Whoever may do it
+          to no object at all is refused before the view runs.
 
     ``access_gate_schema``
         What the resource of a row is, as
         :func:`~access_gate.adapters.django_orm.model_schema` describes it.
-        Filtered actions need it, and object actions take the resource of an
-        object from it.
+        Filtered actions and write actions need it, and object actions take
+        the resource of an object from it.
 
     ``get_access_gate_resource(obj)``
         Returns the :class:`~access_gate.Resource` for an object, in place of
-        that schema. An object action without either is denied before the view
-        runs.
+        what that schema says. An object action without either is denied before
+        the view runs.
 
     ``access_gate_hidden_without``
         An action, usually the one for reading: an object for which the caller
@@ -342,7 +426,8 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
 
     An object action lets the request reach the view before anything is
     decided, and DRF decides it only if the view asks; a filtered action
-    leaves it to the view to call ``filter_queryset()``. A view with either
+    leaves it to the view to call ``filter_queryset()``, and a write action is
+    decided when the view is done. A view with any of them
     must therefore use :class:`AccessGateViewMixin`, which turns a response
     produced without them into a 403; without the mixin the request is denied
     before the view runs. One allowed object decision settles the request, so
@@ -373,6 +458,11 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
                 return False
             setattr(request, _STATE_ATTRIBUTE, None)
             return True
+        if isinstance(entry, WriteAction):
+            write = asked.write(request, view, entry)
+            if write is None:
+                return False
+            setattr(request, _WRITE_ATTRIBUTE, write)
         if isinstance(entry, FilteredAction):
             rows = asked.authorizer._enforced(
                 request,
@@ -402,7 +492,11 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
             if asked.decide(request, asked.hidden_without, obj).allowed:
                 return True
             raise NotFound()
-        if asked.decide(request, entry.action, obj).allowed:
+        if isinstance(entry, WriteAction):
+            allowed = self._may_write(request, view, asked, entry, obj)
+        else:
+            allowed = asked.decide(request, entry.action, obj).allowed
+        if allowed:
             if isinstance(entry, ObjectAction):
                 setattr(request, _STATE_ATTRIBUTE, None)
             return True
@@ -410,12 +504,60 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
             raise NotFound()
         return False
 
+    @staticmethod
+    def _may_write(
+        request: Any, view: Any, asked: _Requirement, entry: WriteAction, obj: Any
+    ) -> bool:
+        """Whether a write action may change an object, as that is stored."""
+
+        write = getattr(request, _WRITE_ATTRIBUTE, None) or asked.write(request, view, entry)
+        if write is None:
+            return False
+        if not write.sees(obj):
+            # Of another model, as the folder that a new document goes to.
+            return asked.decide(request, entry.action, obj).allowed
+        if not write.is_open:
+            # Nothing is written: DRF asks whether to show a form for it.
+            return bool(write.look(obj).allowed)
+        refused = write.name(obj)
+        if refused is not None:
+            write.tell(refused)
+        return refused is None
+
+
+def _is_error(response: Any) -> bool:
+    # DRF marks what the exception handler answers with, which has the status 200
+    # in projects that put an error code into the body.
+    status_code = getattr(response, "status_code", None)
+    return getattr(response, "exception", False) is True or (
+        isinstance(status_code, int) and status_code >= 400
+    )
+
+
+def _in_transaction(view: Any, write: Write, handler: Callable[..., Any]) -> Callable[..., Any]:
+    """The handler of a write action, of which nothing remains unless all of it is allowed."""
+
+    @wraps(handler)
+    def handle(request: Any, *args: Any, **kwargs: Any) -> Any:
+        with write.happening():
+            response = handler(request, *args, **kwargs)
+            if write.settle():
+                setattr(request, _STATE_ATTRIBUTE, None)
+            elif not _is_error(response) and _undecided(request, view):
+                raise PermissionDenied(AccessGatePermission.message)
+            return response
+
+    return handle
+
 
 class AccessGateViewMixin:
     """Filter the lists of a view, and refuse what AccessGate has not allowed.
 
     ``filter_queryset()`` leaves a filtered action the rows that the policies
     allow, before the view's own filter backends see them.
+
+    ``initial()`` has the handler of a write action run in a transaction, which
+    ends with the decision on what it has stored.
 
     ``check_permissions()`` refuses a request that the view's permissions let
     through and :class:`AccessGatePermission` did not: because it is missing in
@@ -438,10 +580,14 @@ class AccessGateViewMixin:
     hides the response and makes the bug loud. It does not make such a view
     safe; the fix is to call ``get_object()`` or
     ``check_object_permissions()`` before acting, and to answer with what
-    ``filter_queryset()`` returns.
+    ``filter_queryset()`` returns. A write action that has stored nothing that
+    could be decided is refused in the same way, and its transaction undone.
 
-    Every view whose ``access_gate_actions`` has an object action or a filtered
-    action must use it (:class:`AccessGatePermission` denies the request
+    An :class:`~access_gate.AuthorizationDenied` that the view raises, as
+    ``DjangoAuthorizer.writing()`` does, is answered as any other denial.
+
+    Every view whose ``access_gate_actions`` has anything but plain action
+    strings must use it (:class:`AccessGatePermission` denies the request
     otherwise), and so must one with ``access_gate_hidden_without``. List it
     before the DRF view class::
 
@@ -460,6 +606,15 @@ class AccessGateViewMixin:
             raise TypeError(
                 f"{cls.__name__} must list AccessGateViewMixin before its DRF view class."
             )
+
+    def initial(self, request: Any, *args: Any, **kwargs: Any) -> None:
+        super().initial(request, *args, **kwargs)  # type: ignore[misc]
+        write = getattr(request, _WRITE_ATTRIBUTE, None)
+        method = str(request.method).lower()
+        handler = getattr(self, method, None)
+        if write is not None and handler is not None:
+            # DRF looks for the handler after this, on the view of this request.
+            setattr(self, method, _in_transaction(self, write, handler))
 
     def check_permissions(self, request: Any) -> None:
         super().check_permissions(request)  # type: ignore[misc]
@@ -494,16 +649,20 @@ class AccessGateViewMixin:
             # What Django says of a missing object is not what a hidden one is
             # answered with, so neither says more than that there is none.
             exc = NotFound()
+        if isinstance(exc, AuthorizationDenied):
+            # Why it was denied is for the audit trail, and DRF would show it.
+            exc = PermissionDenied(AccessGatePermission.message)
+            try:
+                self.permission_denied(  # type: ignore[attr-defined]
+                    self.request,  # type: ignore[attr-defined]
+                    message=AccessGatePermission.message,
+                )
+            except APIException as answer:
+                exc = answer
         return super().handle_exception(exc)  # type: ignore[misc]
 
     def finalize_response(self, request: Any, response: Any, *args: Any, **kwargs: Any) -> Any:
-        # DRF marks what the exception handler answers with, which has the status 200
-        # in projects that put an error code into the body.
-        status_code = getattr(response, "status_code", None)
-        refused = getattr(response, "exception", False) is True or (
-            isinstance(status_code, int) and status_code >= 400
-        )
-        if not refused and _undecided(request, self):
+        if not _is_error(response) and _undecided(request, self):
             from rest_framework.views import set_rollback
 
             set_rollback()

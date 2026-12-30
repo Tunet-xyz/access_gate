@@ -44,7 +44,14 @@ from typing import TYPE_CHECKING
 
 from .policies import SESSION_ASSURANCE_CONTEXT_KEY, impersonator
 from .protocols import AuditSink
-from .types import _EXTENTS, _FILTER_POLICY, AuthorizationRequest, Decision, _plain_text
+from .types import (
+    _EXTENTS,
+    _FILTER_POLICY,
+    _STATES,
+    AuthorizationRequest,
+    Decision,
+    _plain_text,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
@@ -62,6 +69,8 @@ DECISION_EVENT = "authorization.decision"
 LOG_PREFIX = "AUTHZ "
 #: The most characters of any one string that reach a log line.
 MAX_LOGGED_STRING_CHARS = 500
+#: The most names of changed attributes that reach a log line.
+MAX_LOGGED_NAMES = 100
 #: The policy label of a decision that names no policy.
 NO_POLICY_LABEL = "none"
 
@@ -109,6 +118,15 @@ def _level(value: object, name: str) -> int:
     return value
 
 
+def _changed_names(request: AuthorizationRequest) -> list[str]:
+    changed = request.action_attributes.get("changed")
+    if not isinstance(changed, tuple):
+        return []
+    names = [_loggable(name) for name in changed[:MAX_LOGGED_NAMES] if isinstance(name, str)]
+    # Whoever reads the line has to see that there is more.
+    return names if len(changed) <= MAX_LOGGED_NAMES else [*names, "..."]
+
+
 class LoggingAuditSink:
     """Write one log line for each decision: ``AUTHZ`` and a compact JSON object.
 
@@ -121,6 +139,12 @@ class LoggingAuditSink:
     For a list that a subject gets (``engine.enforce_filter()``) the object also
     holds ``rows``: whether the filter lets through ``all``, ``some`` or
     ``none`` of the resources.
+
+    For a write (``engine.authorize_write()``) it also holds
+    ``resource_state``: whether the decision is about the resource as it was
+    ``stored`` or as it is ``written``. For what is written, ``changed`` has the
+    names of what the write changes, never the values. After 100 names it ends
+    with ``"..."``.
 
     When SessionArmor's evidence in the request context says the session is
     impersonated, the object also holds ``impersonator``: the subject of the
@@ -186,6 +210,12 @@ class LoggingAuditSink:
         rows = decision.metadata.get("rows") if decision.policy == _FILTER_POLICY else None
         if isinstance(rows, str) and rows in _EXTENTS:
             event["rows"] = rows
+        state = decision.metadata.get("resource_state")
+        if isinstance(state, str) and state in _STATES:
+            event["resource_state"] = state
+            names = _changed_names(request)
+            if names:
+                event["changed"] = names
         self._logger.log(level, "%s%s", LOG_PREFIX, _ENCODER.encode(event))
 
 

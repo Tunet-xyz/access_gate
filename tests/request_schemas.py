@@ -137,7 +137,7 @@ def request_conforms(document: Mapping[str, Any], request: AuthorizationRequest)
             kinds_of(action)
         ):
             return False
-        if not attributes_conform(request.action_attributes, action):
+        if not attributes_conform(request.action_attributes, with_write(document, action)):
             return False
     context = document.get("context", {})
     if "attributes" in context:
@@ -148,6 +148,32 @@ def request_conforms(document: Mapping[str, Any], request: AuthorizationRequest)
 def kinds_of(action: Mapping[str, Any]) -> list[str | None]:
     kinds = action["resource"]
     return list(kinds) if isinstance(kinds, list) else [kinds]
+
+
+def with_write(document: Mapping[str, Any], action: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The attributes of an action, with the two that it has if it ``writes``."""
+
+    if not action.get("writes", False):
+        return action
+    previous: dict[str, Any] = {"type": "object", "optional": True}
+    known = document.get("resources")
+    if known is not None:
+        names = [name for name in known if "resource" not in action or name in kinds_of(action)]
+        kinds = [known[name] for name in names]
+        if all("attributes" in kind for kind in kinds):
+            if len(kinds) == 1:
+                previous.update(kinds[0])
+            else:
+                anything = {"type": "any", "optional": True}
+                previous["attributes"] = {
+                    name: anything for kind in kinds for name in kind["attributes"]
+                }
+                previous["open"] = any(kind.get("open", False) for kind in kinds)
+    declared = {"changed": {"type": "array", "items": "string", "optional": True}}
+    return {
+        "attributes": {**declared, "previous": previous, **action.get("attributes", {})},
+        "open": action.get("open", "attributes" not in action),
+    }
 
 
 # -- schemas -------------------------------------------------------------------------------------
@@ -219,6 +245,10 @@ def document(rng: random.Random, *, finite: bool = False) -> dict[str, Any]:
             if said(0.85):
                 kinds = rng.sample([None, *KINDS], rng.randint(1, 2))
                 about["resource"] = kinds[0] if len(kinds) == 1 else kinds
+            # The previous state of one of several kinds can be anything, which has no end.
+            written = len([kind for kind in kinds_of({"resource": "any", **about}) if kind])
+            if (written == 1 if finite else written) and rng.random() < 0.3:
+                about["writes"] = True
             found["actions"][action] = about
     if said(0.85):
         found["context"] = attributes(rng, finite=finite)
@@ -295,7 +325,7 @@ def request(
         chosen,
         resource,
         bag(rng, document.get("context", {})),
-        bag(rng, about),
+        bag(rng, with_write(document, about)),
     )
 
 
@@ -308,6 +338,10 @@ def _every_value(declared: Any) -> list[Any]:
     if "enum" in declared:
         return list(declared["enum"])
     types = declared["type"] if isinstance(declared["type"], list) else [declared["type"]]
+    if types == ["object"]:
+        return list(_every_bag(declared))
+    if types == ["array"]:
+        return []  # Endless. It is only what a write changes, which is optional.
     return [item for kind in types for item in VALUES[kind]]
 
 
@@ -348,7 +382,7 @@ def every_request(
         for given in _every_bag(document["resources"][kind]):
             resources += [Resource(kind, name, given) for name in (None, *identifiers)]
     contexts = list(_every_bag(document["context"]))
-    extras = list(_every_bag(about))
+    extras = list(_every_bag(with_write(document, about)))
     if len(subjects) * len(resources) * len(contexts) * len(extras) > limit:
         return None
     return [

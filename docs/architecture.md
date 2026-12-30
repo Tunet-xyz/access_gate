@@ -80,7 +80,9 @@ RBAC is represented by exact `RolePolicy` rules. A `RolePolicy` that is given a
 applies inside that policy only ([role inheritance](roles.md)). For a list
 view, `engine.enforce_filter()` evaluates the same policies with the resource
 unknown and returns a condition on stored columns, or refuses the list
-([filtering lists by policy](filtering.md)). ABAC uses an
+([filtering lists by policy](filtering.md)). `engine.authorize_write()` evaluates
+them twice, for a resource as it is stored and as a write makes it
+([deciding what a write stores](writes.md)). ABAC uses an
 `AttributePolicy` condition tree over subject, resource, action, and context
 namespaces. `OwnerPolicy` and `TenantBoundaryPolicy` cover common relationship
 and scope boundaries. All of them implement the same `Policy` protocol and are

@@ -474,9 +474,6 @@ def test_the_reference_topics_match_the_tool_schema_and_the_resource() -> None:
     assert mcp_server._reference({"offering": {"id": "access_gate"}, "resources": []}) == {}
 
 
-RUNNABLE_RECIPES = [name for name in REFERENCE["recipes"] if name != "django_view_authorization"]
-
-
 @pytest.fixture
 def audit_logger_is_put_back() -> Iterator[None]:
     """A recipe may configure the audit logger, which later tests listen to."""
@@ -488,18 +485,18 @@ def audit_logger_is_put_back() -> Iterator[None]:
     audit.setLevel(level)
 
 
-@pytest.mark.parametrize("name", RUNNABLE_RECIPES)
+@pytest.mark.parametrize("name", REFERENCE["recipes"])
 @pytest.mark.usefixtures("audit_logger_is_put_back")
 def test_every_recipe_runs_against_this_package(name: str) -> None:
     recipe = REFERENCE["recipes"][name]
     if "cryptography" in recipe["code"]:
         pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
 
-    for framework in ("rest_framework", "fastapi", "flask", "sqlalchemy", "fastmcp"):
+    for framework in ("django", "rest_framework", "fastapi", "flask", "sqlalchemy", "fastmcp"):
         if f"from {framework}" in recipe["code"]:
             pytest.importorskip(framework)
-    if "from rest_framework" in recipe["code"]:
-        # DRF reads Django settings when a view class is created.
+    if "from django" in recipe["code"] or "from rest_framework" in recipe["code"]:
+        # Django reads its settings when a model is defined, and DRF when a view is.
         import django
         from django.conf import settings
 
@@ -615,6 +612,43 @@ def test_the_rest_framework_recipe_lists_what_is_the_callers(
     assert [ask(ann, "post").status_code, ask(ann, "delete", hers.pk).status_code] == [403, 403]
 
 
+def test_the_recipe_for_writes_keeps_documents_in_their_tenant(
+    with_table: Callable[[str, str], Any],
+) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.http import Http404
+    from django.test import RequestFactory
+
+    page = with_table("guard_writes", "Document")
+    ours, theirs = (
+        page.Document.objects.create(tenant_id=tenant, title="old") for tenant in ("acme", "globex")
+    )
+    ann = SimpleNamespace(
+        pk=7, is_authenticated=True, access_gate_attributes={"tenant_id": "acme"}
+    )
+
+    def ask(view: Any, tenant: str, title: str = "new", **arguments: int) -> int:
+        asked = RequestFactory().post("/", {"title": title, "tenant_id": tenant})
+        asked.user = ann
+        return int(view(asked, **arguments).status_code)
+
+    def kept() -> list[tuple[str, str]]:
+        return list(page.Document.objects.order_by("pk").values_list("tenant_id", "title"))
+
+    assert ask(page.document_update, "acme", pk=ours.pk) == 200
+    assert ask(page.document_create, "acme") == 201
+    assert ask(page.document_update, "acme", title="", pk=ours.pk) == 400
+    stored = [("acme", "new"), ("globex", "old"), ("acme", "new")]
+    assert kept() == stored
+    with pytest.raises(PermissionDenied):
+        ask(page.document_update, "globex", title="moved", pk=ours.pk)
+    with pytest.raises(PermissionDenied):
+        ask(page.document_create, "globex")
+    with pytest.raises(Http404):
+        ask(page.document_update, "acme", title="taken", pk=theirs.pk)
+    assert kept() == stored
+
+
 def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:
     pytest.importorskip("mypy")
     recipes = [Example(name, 1, each["code"]) for name, each in REFERENCE["recipes"].items()]
@@ -622,16 +656,6 @@ def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:
         recipes = [each for each in recipes if "mldsa" not in each.source]
 
     assert misfits(recipes, tmp_path / "recipes", whole=True) == []
-
-
-def test_the_django_recipe_compiles_and_uses_only_public_names() -> None:
-    recipe = REFERENCE["recipes"]["django_view_authorization"]
-
-    compile(recipe["code"], "recipe:django", "exec")
-    imported = re.search(r"from access_gate import \(([^)]*)\)", recipe["code"])
-    assert imported is not None
-    for name in re.findall(r"\w+", imported.group(1)):
-        assert name in access_gate.__all__, name
 
 
 def test_every_recipe_imports_only_public_names_and_states_its_requirements() -> None:

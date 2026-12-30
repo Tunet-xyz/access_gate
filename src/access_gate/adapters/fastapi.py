@@ -206,6 +206,32 @@ class FastAPIAuthorizer:
 
         return await self._decide(request, action, None if resource is None else lambda: resource)
 
+    async def check_write(
+        self,
+        request: Request,
+        action: str,
+        *,
+        before: Resource | None,
+        after: Resource,
+        changed: Collection[str] = (),
+    ) -> Decision:
+        """Return the audited decision on a write, on both states of its resource.
+
+        ``before`` is the resource as it is stored, ``None`` if the write
+        creates it, and ``after`` is what the write makes of it. See
+        ``AuthorizationEngine.authorize_write()``, also for ``changed``.
+
+        Like :meth:`check` it returns a denial and does not raise one: undo the
+        write, or do not make it, unless ``Decision.allowed``.
+        """
+
+        asked = await self._inputs(request, action, lambda: after if before is None else before)
+        if isinstance(asked, Decision):
+            return asked
+        return await self._run_engine(
+            partial(self.engine._decide_write, asked, before, after, changed)
+        )
+
     def require(
         self,
         action: str,

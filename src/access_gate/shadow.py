@@ -109,12 +109,20 @@ class ShadowAuthorizationEngine(AuthorizationEngine):
 
     def decide(self, request: AuthorizationRequest) -> Decision:
         decision = super().decide(request)
+        self._observe(request, decision)
+        return decision
+
+    def _decide_state(self, request: AuthorizationRequest, state: str) -> Decision:
+        decision = super()._decide_state(request, state)
+        self._observe(request, decision)
+        return decision
+
+    def _observe(self, request: AuthorizationRequest, decision: Decision) -> None:
         try:
             self._shadow(request, decision)
         except Exception:
             # Shadowing is an observation. It never becomes the request's failure.
             logger.warning("Shadow evaluation failed", exc_info=True)
-        return decision
 
     def summary(self) -> dict[str, int]:
         """Counts of each outcome since the engine was created or last reset."""

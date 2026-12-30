@@ -571,8 +571,8 @@ def test_another_permission_does_not_give_the_whole_list(
         ),
         (
             {"access_gate_actions": {"list": ("note:read",)}},
-            "Wrong.access_gate_actions['list'] is not an action string, object_action() or "
-            "filtered_action(); the request is denied.",
+            "Wrong.access_gate_actions['list'] is not an action string, object_action(), "
+            "filtered_action() or write_action(); the request is denied.",
         ),
         (
             {"access_gate_hidden_without": object_action(READ)},

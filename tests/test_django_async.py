@@ -16,7 +16,9 @@ from access_gate import (  # noqa: E402
     AuthorizationEngine,
     AuthorizationRequest,
     Decision,
+    ErrorMode,
     FunctionPolicy,
+    Resource,
     Subject,
 )
 from access_gate.adapters.django import DjangoAuthorizer  # noqa: E402
@@ -88,6 +90,50 @@ def test_async_view_runs_database_backed_policies_and_sinks_off_the_event_loop()
 
     assert asyncio.run(view(_asgi_request())) == "ok"
     assert sink.effects == ["allow"]
+
+
+def test_a_write_is_decided_off_the_event_loop() -> None:
+    sink, asked = _DatabaseSink(), []
+
+    def owner(request: AuthorizationRequest) -> Decision:
+        _query()
+        assert request.resource is not None
+        asked.append((request.resource.identifier, request.action_attributes.get("changed")))
+        mine = request.resource.attributes["owner_id"] == request.subject.identifier
+        return Decision.allow("Theirs.") if mine else Decision.deny("Not theirs.")
+
+    engine = AuthorizationEngine([FunctionPolicy("owner", owner)], audit_sink=sink)
+    authorizer = DjangoAuthorizer(engine)
+    mine = Resource("incident", "1", {"owner_id": "7"})
+    given = Resource("incident", "1", {"owner_id": "8"})
+
+    async def view(request: Any) -> list[bool]:
+        found = []
+        for before, after in ((mine, mine), (mine, given), (given, mine), (None, mine)):
+            changed = () if before is None else ["title"]
+            decision = await authorizer.acheck_write(
+                request, "incident.update", before=before, after=after, changed=changed
+            )
+            found.append(decision.allowed)
+        return found
+
+    async def broken(request: Any) -> Subject:
+        raise LookupError
+
+    assert asyncio.run(view(_asgi_request())) == [True, False, False, True]
+    assert asked == [
+        ("1", ()),
+        ("1", ("title",)),
+        ("1", ()),
+        ("1", ("owner_id", "title")),
+        ("1", ()),
+        ("1", None),
+    ]
+    assert sink.effects == ["allow", "deny", "deny", "allow"]
+    authorizer = DjangoAuthorizer(
+        engine, subject_resolver=broken, resolver_error_mode=ErrorMode.DENY
+    )
+    assert asyncio.run(view(_asgi_request())) == [False] * 4
 
 
 @pytest.mark.parametrize("in_thread", [True, False])

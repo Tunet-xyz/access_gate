@@ -34,6 +34,7 @@ from access_gate import (
     Effect,
     ErrorMode,
     FieldType,
+    FilterNotSupported,
     MissEffect,
     OwnerPolicy,
     RequestSchema,
@@ -830,6 +831,8 @@ def said_about(make: Callable[[str], str]) -> list[object]:
         {"schema_version": "access_gate.request_schema.v1", "actions": {"in": {}, "out": {}}}
     )
     rows = engine.resource_filter(user, "in", ROWS, resource_independent=[make("office hours")])
+    with pytest.raises(FilterNotSupported) as unfiltered:
+        engine.resource_filter(user, "in", ROWS)
     nobody = Invariant("nobody leaves", expect="deny", actions=["out"])
     (proof,) = prove(engine, [nobody]).results
     return [
@@ -844,6 +847,7 @@ def said_about(make: Callable[[str], str]) -> list[object]:
         [json.dumps(comparison.to_dict()) for comparison in comparisons],
         [comparison.describe() for comparison in comparisons],
         (rows.predicate, rows.describe()),
+        (str(unfiltered.value), unfiltered.value.policy),
         (proof.status, proof.limits),
     ]
 

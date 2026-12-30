@@ -945,7 +945,8 @@ PATHS = [
     (S, "attributes.a"), (S, "attributes.b"), (S, "attributes.a.b"), (S, "id"),
     (S, "authenticated"), (R, "attributes.a"), (R, "attributes.b"), (R, "attributes.c"),
     (R, "attributes.b.a"), (R, "attributes.b.c"), (R, "kind"), (R, "id"), (A, "name"),
-    (A, "attributes.a"), (C, "a"), (C, "b"), (C, "c.a"), (C, "c.b"),
+    (A, "attributes.a"), (A, "attributes.previous.a"), (A, "attributes.previous.b"),
+    (C, "a"), (C, "b"), (C, "c.a"), (C, "c.b"),
 ]  # fmt: skip
 REFS = [AttributeRef(source, path) for source, path in PATHS]
 CONSTANTS = ["x", "y", "", "doc", "inv", "read", 0, 1, 2, 2.5, 3, True, False, None, math.inf]

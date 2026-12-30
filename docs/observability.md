@@ -35,6 +35,8 @@ AUTHZ {"action":"report.read","authenticated":true,"effect":"deny","event":"auth
 | `policy_set_id` | The fingerprint of the policy set, when the engine has one |
 | `impersonator` | Who is acting, when the session is used in the subject's place |
 | `rows` | When the subject gets [a list](filtering.md#who-gets-a-list), whose `policy` is `access_gate.filter`: whether the filter lets through `all`, `some` or `none` of the resources |
+| `resource_state` | Of [a write](writes.md): `stored` when it was denied for the resource as it was, `written` when what it makes of it was denied, or allowed |
+| `changed` | Of a write: the names of what it changes, 100 at most, and no values |
 
 Nothing else is logged: no subject or resource attributes, no roles, no request
 context. Control characters and terminal escape sequences are removed from

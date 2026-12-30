@@ -152,6 +152,8 @@ logger keeps its text and its traceback.
 | `policy_set_id` | `authorizations.policy.version` | `rule.ruleset` |
 | `reason` | `status_detail` | `event.reason` |
 | `rows`, of [a list](filtering.md#who-gets-a-list) | `unmapped.rows` | `access_gate.rows` |
+| `resource_state`, of [a write](writes.md) | `unmapped.resource_state` | `access_gate.resource_state` |
+| `changed`, of a write | `unmapped.changed` | `access_gate.changed` |
 
 In an impersonated session the person who acted is `actor.user.uid` (OCSF) and
 `user.id` (ECS), and the user in whose place they acted is `unmapped.subject`
@@ -184,6 +186,7 @@ as Kibana takes it.
 | No policy speaks for the action: a request nobody planned for, or a policy set that lacks a rule | `authorizations.policy.name = "access_gate.default_deny"` | `rule.name : "access_gate.default_deny"` |
 | The application could not tell who asked, or for what | `authorizations.policy.name = "access_gate.resolver"` | `rule.name : "access_gate.resolver"` |
 | Someone was given every resource of a kind. Compare it with those who should be | `authorizations.policy.name = "access_gate.filter" and unmapped.rows = "all"` | `rule.name : "access_gate.filter" and access_gate.rows : "all"` |
+| Someone who may change a resource, or create one, tried to put it where they may not: into another tenant, to another owner. Or a form offers what its user may not choose | `status_id = 2 and unmapped.resource_state = "written"` | `event.type : "denied" and access_gate.resource_state : "written"` |
 | Someone acted in a user's place | `class_uid = 6003 and unmapped.subject = *` | `event.category : "api" and user.effective.id : *` |
 | A line could not be read | `class_uid = 6008 and activity_id = 2` | `event.module : "access_gate" and event.kind : "pipeline_error"` |
 

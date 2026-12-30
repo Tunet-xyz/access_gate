@@ -12,6 +12,7 @@ import pytest
 from test_editor_schemas import run
 
 from access_gate import (
+    ActionAttribute,
     AttributePolicy,
     AttributeRef,
     AttributeSource,
@@ -29,12 +30,13 @@ from access_gate import (
     lint_policies,
     request_schema,
     time_facts,
+    write_requests,
 )
 from access_gate.abac import MAX_POLICY_DOCUMENT_CHARS
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = (ROOT / "docs" / "request-schema.md").read_text(encoding="utf-8")
-SCHEMA, VIOLATION, TIME, MCP = [
+SCHEMA, WRITING, VIOLATION, TIME, MCP = [
     json.loads(block) for block in re.findall(r"```json\n(.*?)```", GUIDE, re.DOTALL)
 ]
 ENFORCE, ROLL_OUT, IN_A_TEST, ENUMS = re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
@@ -124,6 +126,41 @@ def test_the_tables_name_every_part_type_and_code() -> None:
     # What an adapter adds, as the row about the context lists it.
     row = next(line for line in GUIDE.splitlines() if line.startswith("| `context.attributes`"))
     assert set(request_schema._ADAPTER_CONTEXT) <= set(re.findall(r"`([^`]+)`", row))
+
+
+def test_what_is_said_of_an_action_that_writes() -> None:
+    actions = SCHEMA["actions"]
+    as_shown = RequestSchema(SCHEMA)
+    listed = RequestSchema({**SCHEMA, "actions": {**actions, "document.edit": WRITING}})
+    changed, previous = ActionAttribute("changed"), ActionAttribute("previous.status")
+
+    def found(condition: Any, schema: RequestSchema) -> set[tuple[str, str]]:
+        policy = AttributePolicy(condition, actions=["document.edit"])
+        findings = lint_policies([policy], schema=schema)
+        return {(each.code, each.message.rpartition("Did you mean ")[2]) for each in findings}
+
+    # What the resource was has the values of its kind, and the names are only known if listed.
+    typo = {("undeclared-value", "'draft'?")}
+    assert found(previous.equals("draft"), as_shown) == set()
+    assert found(previous.equals("darft"), as_shown) >= typo
+    assert found(changed.subset_of(["titel", "status"]), as_shown) == set()
+    assert found(changed.subset_of(["title", "status"]), listed) == set()
+    titles = {("undeclared-value", "'title'?")}
+    assert found(changed.subset_of(["titel", "status"]), listed) == titles
+
+    before, after = edit(), edit(status="published")
+    assert before.resource is not None and after.resource is not None
+
+    def problems(schema: RequestSchema, *names: str) -> list[str]:
+        requests = write_requests(
+            before.subject, "document.edit", before.resource, after.resource, changed=names
+        )
+        return [each.path for request in requests for each in schema.violations(request)]
+
+    assert problems(as_shown, "title", "text") == [] == problems(listed, "title")
+    assert problems(listed, "text") == ["action.attributes.changed[]"]
+    (created,) = write_requests(before.subject, "document.edit", None, after.resource)
+    assert as_shown.violations(created) == listed.violations(created) == ()
 
 
 def test_the_advice_about_keys_and_enums_is_true() -> None:

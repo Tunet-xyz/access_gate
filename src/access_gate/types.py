@@ -231,6 +231,13 @@ def _freeze_mapping(value: Mapping[str, object], *, field_name: str) -> Mapping[
 # much of it the filter lets through.
 _FILTER_POLICY: Final = "access_gate.filter"
 _EXTENTS: Final = frozenset({"all", "some", "none"})
+# A write is decided on the resource as it is stored and as it is written. The
+# metadata say which of the two a decision is about.
+_STORED: Final = "stored"
+_WRITTEN: Final = "written"
+_STATES: Final = frozenset({_STORED, _WRITTEN})
+# The policy of the denial of a write that stored what nobody decided.
+_WRITE_POLICY: Final = "access_gate.write"
 
 
 def _plain_text(value: str) -> str:

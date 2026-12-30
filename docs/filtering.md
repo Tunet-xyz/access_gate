@@ -319,32 +319,35 @@ compare that for every row, so such a queryset raises `ValueError`.
 `model_resource(document, DOCUMENTS)` is the resource that one object is, in
 exactly the form the filter takes it to have. Each list of related rows takes a
 query, so call it through `sync_to_async` in asynchronous code. Without an
-`identifier` in the schema the resource has the object's primary key.
+`identifier` in the schema the resource has the object's primary key, the one of
+the schema's model if the object is of a subclass with a key of its own. One of
+several columns (Django 5.2 or later) is the text that Django gives it, such as
+`["acme", "1"]`, and no policy can filter by it: declare the columns as attributes.
 
-**Decide before anything is assigned to the object.** What counts is what it
-holds in memory, and a `ModelForm` writes what was submitted into its object as
-soon as `is_valid()` runs. Someone who submits themselves as the owner would
-then be asked about a document of their own:
+**Do not decide an object that a form has filled in.** What counts for
+`model_resource()` is what the object holds in memory, and a `ModelForm` writes
+what was submitted into it as soon as `is_valid()` runs. Someone who submits
+themselves as the owner would then be asked about a document of their own.
+`writing()` of the [Django adapter](writes.md) reads the stored row itself, and
+decides what is stored after it as well:
 
 ```python
-from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404
 
 
 def edit_document(request, pk):
     document = get_object_or_404(Document, pk=pk)
-    if not may_edit(request, document):  # before the form has the object
-        raise PermissionDenied
     form = DocumentForm(request.POST, instance=document)
     if form.is_valid():
-        form.save()
+        with authorizer.writing(request, "document:update", DOCUMENTS, document):
+            form.save()
 ```
 
 A view of one object can also start from the narrowed queryset, as in
 `get_object_or_404(filter_queryset(Document.objects.all(), rows), pk=pk)`. An
 object that the subject may not see is then "not found", so nobody learns that
 it exists. Nothing is audited that way and there is no reason to report, so
-decide with `engine.authorize()` before an object is changed.
+decide with `engine.authorize()` before something is done with the object.
 
 `to_q(rows)` gives the `Q` object, to combine with your own conditions on the
 same model. It cannot see the queryset, so it cannot make these checks. For

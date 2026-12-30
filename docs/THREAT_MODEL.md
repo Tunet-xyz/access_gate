@@ -31,6 +31,7 @@ extension failures, abstention, and ambiguous results must not create access.
 | Missing, null, malformed, or type-confused attributes produce a grant | Tri-state ABAC, indeterminate-preserving negation, default deny, property tests | Resolver schemas and authoritative attribute provenance |
 | A misspelled or mistyped name makes a deny rule that never denies, or a resolver stops supplying what a rule reads | A `RequestSchema` declares what a request holds: `lint_policies(schema=...)` reports every name, value and type in the policies that no request has, and `RequestSchemaPolicy` denies a request that lacks an attribute, holds another type or a value that is not listed. The logged messages hold names and types, never the value of an attribute, and stop after 1,000 | Write the schema from the code that builds the requests, not from the policies, and enforce it. It says nothing about whether a value is true |
 | A list, a count, a page number or a search shows what the policies refuse one by one | `enforce_filter()` makes the condition of a list from the same policies, refuses who has no access, and raises where it cannot be certain; the adapters give it to the view | Apply it before anything counts, orders or searches. Filter what a request refers to as well: the choices of a related field |
+| A change takes a resource out of the rules that allowed it: the request names another tenant or another owner (mass assignment), or puts a new resource where its creator may put none | `authorize_write()` decides the resource as it is stored and as the write makes it. `writing()` in Django and `write_action()` in Django REST Framework read both from the database, hold the row meanwhile where the database can, and undo what is denied | Use them for every write, and keep effects outside of the database until it is allowed ([deciding what a write stores](writes.md)) |
 | An AI assistant answers from a document that the person who asks may not read | The same filter for a vector store or a search engine, applied while it searches; `FilterNotSupported` for what the store cannot ask; `check_mappings()` for fields that Elasticsearch compares loosely | Take the person from the session or the token, never from the model. Check the facts of a passage before you store it, and write them again when access changes ([search and retrieval](retrieval.md)) |
 | An answer tells a caller that an object exists, which they may not know | With `access_gate_hidden_without`, a Django REST Framework view answers for a hidden object as for a missing one: a 404 with the same body, whatever the request wanted with it | Elsewhere, answer both alike yourself. Response times, and errors of unique fields when something is created, can still tell |
 | Cross-tenant or relationship bypass | Exact matching, explicit deny boundaries, deny-overrides | Every protected path must configure and invoke its boundary policy |
@@ -125,6 +126,15 @@ a key-management or cryptography policy.
   such a view becomes a 403. In FastAPI the [route audit](route-audit.md) finds
   a filter that no parameter takes. Otherwise nobody notices, so test each list
   with a caller who may see some of its rows. `resource_filter()` is not audited.
+- A write is decided on what it stores only where the application asks for that.
+  `require()`, `check()` and `object_action()` decide the resource as it is, and
+  a view that then saves what the request sent stores something undecided. Of
+  other objects than the named one, `writing()` sees those that Django saves:
+  not what `QuerySet.update()`, the bulk methods, raw SQL or a delete do to them.
+  Where a request chooses the key of a new object of a subclass, a row that
+  another transaction stores under that key in the same moment is overwritten,
+  unless the save names the parent class in `force_insert`.
+  `check_write()` believes the two states that it is given.
 - A vector store or a search engine holds copies of what a filter reads, and
   takes a document that lacks some of it. A share that is revoked counts until
   the passages of the document are written again. No list is an empty list to

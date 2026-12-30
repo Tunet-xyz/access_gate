@@ -31,6 +31,7 @@ from access_gate import (
     Decision,
     FilePolicySource,
     FileSequenceStore,
+    FunctionPolicy,
     ManagedPolicySet,
     MemorySequenceStore,
     MissEffect,
@@ -49,6 +50,7 @@ from access_gate import (
     Subject,
     SubjectAttribute,
     dumps_signed_policy_set,
+    write_requests,
 )
 from access_gate import integrity as integrity_module
 from access_gate import policy_source as module
@@ -1799,6 +1801,92 @@ def test_the_options_of_a_list_reach_the_serving_engine(harness: Harness) -> Non
     with pytest.raises(ValueError, match="elsewhere"):
         managed.enforce_filter(Subject("1"), READ, schema, resource_independent={"elsewhere"})
     assert harness.sink.records == []
+
+
+def test_a_write_is_decided_by_the_serving_release_and_refused_once_expired(
+    harness: Harness,
+) -> None:
+    managed = expiring(harness)
+    before = Resource("document", "1", {"status": "draft"})
+    after = Resource("document", "1", {"status": "public"})
+    subject, options = REQUEST.subject, {"changed": ["title"], "action_attributes": {"b": 2}}
+    asked: Any = (subject, READ, before, after)
+    stored, written = write_requests(*asked, context=REQUEST.context, **options)
+
+    for write in (managed.authorize_write, managed.enforce_write):
+        allowed = write(*asked, context=REQUEST.context, **options)
+
+        assert allowed.allowed and harness.sink.records.pop() == (written, allowed)
+        assert allowed.metadata["resource_state"] == "written"
+        assert allowed.metadata["policy_set_id"] == managed.release.fingerprint
+        assert harness.sink.records == []
+    refused = managed.authorize_write(*asked, context=UNTRUSTED.context)
+    assert not refused.allowed and refused.metadata["resource_state"] == "stored"
+    assert refused.policy != "access_gate.policy_source"
+
+    harness.clock.now = ISSUED + 500
+    harness.sink.records.clear()
+    expired = managed.authorize_write(*asked, context=REQUEST.context, **options)
+
+    assert harness.sink.records == [(stored, expired)]
+    assert (expired.reason, expired.policy) == (
+        "The policy set has expired.",
+        "access_gate.policy_source",
+    )
+    assert expired.metadata["resource_state"] == "stored"
+    assert expired.metadata["policy_source_failure"] == "expired"
+    assert expired.metadata["policy_set_id"] == managed.release.fingerprint
+    with pytest.raises(AuthorizationDenied) as denied:
+        managed.enforce_write(subject, READ, None, after, context=REQUEST.context)
+    assert denied.value.decision == harness.sink.records[-1][1]
+    assert denied.value.decision.metadata["resource_state"] == "written"
+    # What cannot be asked is a mistake then too, and no denial.
+    with pytest.raises(TypeError, match="after must be the Resource"):
+        managed.authorize_write(subject, READ, before, None)  # type: ignore[arg-type]
+    assert len(harness.sink.records) == 2
+
+
+def test_one_release_decides_both_states_of_a_write(harness: Harness) -> None:
+    seen: list[tuple[int, object]] = []
+
+    def factory(verified: PolicySetRelease) -> AuthorizationEngine:
+        def note(request: AuthorizationRequest) -> Decision:
+            seen.append((verified.sequence, request.action_attributes["changed"]))
+            # A newer release is there, and looking for one is due.
+            harness.source.document = release(verified.sequence + 1)
+            harness.monotonic.now += 1_000
+            return Decision.allow("Fine.")
+
+        return AuthorizationEngine([FunctionPolicy("note", note)], audit_sink=harness.sink)
+
+    managed = harness.managed(engine_factory=factory, refresh_interval=5)
+    document = Resource("document", "1")
+
+    for _ in range(2):
+        managed.authorize_write(Subject("1"), READ, document, document, changed=["title"])
+
+    assert seen == [(1, ()), (1, ("title",)), (2, ()), (2, ("title",))]
+
+
+def test_the_engine_that_an_adapter_keeps_for_a_write_that_takes_a_while(
+    harness: Harness,
+) -> None:
+    managed = expiring(harness)
+
+    first, denial = managed._deciding()
+    assert denial is None and first.decide(REQUEST) == managed.decide(REQUEST)
+    # A newer release is for the writes that begin after it.
+    harness.source.document = release(2)
+    managed.refresh()
+    assert managed.release.sequence == 2
+    assert managed._deciding()[0] is not first
+    assert first.policy_set_id != managed.release.fingerprint
+
+    managed = expiring(harness)
+    harness.clock.now = ISSUED + 500
+    engine, denial = managed._deciding()
+    assert denial is not None and denial.policy == "access_gate.policy_source"
+    assert engine.record_denial(REQUEST, denial) == managed.decide(REQUEST)
 
 
 def test_explain_agrees_with_decide_while_the_set_is_expired(harness: Harness) -> None:

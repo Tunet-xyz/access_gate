@@ -41,8 +41,8 @@ deployed, and can deny a request that is not what they were checked against.
     }
   },
   "actions": {
-    "document.create": {"resource": null},
-    "document.edit": {"resource": "document"}
+    "document.search": {"resource": null},
+    "document.edit": {"resource": "document", "writes": true}
   },
   "context": {"attributes": {}}
 }
@@ -58,7 +58,7 @@ Begin with what you know and add to it.
 | `subject.roles` | Every role there is |
 | `subject.attributes` | The attributes of an authenticated subject. A subject that is not authenticated can lack any of them |
 | `resources` | Every resource kind, each with its `attributes` |
-| `actions` | Every action, each with the `resource` it is for: a kind, `null` for no resource, or a list of these such as `["document", null]`. `attributes` are the action's own |
+| `actions` | Every action, each with the `resource` it is for: a kind, `null` for no resource, or a list of these such as `["document", null]`. `attributes` are the action's own, and `writes` says that it [stores something](#actions-that-write) |
 | `context.attributes` | The context. What AccessGate's adapters add is declared already: `method`, `path`, `session_assurance`, and `agent` and `scopes` for an MCP server. `{}`, as above, says there is nothing else |
 
 An attribute is declared with a type, or with an object:
@@ -96,6 +96,35 @@ complete and check the file
 
 Write the schema from the code that builds the subject and the resource, not
 from the policies: a schema copied from a misspelled policy declares the typo.
+
+### Actions that write
+
+[A write](writes.md) is decided with two attributes of the action that say what it
+does: `previous`, the attributes of the resource as it is stored, and `changed`,
+the names of what it changes. `"writes": true` declares both, and that a request
+can lack them, as a create does. `previous` then has the attributes of the
+resource's kind, with their types and values. If the action is for several kinds,
+only the names are known.
+
+`changed` is a list of names. Which there are is for you to say, as it can name
+more than the attributes of the resource, such as a title. Declare it yourself, and
+the linter finds a misspelled one:
+
+```json
+{
+  "resource": "document",
+  "writes": true,
+  "attributes": {
+    "changed": {
+      "type": "array",
+      "items": {"enum": ["tenant_id", "status", "legal_hold", "title"]},
+      "optional": true
+    }
+  }
+}
+```
+
+A `RequestSchemaPolicy` denies a write that changes anything else.
 
 ## Checking the policies
 

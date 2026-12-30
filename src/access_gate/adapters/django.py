@@ -20,7 +20,12 @@ from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
+    from django.db.models import Model
+
     from ..policy_source import ManagedPolicySet
+    from .django_orm import ModelSchema
 
 _RESOLVER_POLICY = "access_gate.resolver"
 # Deliberate Django responses raised by a resolver are not resolver failures.
@@ -236,6 +241,100 @@ class DjangoAuthorizer:
         """
 
         return await self._adecide(request, action, None if resource is None else lambda: resource)
+
+    def check_write(
+        self,
+        request: HttpRequest,
+        action: str,
+        *,
+        before: Resource | None,
+        after: Resource,
+        changed: Collection[str] = (),
+    ) -> Decision:
+        """Return the audited decision on a write, on both states of its resource.
+
+        ``before`` is the resource as it is stored, ``None`` if the write
+        creates it, and ``after`` is what the write makes of it. See
+        ``AuthorizationEngine.authorize_write()``, also for ``changed``.
+
+        Like :meth:`check` it returns a denial and does not raise one: undo the
+        write, or do not make it, unless ``Decision.allowed``. :meth:`writing`
+        does all of this for a model.
+        """
+
+        asked = self._inputs(request, action, lambda: after if before is None else before)
+        if isinstance(asked, Decision):
+            return asked
+        return self.engine._decide_write(asked, before, after, changed)
+
+    async def acheck_write(
+        self,
+        request: HttpRequest,
+        action: str,
+        *,
+        before: Resource | None,
+        after: Resource,
+        changed: Collection[str] = (),
+    ) -> Decision:
+        """:meth:`check_write` for an asynchronous view."""
+
+        asked = await self._ainputs(request, action, lambda: after if before is None else before)
+        if isinstance(asked, Decision):
+            return asked
+        return await self._run_engine(
+            partial(self.engine._decide_write, asked, before, after, changed)
+        )
+
+    def writing(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ModelSchema,
+        instance: Model | None = None,
+        *,
+        using: str | None = None,
+    ) -> AbstractContextManager[None]:
+        """Store an object in a ``with`` block, and keep that only if it is allowed.
+
+        Give the object that the write changes, or none for a write that
+        creates one::
+
+            with authorizer.writing(request, "document:update", DOCUMENTS, document):
+                form.save()
+
+            with authorizer.writing(request, "document:create", DOCUMENTS):
+                form.save()
+
+        The block runs in a transaction. Before it, the row of the object is
+        locked and the action decided on the object as it is stored, whatever
+        ``document`` has been given in memory by then. After it, the action is
+        decided on what the row has become, or on each object of the model that
+        the block has created. Policies can read ``action.attributes.changed``
+        and ``.previous``, as in ``AuthorizationEngine.authorize_write()``;
+        ``changed`` also names the fields of the model that the schema does not.
+
+        A denial undoes the block, is audited, and raises Django's
+        ``PermissionDenied``, which is an :class:`~access_gate.AuthorizationDenied`
+        too and so has the ``decision``. The denial handler is not called: a
+        block cannot answer a request. Someone whom the policies allow to
+        create nothing at all is refused before the block.
+
+        Another object of the model that the block saves is refused as well:
+        one that exists and is not named, as when a client sends the key of it
+        for a new one, or a new one in the block of an object that is named.
+        Give it a block of its own, which can be inside this one. The block
+        sees the objects that Django saves. ``QuerySet.update()``, the methods
+        named ``bulk_…``, raw SQL and deletes are no such thing, so what these
+        do to other rows than the one that is named is not decided.
+
+        Keep other effects out of the block, or in ``transaction.on_commit()``.
+        ``using`` names the database if the routers do not. For synchronous
+        code, as Django's transactions are.
+        """
+
+        from ._django_writes import writing
+
+        return writing(self, request, action, schema, instance, using)
 
     def resource_filter(
         self,
@@ -521,6 +620,19 @@ class DjangoAuthorizer:
         subject: object,
         resource: object,
     ) -> Decision:
+        return self.engine.record_denial(
+            *self._not_resolved(request, action, stage, error, subject, resource)
+        )
+
+    @staticmethod
+    def _not_resolved(
+        request: HttpRequest,
+        action: str,
+        stage: str,
+        error: Exception,
+        subject: object,
+        resource: object,
+    ) -> tuple[AuthorizationRequest, Decision]:
         # Audit what is known: inputs resolved before the failure are kept, an
         # unresolved subject is anonymous, and the context is method and path.
         fallback = AuthorizationRequest(
@@ -532,11 +644,8 @@ class DjangoAuthorizer:
                 "path": str(getattr(request, "path", "") or ""),
             },
         )
-        return self.engine.record_denial(
-            fallback,
-            Decision.deny(
-                "The authorization inputs could not be resolved.",
-                policy=_RESOLVER_POLICY,
-                metadata={"resolver": stage, "error_type": type(error).__name__},
-            ),
+        return fallback, Decision.deny(
+            "The authorization inputs could not be resolved.",
+            policy=_RESOLVER_POLICY,
+            metadata={"resolver": stage, "error_type": type(error).__name__},
         )

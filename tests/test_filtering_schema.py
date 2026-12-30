@@ -354,6 +354,37 @@ def column(rng: random.Random, name: str, declared: Any) -> ResourceField:
     return ResourceField(name, rng.choice(kinds), rng.random() < 0.5)
 
 
+def columns(rng: random.Random, document: dict[str, Any], kind: str) -> ResourceSchema:
+    """How resources of a kind are stored, most often as they are declared."""
+
+    described = document.get("resources", {}).get(kind, {})
+    declared = described.get("attributes", {})
+    open_ = "attributes" not in described or described.get("open", False)
+    names = [
+        name
+        for name in drawn.NAMES
+        if rng.random() < (0.95 if name in declared else 0.5 if open_ else 0.05)
+    ]
+    return ResourceSchema(
+        kind,
+        {name: column(rng, name, declared.get(name, "any")) for name in names},
+        identifier=ResourceField("id", FieldType.STRING),
+        absent=frozenset(drawn.NAMES) - set(names),
+    )
+
+
+def row(rng: random.Random, stored: ResourceSchema) -> Resource:
+    values = {
+        name: None
+        if field.nullable and rng.random() < 0.3
+        else rng.choices(_STORED[field.type], k=rng.choice([0, 1, 1, 2, 3]))
+        if field.many
+        else rng.choice(_STORED[field.type])
+        for name, field in stored.attributes.items()
+    }
+    return Resource(stored.kind, rng.choice([None, "x", "y", ""]), values)
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> None:
     rng = random.Random(seed)
@@ -369,21 +400,7 @@ def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> No
         engine = AuthorizationEngine(
             [checking, FunctionPolicy("all", lambda _: Decision.allow("all")), *policies]  # type: ignore[list-item]
         )
-        kind = request.resource.kind
-        described = document.get("resources", {}).get(kind, {})
-        declared = described.get("attributes", {})
-        open_ = "attributes" not in described or described.get("open", False)
-        names = [
-            name
-            for name in drawn.NAMES
-            if rng.random() < (0.95 if name in declared else 0.5 if open_ else 0.05)
-        ]
-        stored = ResourceSchema(
-            kind,
-            {name: column(rng, name, declared.get(name, "any")) for name in names},
-            identifier=ResourceField("id", FieldType.STRING),
-            absent=frozenset(drawn.NAMES) - set(names),
-        )
+        stored = columns(rng, document, request.resource.kind)
         if rng.random() < 0.1:
             request = drawn.request(rng, {})
         try:
@@ -406,15 +423,7 @@ def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> No
         seen["constant" if rows.is_never or rows.is_always else "rows"] += 1
         seen["lists"] += "within" in rows.describe() or "overlaps" in rows.describe()
         for _ in range(20):
-            values = {
-                name: None
-                if field.nullable and rng.random() < 0.3
-                else rng.choices(_STORED[field.type], k=rng.choice([0, 1, 1, 2, 3]))
-                if field.many
-                else rng.choice(_STORED[field.type])
-                for name, field in stored.attributes.items()
-            }
-            resource = Resource(kind, rng.choice([None, "x", "y", ""]), values)
+            resource = row(rng, stored)
             decision = engine.decide(
                 AuthorizationRequest(
                     request.subject,
@@ -424,7 +433,7 @@ def test_the_filter_matches_exactly_the_rows_that_decide_allows(seed: int) -> No
                     request.action_attributes,
                 )
             )
-            assert rows.matches(resource) is decision.allowed, (document, rows, values)
+            assert rows.matches(resource) is decision.allowed, (document, rows, resource)
             seen[str(decision.allowed)] += 1
     assert seen["rows"] > 15 and seen["lists"] > 5, seen
     assert seen["True"] > 500 and seen["False"] > 500, seen

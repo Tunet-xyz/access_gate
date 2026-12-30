@@ -16,6 +16,9 @@ All adapters share these rules:
 - **A list is guarded too.** [`require_filter()`](#lists), or in Django REST
   Framework [`filtered_action()`](#lists-and-objects), refuses who has no
   access and gives the view the rows that the policies allow.
+- **A write is decided on what it stores, too**, if you use what
+  [the adapter has for it](#writes). Otherwise someone who may change a document
+  can also move it to another tenant, when the request may name one.
 - **Resolver failures follow `resolver_error_mode`.** `ErrorMode.RAISE` (the
   default) lets an exception from your subject or resource resolver propagate
   as a server error. `ErrorMode.DENY` turns it into a denial recorded under the
@@ -120,6 +123,7 @@ from access_gate.adapters.drf import (
     AccessGateViewMixin,
     filtered_action,
     object_action,
+    write_action,
 )
 
 DOCUMENTS = model_schema(
@@ -139,10 +143,10 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
     access_gate_hidden_without = "document.read"
     access_gate_actions = {
         "list": filtered_action("document.read"),
-        "create": "document.create",
+        "create": write_action("document.create"),
         "retrieve": object_action("document.read"),
-        "update": object_action("document.update"),
-        "partial_update": object_action("document.update"),
+        "update": write_action("document.update"),
+        "partial_update": write_action("document.update"),
         "destroy": object_action("document.delete"),
     }
 ```
@@ -156,6 +160,11 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
   forgets it answers with a 403, and the mistake is logged. So does one whose
   answer comes from a cache (`cache_page()` on `list()`), as nothing says for
   whom it was made.
+- **`write_action("...")`** is for what creates or changes an object. It is
+  decided on the object as it is stored, when the view calls `get_object()`, and
+  once the handler is done on what that has stored. Neither the handler nor the
+  serializer changes, and a denial undoes everything they stored
+  ([deciding what a write stores](writes.md)).
 - **`access_gate_schema`** takes the place of `get_access_gate_resource(obj)`. A
   view that has that method too uses it for its objects.
 - **`access_gate_hidden_without`** names the action without which nobody learns
@@ -418,6 +427,21 @@ is not audited:
 | Django, Django REST Framework | `authorizer.resource_filter(request, "project.use", PROJECTS)`, in asynchronous views `await authorizer.aresource_filter(...)` |
 | FastAPI, Starlette | `await authorizer.resource_filter(request, "project.use", PROJECTS)` |
 | Flask | `authorizer.resource_filter("project.use", PROJECTS)` |
+
+## Writes
+
+In AccessGate 1.3 or later. `require()` decides before the view runs, and so on
+the resource as it is. These decide what the view makes of it as well:
+
+| | A write, on both states of its resource |
+| --- | --- |
+| Django | `with authorizer.writing(request, "document.update", DOCUMENTS, document):` around what stores it |
+| Django REST Framework | `write_action("document.update")` in `access_gate_actions` |
+| FastAPI, Starlette | `await authorizer.check_write(request, "document.update", before=..., after=...)` |
+| Flask | `authorizer.check_write("document.update", before=..., after=...)` |
+
+[Deciding what a write stores](writes.md) shows each of them, and what a policy
+can ask about a change.
 
 ## With SessionArmor
 

@@ -30,7 +30,7 @@ from typing import Any, TypeVar, cast
 
 from django.apps import apps
 from django.core.exceptions import FullResultSet, ObjectDoesNotExist, ValidationError
-from django.db import models
+from django.db import models, router
 from django.db.models import (
     Case,
     Exists,
@@ -578,32 +578,44 @@ def filter_queryset(queryset: _Queryset, rows: ResourceFilter) -> _Queryset:
     return cast("_Queryset", kept)
 
 
-def _next(value: Any, step: Any) -> Any:
+def _next(value: Any, step: Any, primary: bool) -> Any:
     """The row that a relation to one row leads to, or ``None``."""
 
-    try:
-        return getattr(value, step.name if step.concrete else step.get_accessor_name())
-    except ObjectDoesNotExist:
-        model = step.related_model
-        if type(model._base_manager) is models.Manager:
-            return None
+    model = step.related_model
+    if not primary or step.is_cached(value):
+        try:
+            return getattr(value, step.name if step.concrete else step.get_accessor_name())
+        except ObjectDoesNotExist:
+            if type(model._base_manager) is models.Manager:
+                return None
     # A manager may have left it out. The database has it, and so has the filter.
     if step.concrete:
         near, far = step.attname, step.target_field.attname
     else:
         near, far = step.field.target_field.attname, step.field.attname
     key = getattr(value, near)
+    if key is None:
+        return None
     rows: Any = QuerySet(model)
-    return None if key is None else rows.using(value._state.db).filter(**{far: key}).first()
+    database = router.db_for_write(model, instance=value) if primary else value._state.db
+    found = rows.using(database).filter(**{far: key}).first()
+    if primary:
+        step.set_cached_value(value, found)
+    return found
 
 
-def _read(instance: Any, path: str, condition: Q | None = None) -> object:
-    """What one object has at the end of ``path``, as its column stores it."""
+def _read(instance: Any, path: str, condition: Q | None = None, *, primary: bool = False) -> object:
+    """What one object has at the end of ``path``, as its column stores it.
 
-    model, value = type(instance), instance
+    Where the related rows come from is up to the routers, as for any object.
+    ``primary`` is for one that is being written: a replica may not know them yet.
+    """
+
+    # The class of the user, not of the wrapper that request.user is.
+    model, value = instance.__class__, instance
     steps = _steps(model, path)
     if any(map(_has_many, steps)):
-        held = _related_values(model, path, partial(_read, instance), condition)
+        held = _related_values(model, path, partial(_read, instance, primary=primary), condition)
         held = held.using(instance._state.db).filter(**_NOT_NULL)
         written: Any = F(_VALUE)
         if _stored_kind(steps[-1]) in _STRING_FIELDS:
@@ -611,9 +623,10 @@ def _read(instance: Any, path: str, condition: Q | None = None) -> object:
             written = _Characters(written, collated=_collated(steps[-1]))
         held = held.annotate(**{_CHARACTERS: written}).values_list(_VALUE, _CHARACTERS).distinct()
         # One more than a policy compares: ResourceSchema.resource() refuses those.
-        return [value for value, _ in held[: MAX_COLLECTION_ITEMS + 1]]
+        # The database has no order for them, and the same ones are the same list.
+        return sorted(value for value, _ in held[: MAX_COLLECTION_ITEMS + 1])
     for step in steps[:-1]:
-        value = _next(value, step)
+        value = _next(value, step, primary)
         if value is None:
             return None
     field = steps[-1]
@@ -639,19 +652,30 @@ def model_resource(instance: models.Model, schema: ModelSchema) -> Resource:
     when it is validated, a new owner included.
 
     An attribute that lists related rows takes a query of its own. Without an
-    ``identifier`` in the schema the resource has the key of the object, which
-    is ``None`` before the object is saved.
+    ``identifier`` in the schema the resource has the key of the object, as the
+    model of the schema has it, which is ``None`` before the object is saved. A
+    key of several columns is the text that Django gives it, such as
+    ``["acme", "1"]``.
     """
 
+    return _resource(instance, schema)
+
+
+def _resource(instance: models.Model, schema: ModelSchema, *, primary: bool = False) -> Resource:
     if not isinstance(schema, ModelSchema) or schema.model is None:
         raise TypeError("model_resource requires a schema that model_schema() returned.")
     if not isinstance(instance, schema.model):
         raise TypeError(f"model_resource requires a {schema.model.__name__} object.")
     stored = {
-        name: _read(instance, column.column, _condition(column))
+        name: _read(instance, column.column, _condition(column), primary=primary)
         for name, column in schema.attributes.items()
     }
-    identity = schema.identifier
-    return schema.resource(
-        stored, instance.pk if identity is None else _read(instance, identity.column)
-    )
+    if schema.identifier is not None:
+        identifier = _read(instance, schema.identifier.column, primary=primary)
+    else:
+        # An object of a subclass may have a key of its own besides this one.
+        key: Any = schema.model._meta.pk
+        identifier = getattr(instance, key.attname)
+        if isinstance(identifier, tuple):
+            identifier = None if None in identifier else key.value_to_string(instance)
+    return schema.resource(stored, identifier)
