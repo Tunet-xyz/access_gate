@@ -240,13 +240,14 @@ def _rules_of(connection: Any) -> dict[str, Rules]:
             ways.setdefault(target, []).append(way)
     rules = dict[str, Rules]()
     for model in ways:
-        reached, waiting = set[Any](), [model]
+        reached, gone, waiting = set[Any](), {model}, [model]
         while waiting:
             for way in ways.get(waiting.pop(), ()):
-                if way.model not in reached:
-                    reached.add(way.model)
-                    if not way.is_staying:
-                        waiting.append(way.model)
+                reached.add(way.model)
+                # Rows that only lose a reference lead no further, but others of theirs may go.
+                if not way.is_staying and way.model not in gone:
+                    gone.add(way.model)
+                    waiting.append(way.model)
         word = table_of(model, connection).word
         words = frozenset(table_of(one, connection).word for one in reached)
         others = rules.get(word, Rules((), ways, frozenset()))

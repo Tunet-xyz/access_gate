@@ -57,7 +57,7 @@ from access_gate.adapters import (  # noqa: E402
 )
 from access_gate.adapters._django_deletes import rules_of, ways_back  # noqa: E402
 from access_gate.adapters._statements import words_read  # noqa: E402
-from access_gate.adapters.django import DjangoAuthorizer  # noqa: E402
+from access_gate.adapters.django import DjangoAuthorizer, WriteGuard  # noqa: E402
 from access_gate.adapters.django_orm import (  # noqa: E402
     model_resource,
     model_schema,
@@ -270,7 +270,23 @@ if hasattr(models, "DB_CASCADE"):
         class Meta:
             app_label = "filtering_tests"
 
-    MODELS += [Channel, Stream, Clip, Live]
+    class Relay(models.Model):
+        """Goes with the one channel, and only forgets the other."""
+
+        spare = key(Channel, models.DB_SET_NULL)
+        channel = key(Channel, models.DB_CASCADE)
+
+        class Meta:
+            app_label = "filtering_tests"
+
+    class Feed(models.Model):
+        tenant = models.CharField(max_length=20, default="acme")
+        relay = key(Relay, models.DB_CASCADE)
+
+        class Meta:
+            app_label = "filtering_tests"
+
+    MODELS += [Channel, Stream, Clip, Live, Relay, Feed]
     STREAMS = model_schema(
         Stream,
         kind="stream",
@@ -1508,6 +1524,27 @@ def test_what_the_database_changes_of_a_subclass(streams: None, allow_bulk: bool
         Channel.objects.filter(pk=1).delete()
     assert trail.told == [("7", "written", None)] and trail.changed == {"7": ("stage",)}
     assert topic(7, Live).stage_id is None
+
+
+@by_the_database
+def test_a_rule_that_leads_on_after_one_that_does_not(
+    streams: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    feeds = model_schema(Feed, kind="feed", attributes={"tenant_id": "tenant"})
+    relay = Relay.objects.create(channel=Channel.objects.create(id=1))
+    for number in (1, 2):
+        Feed.objects.create(id=number, relay=relay if number == 2 else None)
+
+    with pytest.raises(PermissionDenied), writing(topic(1, Feed), schema=feeds):
+        Channel.objects.filter(pk=1).delete()
+    assert "has removed the Feed object 2" in caplog.text
+    with pytest.raises(RuntimeError, match="Nobody decides"), WriteGuard(feeds):
+        Channel.objects.filter(pk=1).delete()
+    assert Feed.objects.count() == 2
+    trail = Trail()
+    with WriteGuard(feeds), deleting(topic(2, Feed), trail, schema=feeds):
+        Channel.objects.filter(pk=1).delete()
+    assert trail.deleted(2) and Feed.objects.get().pk == 1
 
 
 # -- Rows that go with those of another object ----------------------------------------------------
