@@ -311,6 +311,21 @@ def _inside(text: str) -> str | None:
     return text[1:end] if end == len(text) - 1 else None
 
 
+def columns_set(writing: Writing) -> frozenset[str] | None:
+    """The words of the columns that an UPDATE sets, or ``None`` if it does not say so plainly."""
+
+    given = next((part for mark, _, part in _cut(writing.text, _CLAUSES) if mark == "set"), "")
+    named = set()
+    for mark, _, assignment in _cut(given, _ASSIGNMENTS):
+        if mark == "from":
+            break
+        assigned = words_in(assignment.partition("=")[0])
+        if not assigned or assignment.strip()[0] == "(":
+            return None
+        named.add(assigned[-1])
+    return frozenset(named)
+
+
 def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] | None:
     """Which values are the keys, if an UPDATE or a DELETE is only for the rows that have them.
 
@@ -327,12 +342,9 @@ def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] |
     if [mark for mark, _, _ in clauses] != expected or target is None or target[2]:
         return None
     if writing.how == "update":
-        for mark, _, assignment in _cut(clauses[1][2], _ASSIGNMENTS):
-            assigned = words_in(assignment.partition("=")[0])
-            if mark == "from" or not assigned or assigned[-1] in columns:
-                return None
-            if assignment.strip()[0] == "(":
-                return None
+        named, joined = columns_set(writing), len(_cut(clauses[1][2], _AFTER_SET)) > 1
+        if named is None or joined or not named.isdisjoint(columns):
+            return None
     own = rf"(?:(?:{_A_NAME}\.)*{_spelled(words_in(target[1])[-1])}\.)?"
     parts = [own + _spelled(column) for column in columns]
     _, begin, condition = clauses[-1]

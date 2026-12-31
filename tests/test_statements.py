@@ -14,6 +14,7 @@ from sql_texts import ENDING, ENDING_THERE, GOING_ON, READING, STORING, TEXTS
 from access_gate.adapters._statements import (
     Writing,
     bare,
+    columns_set,
     key_inserted,
     keys_in,
     may_change,
@@ -430,6 +431,27 @@ def test_where_a_key_of_two_columns_is() -> None:
 
 
 # -- What it takes --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "columns"),
+    [
+        ("UPDATE paper SET a = 1, b = b + 1 WHERE c = 2", {"a", "b"}),
+        ("UPDATE paper SET a = 1 FROM crew, other WHERE paper.b = crew.b", {"a"}),
+        ("UPDATE paper SET a = (SELECT x FROM crew WHERE y = 2), b = 3", {"a", "b"}),
+        ("UPDATE paper SET a = extract(year FROM b), c = 'x, d = 1'", {"a", "c"}),
+        ('UPDATE paper AS p SET "A" = 1, p.b = 2, "say ""no""" = 3', {'say "no"', "a", "b"}),
+        ("UPDATE paper SET a = 1 RETURNING b", {"a"}),
+        # Several at once can be any.
+        ("UPDATE paper SET (a, b) = (1, 2)", None),
+        ("UPDATE paper SET c = 3, (a, b) = (SELECT 1, 2) WHERE d = 4", None),
+        # It does not say what it sets.
+        ("UPDATE paper SET", None),
+    ],
+)
+def test_which_columns_an_update_sets(sql: str, columns: set[str] | None) -> None:
+    expected = None if columns is None else {word_of(column) for column in columns}
+    assert columns_set(writing(sql)) == expected
 
 
 def test_a_message_shows_no_value() -> None:

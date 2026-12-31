@@ -48,12 +48,19 @@ from access_gate import (  # noqa: E402
     AuthorizationEngine,
     AuthorizationRequest,
     Decision,
+    Effect,
     FunctionPolicy,
+    MissEffect,
     Resource,
     ResourceAttribute,
+    RolePolicy,
     Subject,
 )
-from access_gate.adapters.sqlalchemy import GuardedWrite  # noqa: E402
+from access_gate.adapters.sqlalchemy import (  # noqa: E402
+    GuardedWrite,
+    columns_schema,
+    related,
+)
 
 Result = TypeVar("Result")
 ANN = Subject("7", roles={"editor"}, attributes={"tenant_id": "acme"})
@@ -403,3 +410,43 @@ def slow(request: AuthorizationRequest) -> Decision:
     if request.action_attributes["changed"]:
         time.sleep(0.4)
     return Decision.allow("slow")
+
+
+def test_what_goes_with_an_object_that_is_deleted(database: Any) -> None:
+    """The seals of a paper, by the rule of a foreign key, each as it was before the block."""
+
+    trail = Trail()
+    readers = related(Seal, shares.c.person_id, shares.c.paper_id == Seal.paper_id)
+    seals = columns_schema({"color": Seal.color, "readers": readers}, kind="seal")
+    blue = AttributePolicy(
+        ResourceAttribute("color").equals("blue"),
+        name="blue",
+        match_effect=Effect.DENY,
+        on_no_match=MissEffect.ABSTAIN,
+    )
+    engine = AuthorizationEngine([blue, RolePolicy({"editor"}, name="editors")], audit_sink=trail)
+    write = GuardedWrite(engine, ANN, "seal:delete", seals, deletes=True)
+
+    def follow_rules(connection: Any, record: Any) -> None:
+        if database.dialect.name == "sqlite":
+            connection.execute("PRAGMA foreign_keys=ON").close()
+
+    async def scenario(engine: AsyncEngine) -> None:
+        sa.event.listen(engine.sync_engine, "connect", follow_rules)
+        async with AsyncSession(engine) as session:
+            await session.execute(insert(shares).values(paper_id=1, person_id=7))
+            await session.commit()
+            async with write(session):
+                await session.execute(shares.delete())
+                await session.delete(await session.get(Paper, 1))
+            await session.commit()
+            with pytest.raises(AuthorizationDenied) as refused:
+                async with write(session):
+                    await session.delete(await session.get(Paper, 2))
+            assert refused.value.decision.policy == "blue"
+            await session.commit()
+
+    run(database, scenario)
+    assert stored(database).keys() == {2, 3, 4}
+    assert trail.told == [(True, "editors", "stored"), (False, "blue", "stored")]
+    assert trail.records[0][0].resource.attributes == {"color": "red", "readers": (7,)}

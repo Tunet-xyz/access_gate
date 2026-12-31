@@ -386,8 +386,9 @@ class FastAPIAuthorizer:
         block makes of it. A denial undoes the block, and is answered as in
         :meth:`require`. An object that does not exist is a 404, and so is one
         for which the subject does not have the action ``hidden_without``.
-        ``deletes=True`` is for a route that deletes the object, and ``allow_bulk=True``
-        for one that sends bulk statements to its table, too, which nobody decides.
+        ``deletes=True`` is for a route that deletes the object, with others that go
+        with it, and ``allow_bulk=True`` for one that sends bulk statements to its
+        table, too, which nobody decides.
 
         Someone whom the policies refuse whatever is stored is refused before
         the handler runs. In a route's ``dependencies=[...]`` nothing would take

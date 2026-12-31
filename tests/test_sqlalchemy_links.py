@@ -1661,6 +1661,8 @@ def test_a_rule_by_which_the_database_changes_the_object_itself(
         kind="sheet",
     )
     db, trail, late = shelved, Trail(), [change]
+    # Nobody can tell what else a text changes by such a rule.
+    options = {"allow_bulk": True} if change is RULES["a text"][0] and not is_late else {}
 
     def send(session: Session) -> None:
         if late:
@@ -1673,7 +1675,7 @@ def test_a_rule_by_which_the_database_changes_the_object_itself(
         )
     elif not changed:
         expected = pytest.raises(AuthorizationDenied)
-    with expected as refused, guarded(trail, schema=schema)(db, Sheet, 1) as sheet:
+    with expected as refused, guarded(trail, schema=schema, **options)(db, Sheet, 1) as sheet:
         sheet.title = "new"
         if is_late:
             event.listen(db, "before_commit", send)
@@ -1781,6 +1783,69 @@ def test_a_related_value_that_an_event_changes_after_the_decision(
     db.commit()
     assert db.scalars(select(Team.name)).all() == [""] * 4
     assert db.scalars(select(func.count()).select_from(Member)).one() == 3
+
+
+def test_what_an_object_was_linked_to_before_it_is_deleted(db: Any) -> None:
+    """The database deletes nothing by itself here, and the block names no object."""
+
+    schema = columns_schema(
+        {"tenant_id": Room.tenant, "visitors": related(Room.booked_by, Person.id)}, kind="room"
+    )
+    known: list[Any] = []
+
+    class Known:
+        def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+            known.append((decision.metadata.get("resource_state"), request.resource.attributes))
+
+    room = {"house": "a", "floor": 1}
+    engine = AuthorizationEngine([RolePolicy({"editor"})], audit_sink=Known())
+    with GuardedWrite(engine, ANN, DELETE, schema, deletes=True)(db):
+        gone = db.get(Room, room)
+        gone.booked_by = []
+        for one in (*gone.desks, gone.lamp):
+            db.delete(one)
+        db.flush()
+        db.expire(gone, ["desks", "lamp"])
+        db.delete(gone)
+    db.rollback()
+    assert known == [("stored", {"tenant_id": "acme", "visitors": (3,)})]
+
+
+def test_what_another_block_changes_after_the_end_of_one(db: Any) -> None:
+    """A block that is over decides nothing, and leaves it to one that is open."""
+
+    schema = columns_schema(
+        {"tenant_id": Team.tenant, "member_ids": related(Team.members, Member.person_id)},
+        kind="team",
+    )
+    people = columns_schema({"name": Person.name}, kind="person")
+
+    def unlink() -> None:
+        db.execute(delete(Member).where(Member.team_id == 1))
+
+    outer, inner = Trail(), Trail()
+    with guarded(outer, schema=schema)(db, Team, 1) as team:
+        team.name = "new"
+        db.commit()
+        with guarded(inner, schema=schema)(db, Team, 1):
+            unlink()
+        db.commit()
+        # Nobody would decide this one. Another one is about what has nothing to do with it.
+        with pytest.raises(RuntimeError, match="after it has ended the transaction of its block"):
+            unlink()
+        db.rollback()
+        with (
+            pytest.raises(RuntimeError, match="after it has ended the transaction of its block"),
+            guarded(schema=ROOMS)(db),
+        ):
+            unlink()
+        db.rollback()
+        # But a block for the people decides what it changes there.
+        with guarded(schema=people)(db, Person, 1) as person:
+            person.name = "other"
+            db.execute(update(Member).values(role="x"))
+        db.rollback()
+    assert outer.changed == [("name",)] and len(inner.changed) == 1
 
 
 @pytest.mark.parametrize(

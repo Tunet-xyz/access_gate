@@ -9,11 +9,13 @@ import json
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import suppress
-from functools import cached_property
-from typing import Any, Final, cast
+from functools import cached_property, partial
+from itertools import islice
+from typing import Any, Final, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy import (
+    Alias,
     Column,
     ColumnClause,
     Select,
@@ -42,6 +44,8 @@ from ..types import Resource
 from ..writes import _alike
 from ._statements import word_of
 from .sqlalchemy import IDENTIFIER, ColumnsSchema, RelatedValues, _Prepared, _tables_of
+
+_Name = TypeVar("_Name")
 
 
 def object_resource(instance: object, schema: ColumnsSchema) -> Resource:
@@ -183,11 +187,25 @@ def _column(given: Any) -> Any:
     return given.expression._deannotate()
 
 
+def _relationship(given: RelatedValues) -> RelationshipProperty[Any] | None:
+    # A class can have an attribute of that name.
+    prop = getattr(given.rows, "property", None)
+    return prop if isinstance(prop, RelationshipProperty) else None
+
+
 def _kinds_of(given: RelatedValues) -> list[Any]:
     """What tells the related rows from those of other classes in the same tables."""
 
     kinds = (one.mapper.polymorphic_on for one in given.classes)
     return [kind for kind in kinds if kind is not None]
+
+
+def _table_of(rows: Any) -> Any:
+    """What an alias is another name for."""
+
+    while isinstance(rows, Alias):
+        rows = rows.element
+    return rows
 
 
 class Related:
@@ -202,7 +220,7 @@ class Related:
     def __init__(self, name: str, given: RelatedValues, mapper: Mapper[Any]) -> None:
         self.name, self.many, self.mapper = name, given.many, mapper
         rows: Any = given.rows
-        if isinstance(getattr(rows, "property", None), RelationshipProperty):
+        if _relationship(given) is not None:
             # An object can be related to one of its own class.
             parent: Any = aliased(rows.parent.entity, flat=True)
             relationship, keys = getattr(parent, rows.key), _keys_of(rows.parent, parent)
@@ -217,24 +235,58 @@ class Related:
             self.columns = tuple(parent.primary_key)
             keys = list(self.columns)
         test = next(part for part in visitors.iterate(exists) if isinstance(part, Select))
-        # Not the mapped attribute, for which SQLAlchemy 2.0 adds what the test has not.
-        statement: Select[Any] = test.with_only_columns(_column(given.column)).select_from(parent)
-        statement = statement.where(*_is_keyed(keys, self.columns))
-        self.statement = statement if given.many else statement.limit(2)
-        # SQLAlchemy adds what tells the classes of a table apart when it sends the query.
+        # Not the mapped attributes, for which SQLAlchemy 2.0 adds what the test has not.
+        value, self._keys = _column(given.column), [_column(key) for key in keys]
+        one: Select[Any] = test.with_only_columns(value).select_from(parent)
+        one = one.where(*_is_keyed(keys, self.columns))
+        self.statement = _about(mapper, one if given.many else one.limit(2))
+        # For several objects at once, with the key of each.
+        self._of_all = _about(
+            mapper, test.with_only_columns(*self._keys, value).select_from(parent)
+        )
+        # All that it depends on. SQLAlchemy adds the last when it sends the statement.
         self.parts = [self.statement, *_kinds_of(given)]
-        # A session chooses its database by this class, which has to be the one
-        # that a list is of. SQLAlchemy 2.1 has that of the other rows here.
-        told: Any = getattr(self.statement, "_propagate_attrs", None)
-        if told:
-            self.statement._propagate_attrs = told.union({"plugin_subject": mapper})
 
-    def read(self, results: Any) -> object:
-        """The value of the attribute, from what the query has found."""
+    def ask(self, session: Session, keyed: dict[str, Any]) -> object:
+        """The value for one object.
 
-        values = results.scalars()
+        It is asked for as the lists of the application are: through the session, so that a
+        condition which the application adds to its queries, such as one for the shares that
+        are not deleted, holds here too. That does not store what is pending.
+        """
+
+        # The option of a statement does not do that for tables without a class in
+        # SQLAlchemy 2.1.
+        with session.no_autoflush:
+            found = session.execute(self.statement, keyed, bind_arguments={"mapper": self.mapper})
+            values = found.scalars()
+            value = self._value_of(values)
+            values.close()
+        return value
+
+    def ask_all(
+        self, session: Session, keys: Collection[tuple[Any, ...]]
+    ) -> dict[tuple[Any, ...], object] | None:
+        """The value for each of several objects, or ``None`` if there are too many rows.
+
+        ``keys`` has what the database has in the columns of each, not what is the same to it.
+        """
+
+        execute = partial(session.execute, bind_arguments={"mapper": self.mapper})
+        with session.no_autoflush:
+            rows = fetch_among(execute, self._of_all, self._keys, keys, self.columns)
+        if len(rows) > _MOST_ROWS:
+            return None
+        found: dict[tuple[Any, ...], list[Any]] = {key: [] for key in keys}
+        for *key, value in rows:
+            found[tuple(key)].append(value)
+        return {key: self._value_of(values) for key, values in found.items()}
+
+    def _value_of(self, values: Iterable[Any]) -> object:
+        """The value of the attribute, from those that the related rows have."""
+
         if not self.many:
-            found = values.all()
+            found = [*values]
             if len(found) > 1:
                 raise ValueError(
                     f"{self.name!r} is the value of one related row, and there are several."
@@ -247,7 +299,6 @@ class Related:
                 held.add(value)
                 if len(held) > MAX_COLLECTION_ITEMS:
                     # More than any condition reads.
-                    values.close()
                     break
         try:
             return sorted(held)
@@ -255,12 +306,29 @@ class Related:
             return sorted(held, key=repr)
 
 
+def _about(mapper: Mapper[Any], statement: Select[Any]) -> Select[Any]:
+    """The same statement, for the database with the objects of a class.
+
+    A session chooses that by the class of a statement, which has to be the one that a list
+    is of. SQLAlchemy 2.1 has that of the other rows here.
+    """
+
+    told: Any = getattr(statement, "_propagate_attrs", None)
+    if told:
+        statement._propagate_attrs = told.union({"plugin_subject": mapper})
+    return statement
+
+
 # What a statement does to rows. It stands among the names of the columns that one sets.
 ADDS: Final = "INSERT"
 REMOVES: Final = "DELETE"
 CHANGES: Final = "UPDATE"
+# For one of which it is not known which columns it sets.
+ANY: Final = "*"
 # Of so many rows behind a relationship it is told whether they are the same.
 _MOST_ROWS: Final = 10_000
+# How many values a query for rows has at most. Some databases take about a thousand.
+_AT_ONCE: Final = 500
 # For rows that hold nothing but whose they are.
 _ONE: Final = sqlalchemy.literal(1)
 
@@ -272,9 +340,10 @@ class Reads:
         self, parts: Iterable[Any], own: Collection[Any] = (), of: Collection[Any] = ()
     ) -> None:
         self.tables: dict[str, Any] = {}
-        # The columns that refer to one object, and the tables that it is in.
-        self._own, self._of = own, of
-        self._counts: dict[str, set[str]] = {}
+        # The columns that refer to one object, and the tables that it is in. What is done to it
+        # there is its own matter, and nothing to any other.
+        self._own, self._of = {*own}, of
+        self.counts: dict[str, set[str]] = {}
         found = [*_parts(parts)]
         # Nobody knows which columns a text is about.
         self.is_text = is_text = any(
@@ -293,31 +362,41 @@ class Reads:
     def _depend(self, table: Any, *what: str) -> None:
         """Note what counts in a table, and what does in others by the rules of its foreign keys."""
 
-        known = self._counts.setdefault(name_of(table), set())
-        new = {*what} - known
-        if not new:
-            return
-        known |= new
-        self.tables[name_of(table)] = table
+        known = self.counts.setdefault(name_of(table), set())
+        if new := {*what} - known:
+            known |= new
+            self.tables[name_of(table)] = table
+            self._depend_on_others(table, new)
+
+    def _depend_on_others(self, table: Any, new: Collection[str]) -> None:
         for constraint in getattr(table, "foreign_key_constraints", ()):
             deletes = str(constraint.ondelete or "").upper()
             updates = str(constraint.onupdate or "").upper()
             for key in constraint.elements:
                 # Not a table that the application does not describe.
                 with suppress(NoReferenceError):
-                    there, is_read = key.column, not new.isdisjoint((key.parent.key, CHANGES))
+                    there, is_read = key.column, {key.parent.key, CHANGES} & {*new}
                     if key.parent in self._own and there.table in self._of:
-                        # This one is about the object itself.
                         continue
                     if REMOVES in new and deletes == "CASCADE" or is_read and deletes[:3] == "SET":
-                        self._depend(there.table, REMOVES)
+                        self._depend_by_rule(there.table, REMOVES)
                     if is_read and (updates == "CASCADE" or updates[:3] == "SET"):
-                        self._depend(there.table, there.key)
+                        self._depend_by_rule(there.table, there.key)
+
+    def _depend_by_rule(self, table: Any, what: str) -> None:
+        """Note what counts in a table to whose rows others refer that count."""
+
+        self._depend(table, what)
+        if own := {column for column in self._own if column.table is table}:
+            # The database takes these others along, or changes them, with the rows of one
+            # object, and they can be those of another. A reply to a comment is one.
+            self._own -= own
+            self._depend_on_others(table, self.counts[name_of(table)])
 
     def forget(self, name: str) -> None:
         """Leave out a table, but not what its foreign keys refer to."""
 
-        del self.tables[name], self._counts[name]
+        del self.tables[name], self.counts[name]
 
     def changed_by(self, written: Iterable[tuple[str, frozenset[str] | None]]) -> str | None:
         """The table in which one of these writes can change it: its name, and what it does there.
@@ -326,8 +405,10 @@ class Reads:
         """
 
         for table, how in written:
-            counts = self._counts.get(table)
-            if counts is not None and (how is None or not counts.isdisjoint(how)):
+            counts = self.counts.get(table)
+            if counts is None:
+                continue
+            if how is None or ANY in how or not counts.isdisjoint(how):
                 return table
         return None
 
@@ -483,6 +564,46 @@ def _follows(column: Any) -> bool:
     )
 
 
+def fetch_among(
+    execute: Callable[[Select[Any]], Any],
+    query: Select[Any],
+    columns: Sequence[Any],
+    values: Collection[tuple[Any, ...]],
+    of: Sequence[Any] | None = None,
+) -> list[Any]:
+    """The rows of a query that have one of these combinations of values in some columns.
+
+    ``of`` has the columns that the values are from, if it is not these. The result has all of
+    the rows, or one more than anybody looks at.
+    """
+
+    rows: list[Any] = []
+    waiting, types = iter(values), [column.type for column in of or columns]
+    while some := [*islice(waiting, _AT_ONCE // len(columns))]:
+        if len(columns) == 1:
+            given = [value for (value,) in some]
+            among = columns[0].in_(bindparam(None, given, types[0], expanding=True))
+        else:
+            # Not every database can compare several columns with a list.
+            among = sqlalchemy.or_(
+                *(
+                    sqlalchemy.and_(
+                        *(
+                            column == bindparam(None, value, kind)
+                            for column, value, kind in zip(columns, one, types, strict=True)
+                        )
+                    )
+                    for one in some
+                )
+            )
+        found = execute(query.where(among))
+        rows += found.fetchmany(_MOST_ROWS + 1 - len(rows))
+        found.close()
+        if len(rows) > _MOST_ROWS:
+            break
+    return rows
+
+
 def _is_keyed(columns: Iterable[Any], like: Iterable[Any]) -> list[Any]:
     return [
         column == bindparam(f"key_{index}", type_=own.type)
@@ -492,6 +613,28 @@ def _is_keyed(columns: Iterable[Any], like: Iterable[Any]) -> list[Any]:
 
 def _keyed(values: Iterable[Any]) -> dict[str, Any]:
     return {f"key_{index}": value for index, value in enumerate(values)}
+
+
+def _each(
+    connection: Any,
+    query: Select[Any],
+    keys: Sequence[Any],
+    key_of: Callable[[Any], tuple[Any, ...]],
+    identities: Collection[tuple[Any, ...]],
+) -> dict[tuple[Any, ...], Any]:
+    """The rows with some keys, locked as for a delete, each by the key that it is asked for by."""
+
+    asked, query = {*identities}, query.with_for_update()
+
+    def fetch(some: Collection[tuple[Any, ...]]) -> Sequence[Any]:
+        return fetch_among(connection.execute, query, keys, some)
+
+    found = {key_of(row): row for row in fetch(asked)}
+    others = asked - found.keys()
+    if not found.keys() <= asked or (found and others and fetch(others)):
+        # What is one key to the database can be two here.
+        found.update((identity, row) for identity in others for row in fetch([identity]))
+    return {identity: found[identity] for identity in identities if identity in found}
 
 
 class Rows:
@@ -508,6 +651,12 @@ class Rows:
             for name, prepared in schema._prepared.items()
         }
         self.keys = [self._at(column) for column in mapper.primary_key]
+        # What tells its objects from those of other classes in the same tables.
+        self._kind = (
+            self._at(mapper.polymorphic_on)
+            if mapper.single and mapper.polymorphic_on is not None
+            else None
+        )
         self._related_keys = {
             name: [self._at(column) for column in how.columns]
             for name, how in self._attributes.items()
@@ -564,15 +713,16 @@ class Rows:
         for name, prepared in schema._prepared.items():
             given = prepared.given
             if isinstance(given, RelatedValues):
-                prop = getattr(given.rows, "property", None)
-                self._others[name] = {*map(name_of, _tables_of(given.column))}
-                if isinstance(prop, RelationshipProperty):
-                    self._others[name].add(name_of(prop.secondary))
-                    sources[name] = prop.key
-                    if not prop.viewonly:
-                        reads.add(prop.key)
-                    if not given.conditions and [given.column] == [*prop.mapper.primary_key]:
-                        told.add(prop.key)
+                link = _relationship(given)
+                others = map(_table_of, _tables_of(given.column))
+                self._others[name] = {*map(name_of, others)}
+                if link is not None:
+                    self._others[name].add(name_of(link.secondary))
+                    sources[name] = link.key
+                    if not link.viewonly:
+                        reads.add(link.key)
+                    if not given.conditions and [given.column] == [*link.mapper.primary_key]:
+                        told.add(link.key)
                 continue
             column = _column(given)
             source = next((key for key, prop in stored.items() if column in prop.columns), None)
@@ -624,9 +774,10 @@ class Rows:
             row.forget(table)
         reads: dict[str | None, Reads] = {None: row}
         for name, how in self._attributes.items():
-            parts = how.parts if isinstance(how, Related) else [self._selected[how]]
-            if not isinstance(parts[0], Column):
-                reads[name] = Reads(parts)
+            if isinstance(how, Related):
+                reads[name] = Reads(how.parts)
+            elif not isinstance(self._selected[how], Column):
+                reads[name] = Reads([self._selected[how]])
         return reads
 
     @cached_property
@@ -665,6 +816,68 @@ class Rows:
             connection.execute(self.statement, _keyed(identity)).first(),
         )
 
+    def read_all(
+        self, connection: Any, identities: Collection[tuple[Any, ...]]
+    ) -> dict[tuple[Any, ...], Sequence[Any]]:
+        """The rows with some keys as they are now, each by its key. Others are left out.
+
+        They are locked as for a delete, so that nobody has a new row refer to one of them.
+        """
+
+        query = sqlalchemy.select(*self._selected).select_from(self.mapper.persist_selectable)
+        return _each(connection, query, self.mapper.primary_key, self.key_of, identities)
+
+    def key_of(self, row: Sequence[Any]) -> tuple[Any, ...]:
+        """The key of a row, in the form that the database gives it."""
+
+        return tuple(row[at] for at in self.keys)
+
+    def related(self) -> Iterator[Related]:
+        """The attributes that are values of other rows."""
+
+        return (how for how in self._attributes.values() if isinstance(how, Related))
+
+    def key_for(self, name: str, row: Sequence[Any]) -> tuple[Any, ...]:
+        """By what the query for such an attribute knows an object. It is empty for any other."""
+
+        return tuple(row[at] for at in self._related_keys.get(name, ()))
+
+    def is_one(self, row: Sequence[Any]) -> bool:
+        """Whether a row is that of an object of the class, and not of another that shares it."""
+
+        return self._kind is None or any(
+            row[self._kind] == one.polymorphic_identity for one in self.mapper.self_and_descendants
+        )
+
+    def stored(
+        self, connection: Any, identities: Collection[tuple[Any, ...]]
+    ) -> dict[tuple[Any, ...], Any]:
+        """The keys of some objects as the database gives them, each by the one that is given.
+
+        That is by the table which has a row for an object of any class. Others are left out.
+        """
+
+        query = sqlalchemy.select(*self._first.primary_key)
+        query = query.select_from(self._first.persist_selectable)
+        return _each(connection, query, self._first.primary_key, tuple, identities)
+
+    @cached_property
+    def _first(self) -> Mapper[Any]:
+        """The class whose table has a row for each object that has one in the others."""
+
+        one = self.mapper
+        while one.inherits is not None and not one.concrete:
+            one = one.inherits
+        return one
+
+    def left_of(
+        self, connection: Any, identities: Collection[tuple[Any, ...]]
+    ) -> Collection[tuple[Any, ...]]:
+        """Those of some objects that have lost a row, but not the one that all classes share."""
+
+        is_one_row = self._first.local_table is self.mapper.local_table
+        return () if is_one_row else self.stored(connection, identities)
+
     def resource(
         self, row: Sequence[Any], related: Callable[[Related, dict[str, Any]], object]
     ) -> Resource:
@@ -677,15 +890,32 @@ class Rows:
                 else row[how]
                 for name, how in self._attributes.items()
             },
-            [row[at] for at in self.keys],
+            [*self.key_of(row)],
         )
 
     def changed(self, before: Sequence[Any], after: Sequence[Any], dialect: Any) -> set[str]:
         """The names of the columns beside the attributes that two rows differ in."""
 
+        keys = (("id", at) for at in self.keys)
+        return self._differing((*self.fields.items(), *keys), before, after, dialect)
+
+    def is_same(self, before: Sequence[Any], after: Sequence[Any], dialect: Any) -> bool:
+        """Whether two rows are the same, but for what follows every write."""
+
+        held = (at for at in self._attributes.values() if isinstance(at, int))
+        places = [(at, at) for at in (*self.fields.values(), *held)]
+        return not self._differing(places, before, after, dialect)
+
+    def _differing(
+        self,
+        places: Iterable[tuple[_Name, int]],
+        before: Sequence[Any],
+        after: Sequence[Any],
+        dialect: Any,
+    ) -> set[_Name]:
         return {
             name
-            for name, at in self.fields.items()
+            for name, at in places
             if not _is_same(self._selected[at].type, before[at], after[at], dialect)
         }
 
@@ -752,23 +982,8 @@ class Rows:
                         f"{name!r} is a value of other rows, and this "
                         f"{self.mapper.class_.__name__} is not a stored object of a session."
                     )
-                stored[name] = how.read(
-                    ask(state.session, how, _keyed(self._held(instance, how.columns)))
-                )
+                stored[name] = how.ask(state.session, _keyed(self._held(instance, how.columns)))
         return self._resource(stored, self._held(instance, self.mapper.primary_key))
-
-
-def ask(session: Session, how: Related, keyed: dict[str, Any]) -> Any:
-    """Run the query for a value of other rows, as the lists of the application are.
-
-    Through the session, so that a condition which the application adds to its
-    queries, such as one for the shares that are not deleted, holds here too. It
-    does not store what is pending.
-    """
-
-    # The option of a statement does not do that for tables without a class in SQLAlchemy 2.1.
-    with session.no_autoflush:
-        return session.execute(how.statement, keyed, bind_arguments={"mapper": how.mapper})
 
 
 def _is_same(column_type: Any, one: Any, other: Any, dialect: Any) -> bool:

@@ -1389,20 +1389,19 @@ def test_a_block_that_is_not_for_deletes_deletes_nothing(
     assert titles(db) == AT_FIRST
 
 
-def test_what_is_deleted_with_an_object_needs_a_block_of_its_own(db: Session) -> None:
+def test_what_is_deleted_with_an_object_is_decided_with_it(db: Session) -> None:
+    def store(tenant: str = "acme") -> None:
+        db.add(Folder(id=1, tenant="acme"))
+        db.flush()
+        db.add_all([Folder(id=key, tenant=tenant, parent_id=1) for key in (2, 3)])
+        db.commit()
+
     def stored() -> list[int]:
         return list(db.scalars(select(Folder.id).order_by(Folder.id)))
 
-    db.add(Folder(id=1, tenant="acme"))
-    db.flush()
-    db.add_all([Folder(id=key, tenant="acme", parent_id=1) for key in (2, 3)])
-    db.commit()
-    delete = guarded(DELETE, schema=FOLDERS, deletes=True)
-    # The class says that children go with their parent.
-    with pytest.raises(AuthorizationDenied) as refused, delete(db, Folder, 1) as folder:
-        db.delete(folder)
-    assert refused.value.decision.policy == "access_gate.write"
-    # Or that one goes which is no longer a child, or belongs to another.
+    store()
+    # The class says that one goes which is no longer a child, or belongs to another. That is
+    # refused in a block that may delete nothing, not even what it has named.
     for change in (
         lambda folder: folder.children.pop(),
         lambda folder: folder.children.append(Folder(id=9, tenant="acme")),
@@ -1414,8 +1413,25 @@ def test_what_is_deleted_with_an_object_needs_a_block_of_its_own(db: Session) ->
     db.commit()
     assert stored() == [1, 2, 3]
 
+    # It says so too that children go with their parent.
     trail = Trail()
     delete = guarded(DELETE, trail, schema=FOLDERS, deletes=True)
+    with delete(db, Folder, 1) as folder:
+        db.delete(folder)
+    db.commit()
+    assert stored() == []
+    assert sorted(trail.told) == [(key, True, "roles", "stored") for key in ("1", "2", "3")]
+    # If one of them may not go, none does.
+    store("globex")
+    with pytest.raises(AuthorizationDenied) as refused, delete(db, Folder, 1) as folder:
+        db.delete(folder)
+    db.commit()
+    assert refused.value.decision.policy == "tenant_boundary" and stored() == [1, 2, 3]
+
+    # Each can have a block of its own.
+    db.execute(update(Folder).values(tenant="acme"))
+    db.commit()
+    trail.records.clear()
     with delete(db, Folder, 1) as folder:
         for child in list(folder.children):
             with delete(db, child):
@@ -2014,8 +2030,8 @@ def test_a_statement_that_deletes_the_object_of_the_block(db: Session) -> None:
         db.execute(gone)
     db.commit()
     assert titles(db) == AT_FIRST
-    # Of what is gone, nothing is known but that.
-    assert trail.told == [("None", False, "access_gate.write", "written")]
+    # Of what is gone, nothing is known but which one it was.
+    assert trail.told == [("3", False, "access_gate.write", "written")]
     with guarded(DELETE, trail, deletes=True, allow_bulk=True)(db, Memo, 3):
         db.execute(gone)
     db.commit()

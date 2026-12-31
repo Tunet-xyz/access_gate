@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     decide what it does to other objects, and the route audit reports that. What
     would end the transaction before the decision always raises, such as a
     `COMMIT` that is sent as text or, on MySQL, a `CREATE TABLE`.
+  - With `deletes=True` a block for SQLAlchemy decides each object that a delete
+    takes along, as it was stored: whoever may delete a folder does not delete what
+    someone else has in it. It does not matter whether a cascade of the session
+    deletes that, or the database with `ON DELETE CASCADE`, also from a row of
+    another table. What the database would only change by itself, such as with
+    `ON DELETE SET NULL`, is refused.
   - Nothing changes what a block has decided until it is stored. What an audit
     sink or an event of a SQLAlchemy session still does to the object is decided as
     well, and refused if the policies deny it.

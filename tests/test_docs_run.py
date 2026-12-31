@@ -1931,8 +1931,15 @@ def sqlalchemy_documents(folder: Path) -> Any:
         with database.connect() as connection:
             return {number: (title, tenant) for number, title, tenant in connection.execute(found)}
 
+    def write(kind: Any, key: int | None = None, **values: Any) -> None:
+        """Change what is stored, as nobody has to decide it."""
+
+        which = [] if key is None else [kind.id == key]
+        with database.begin() as connection:
+            connection.execute(sa.update(kind).where(*which).values(**values))
+
     return SimpleNamespace(
-        Document=Document, path=path, kept=kept, session=lambda: Session(database)
+        Document=Document, path=path, kept=kept, write=write, session=lambda: Session(database)
     )
 
 
@@ -2012,7 +2019,7 @@ def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
 
 def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
     pytest.importorskip("flask")
-    _, _, _, _, in_fastapi, in_flask, _, elsewhere, *_ = read(WRITES)
+    _, _, _, _, in_fastapi, in_flask, several, _, elsewhere, *_ = read(WRITES)
     schema = in_fastapi.source[in_fastapi.source.index("DOCUMENTS = ") :].partition("authorizer")
     store, sink = sqlalchemy_documents(tmp_path), MemorySink()
     from access_gate.adapters.sqlalchemy import columns_schema
@@ -2045,6 +2052,7 @@ def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
     with store.session() as session:
         page = run(
             in_flask,
+            several,
             elsewhere,
             engine=AuthorizationEngine([*A_MEMBERS, also], audit_sink=sink),
             DOCUMENTS=names["DOCUMENTS"],
@@ -2061,14 +2069,28 @@ def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
         assert client.patch("/documents/2", json={"tenant_id": "acme"}).status_code == 404
         assert client.patch("/documents/9", json={"title": "two"}).status_code == 404
         assert client.delete("/documents/2").status_code == 404
-        assert store.kept() == {1: ("two", "acme"), 2: ("one", "globex")}
-        assert client.delete("/documents/1").status_code == 204
+        assert client.delete("/trash").status_code == 204
+        both = {1: ("two", "acme"), 2: ("one", "globex")}
+        assert store.kept() == both
+        # Whoever empties the trash deletes nothing of globex, and nothing at all with that.
+        store.write(store.Document, status="trash")
+        assert client.delete("/trash").status_code == 403
+        assert store.kept() == both
+        # As at the end of a request.
+        session.rollback()
+        store.write(store.Document, 2, status="draft")
+        assert client.delete("/trash").status_code == 204
         assert store.kept() == {2: ("one", "globex")}
+        store.write(store.Document, 2, tenant_id="acme")
+        assert client.delete("/documents/2").status_code == 204
+        assert store.kept() == {}
     assert decided_in(sink) == [
         ("update", True, "written", ("title",)),
         ("update", False, "written", ("tenant_id",)),
         ("update", False, "stored", ()),
         ("delete", False, "stored", ()),
+        ("delete", False, "stored", ()),
+        ("delete", True, "stored", ()),
         ("delete", True, "stored", ()),
     ]
 
@@ -2088,7 +2110,7 @@ def test_the_guide_to_writes_without_a_framework(tmp_path: Path) -> None:
     from access_gate import AuthorizationDenied
 
     pytest.importorskip("sqlalchemy")
-    _, _, _, _, _, _, alone, *_ = read(WRITES)
+    _, _, _, _, _, _, _, alone, *_ = read(WRITES)
     from sqlalchemy.exc import NoResultFound
 
     from access_gate.adapters.sqlalchemy import columns_schema
@@ -2118,6 +2140,7 @@ def test_the_guide_to_writes_names_the_number_of_rows_that_are_compared() -> Non
     most = [_django_writes._MOST_LINKS, _sqlalchemy_objects._MOST_ROWS]
     guide = (ROOT / WRITES).read_text(encoding="utf-8")
     assert re.findall(r"more\s+than ([0-9,]+)(?: such)? rows", guide) == [f"{n:,}" for n in most]
+    assert f"block decides {_sqlalchemy_objects._MOST_ROWS:,} objects at most." in guide
 
 
 def test_the_guide_to_writes_on_ones_own_account(

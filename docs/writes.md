@@ -363,19 +363,67 @@ filters your lists. The block does the rest:
    and to commit it is up to you.
 
 A denial is audited, and answered as `require()` answers one, by the authorizer's
-denial handler if it has one. An action with `deletes=True` may delete the object,
-and is decided then on the object as it was stored.
+denial handler if it has one.
 
-What else to know:
+### Deletes with SQLAlchemy
+
+A block with `deletes=True` may delete objects: the one that you name, and others.
+Each is decided with the action of the write, as it was stored before the block, and
+has a record of its own in the audit trail. If the policies deny one, all of them
+stay.
+
+That includes what goes with an object. If you delete a folder, the folders in it go
+too, and one of these can belong to someone else. It makes no difference whether the
+session deletes them (`cascade="all, delete-orphan"`) or the database does so by itself
+(`ForeignKey("folder.id", ondelete="CASCADE")`), nor whether they go with a folder or
+with the project that they are in.
+
+Name no object to delete several, here in Flask:
+
+```python
+from sqlalchemy import select
+
+
+@app.delete("/trash")
+@authorizer.require_write("document:delete", DOCUMENTS, deletes=True)
+def empty_trash(write):
+    with write(database):
+        for document in database.scalars(select(Document).where(Document.status == "trash")):
+            database.delete(document)
+    database.commit()
+    return "", 204
+```
+
+- **One that is only changed is refused**: by your code, by the database because of a
+  delete (`SET NULL`, `SET DEFAULT`) or a new key (`ON UPDATE CASCADE`), or by the
+  session, which empties the foreign key if a relationship has no cascade for deletes.
+  Change such objects before that, in a block of their own.
+- **The classes have to name the rule**, with `ondelete` and `onupdate`. What only the
+  database knows of is not seen, and neither are rows that its row security hides from
+  the session.
+- **A statement for other rows has to name them by their keys**, if objects of the
+  table go with these. `delete(Project).where(Project.id == project_id)` does. One that
+  finds projects by their name does not, nor does an SQL text, and either raises
+  `RuntimeError`. If nobody has to decide what the database does to the folders then,
+  say `allow_bulk=True`.
+- **What is linked to an object counts as it was before the block**, even if your code
+  deletes that first. Where it cannot be told any more, since an SQL text has changed
+  the linked rows for example, the delete raises `RuntimeError`. Delete the object
+  before them.
+- **The rows on the way are read and locked**, so that nobody adds another meanwhile.
+  The application needs the right to do that, in PostgreSQL `SELECT` and `UPDATE`. A
+  block decides 10,000 objects at most.
+
+### What else to know with SQLAlchemy
 
 - **Change the object in the block**, not before it and not after it. If the
   session holds changes of such an object, or has flushed some in the same
   transaction, the block could no longer tell what was stored, and raises
   `RuntimeError`. What you change after the block, nobody decides.
 - **Other objects of the table need a block of their own.** One that your code
-  creates, changes or deletes without a block for it is refused, and the mistake
-  is logged. So is one of the same table that a cascade deletes. A block can be
-  inside another, and one write can open as many as you need.
+  creates or changes without a block for it is refused, and so is one that it deletes
+  in a block without `deletes=True`. The mistake is logged. A block can be inside
+  another, and one write can open as many as you need.
 - **A bulk statement is not sent.** An `update()`, an `insert()`, a `delete()` or
   an SQL text that writes to the table, or to that of a subclass, raises
   `RuntimeError` in a block. So it does if an event of the session sends it, such as
@@ -388,9 +436,9 @@ What else to know:
   it raises `RuntimeError`. The same goes for creating or changing a table with MySQL,
   MariaDB or Oracle: they
   [store the transaction before that](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html).
-- **What the session is not told of is not decided**: what a trigger, a cascade,
-  a procedure of the database or an event of a mapper does to other rows, what
-  another connection stores, and a `commit()` of the driver's own connection.
+- **What the session is not told of is not decided**: what a trigger, a procedure of
+  the database or an event of a mapper does to other rows, what another connection
+  stores, and a `commit()` of the driver's own connection.
 - **What an event of the session stores with the `commit()` is decided, too**, after
   it: what it changes of an object, or adds for one. If it sends a statement by then
   that may change what was decided, that raises `RuntimeError`.
