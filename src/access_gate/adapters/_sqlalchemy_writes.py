@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import sys
 import weakref
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -23,20 +23,30 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeVar, overload
 
 import sqlalchemy
-from sqlalchemy import Connection, Table, TableClause, TextClause, event
+from sqlalchemy import Connection, Delete, Insert, Table, TableClause, TextClause, Update, event
+from sqlalchemy.engine import Compiled
 from sqlalchemy.exc import NoResultFound
-from sqlalchemy.orm import InstanceState, Mapper, Session, object_mapper, scoped_session
+from sqlalchemy.orm import (
+    InstanceState,
+    Mapper,
+    Session,
+    object_mapper,
+    scoped_session,
+)
 from sqlalchemy.orm.attributes import get_history
 from sqlalchemy.orm.base import PassiveFlag
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.expression import UpdateBase
-from sqlalchemy.util import await_only
+from sqlalchemy.util import IdentitySet, await_only
 
 from ..engine import AuthorizationEngine
 from ..exceptions import AuthorizationDenied
 from ..filtering import _refused_anyway
 from ..types import _STORED, AuthorizationRequest, Decision, Resource, Subject
 from ..writes import (
+    _ENDLESS,
+    _MOST_DECISIONS,
+    _are_alike,
     _check_free,
     _decide_written,
     _not_decided,
@@ -45,8 +55,23 @@ from ..writes import (
     _stored,
     _written,
 )
-from ._sqlalchemy_objects import _NOT_DESCRIBED, Related, Rows, _owner, ask, name_of, rows_of
-from ._statements import BULK, ENDS, read, shown, word_of
+from ._sqlalchemy_objects import (
+    _NOT_DESCRIBED,
+    ADDS,
+    CHANGES,
+    REMOVES,
+    Link,
+    Names,
+    Related,
+    Rows,
+    _owner,
+    ask,
+    held_in,
+    name_of,
+    rows_of,
+    tables_with,
+)
+from ._statements import BULK, ENDS, read, shown
 from .sqlalchemy import ColumnsSchema
 
 if TYPE_CHECKING:
@@ -61,6 +86,11 @@ _Result = TypeVar("_Result")
 _NO_KEY: Final[Any] = object()
 # The name of a table, and the key of a row in it.
 _Row = tuple[str, tuple[Any, ...]]
+# The name of a table, and what a statement does there: ADDS, REMOVES, or CHANGES and the
+# columns that it sets. That is None if it cannot be told.
+_Writing = tuple[str, frozenset[str] | None]
+# SQLAlchemy stores what is pending as often as that.
+_MOST_FLUSHES: Final = 100
 
 
 @dataclass(slots=True)
@@ -240,25 +270,26 @@ class GuardedWrite:
         return _SyncBlock(self, session, target, key)
 
 
-@dataclass(frozen=True, slots=True)
-class _Tables:
-    """The tables that a schema is about, not those of related rows.
+class _Tables(Names):
+    """The tables with the objects that a schema is about, not those of related rows."""
 
-    By their names: an application can have more than one mapping for a table.
-    """
-
-    names: frozenset[str]
-    # By the word that each is in a text, which does not have to tell the schema of the
-    # database that it is in.
-    words: Mapping[str, tuple[str, ...]]
-    # What tells a session which database that is.
-    one: Table
-    mapper: Mapper[Any] | None
+    def __init__(
+        self, held: Collection[Table], tables: Iterable[Table], mapper: Mapper[Any] | None
+    ) -> None:
+        super().__init__(tables)
+        # What tells a session which database that is.
+        self.one, self.mapper = next(iter(held)), mapper
+        # Those with the columns of the schema, which all of these objects have a row in.
+        self._held = Names(held)
+        self._has: dict[Mapper[Any], bool] = {}
 
     def has_any(self, mapper: Mapper[Any]) -> bool:
-        """Whether the objects of a mapped class have a row in one of them."""
+        """Whether the objects of a mapped class may be some of these, or look like them."""
 
-        return not self.names.isdisjoint(map(name_of, mapper.tables))
+        found = self._has.get(mapper)
+        if found is None:
+            found = self._has[mapper] = any(map(self._held.of, mapper.tables))
+        return found
 
 
 def tables_of(schema: object) -> _Tables:
@@ -267,19 +298,12 @@ def tables_of(schema: object) -> _Tables:
         if found is not None:
             return found
         given = schema._prepared.values()
-        tables: frozenset[Any] = frozenset().union(*(prepared.tables for prepared in given))
-        if tables and all(isinstance(table, Table) for table in tables):
+        held: frozenset[Any] = frozenset().union(*map(held_in, given))
+        if held and all(isinstance(table, Table) for table in held):
             owners = (_owner(prepared.given) for prepared in given)
-            words: dict[str, tuple[str, ...]] = {}
-            for table in tables:
-                word = word_of(str(table.name))
-                words[word] = (*words.get(word, ()), name_of(table))
-            schema._cache[None] = found = _Tables(
-                names=frozenset(map(name_of, tables)),
-                words=words,
-                one=next(iter(tables)),
-                mapper=next((owner for owner in owners if owner is not None), None),
-            )
+            mapper = next((owner for owner in owners if owner is not None), None)
+            tables = held if mapper is None else held | tables_with(schema, mapper)
+            schema._cache[None] = found = _Tables(held, tables, mapper)
             return found
     raise TypeError(
         "A write requires a schema that columns_schema() returned, with a column of a table."
@@ -361,6 +385,8 @@ class _Known:
     was: _Was | None = None
     # The names of what only the session knows to have changed.
     heard: set[str] = field(default_factory=set)
+    # What was linked to it, for each relationship that a statement may have changed.
+    linked: dict[Link, list[Any] | None] = field(default_factory=dict)
 
 
 class _Block:
@@ -374,6 +400,12 @@ class _Block:
         self.write, self._target, self._key, self._is_async = write, target, key, is_async
         self.schema, self._engine = write._schema, write._engine
         self.known: dict[_Row, _Known] = {}
+        # The object that it names, if its class relates it to many rows.
+        self._related_to: _Known | None = None
+        # How it reads the objects that it knows, and the tables in which a statement can
+        # change what they are.
+        self._kinds: list[Rows] = []
+        self._watched: Names = write._tables
         # Objects that it stored without knowing them, each with what it did to it.
         self._strays: list[tuple[str, Mapper[Any], tuple[Any, ...]]] = []
         # The one that stores its objects, and all that have been used in it.
@@ -388,8 +420,15 @@ class _Block:
             "commit_twophase": self._committing,
         }
         self.is_entered = self._is_asked = False
-        # Whether what is stored has been decided, and whether that has changed since.
-        self.is_decided = self.is_touched = False
+        # Whether what is stored has been decided, or just is, and whether something may have
+        # changed that since. And how often it has been.
+        self.is_decided = self.is_deciding = self.is_touched = False
+        self._decisions = 0
+        # What the policies have allowed last: the states of what is stored, and of what is not
+        # any more.
+        self._allowed: tuple[list[AuthorizationRequest], list[AuthorizationRequest]] | None = None
+        # What the audit sink has added to the session, or changed there.
+        self._audited = IdentitySet()
         # Denials. They are audited when the transaction is over, except that of an
         # audit that has failed. And what the block has raised for the last of them.
         self._refusals: list[_Refused | _NotAudited] = []
@@ -442,7 +481,7 @@ class _Block:
             if error is None and not (is_refused and is_open):
                 # After a commit() or a rollback() in the block, that is too late for
                 # its objects, and raises.
-                self._session.flush()
+                self.store()
                 if is_open:
                     self.decide()
                     self.nested.commit()
@@ -489,18 +528,35 @@ class _Block:
             current = current.parent
         return current is not None
 
+    def store(self) -> None:
+        """Store what is pending, and what the events of the application add to that."""
+
+        for _ in range(_MOST_FLUSHES):
+            self._session.flush()
+            if not _pending(self._session):
+                break
+
     def decide(self) -> None:
         """Decide what the block has stored, in its transaction.
 
-        That is at its end, before a ``commit()`` in it, and once more if an
-        event of the application stores something after that.
+        That is at its end, before a ``commit()`` in it, and once more if
+        something is stored after that which may change it: by an event of the
+        application, or by a policy or an audit sink while it is decided.
         """
 
-        self.is_touched = False
-        try:
-            self._settle()
-        except (_Refused, _NotAudited) as refused:
-            self._refuse(refused)
+        self.is_decided, self.is_touched = False, True
+        while self.is_touched:
+            self._decisions += 1
+            if self._decisions > _MOST_DECISIONS:
+                raise RuntimeError(_ENDLESS)
+            before, self.is_touched, self.is_deciding = _pending(self._session), False, True
+            try:
+                self._settle()
+            except (_Refused, _NotAudited) as refused:
+                self._refuse(refused)
+            finally:
+                self.is_deciding = False
+            self._audited = self._audited | (_pending(self._session) - before)
         self.is_decided = True
 
     def _refuse(self, refused: _Refused | _NotAudited) -> NoReturn:
@@ -586,8 +642,20 @@ class _Block:
             self._refuse(refused)
         self._refresh(state, rows, row)
         was = _Was(identity, row, resource, request, decision)
-        self.known[rows.table, identity] = _Known(rows, [instance], [identity], was)
+        self.known[rows.table, identity] = known = _Known(rows, [instance], [identity], was)
+        self._watch_for(rows)
+        if rows.links:
+            self._related_to = known
         return instance
+
+    def _watch_for(self, rows: Rows) -> None:
+        """Watch the tables in which a statement can change what the objects of a class are."""
+
+        if rows not in self._kinds:
+            self._kinds.append(rows)
+            before, self._watched = self._watched.tables, rows.watched
+            if not before.keys() <= self._watched.tables.keys():
+                self._watched = Names([*before.values(), *self._watched.tables.values()])
 
     def _refresh(self, state: InstanceState[Any], rows: Rows, row: Sequence[Any]) -> None:
         """Give the object what is stored: the row that is locked, not what was read before."""
@@ -629,6 +697,7 @@ class _Block:
             self.stray("created", mapper, place)
         else:
             self.known[place] = _Known(rows, [instance], [place[1]])
+            self._watch_for(rows)
 
     def change(self, place: _Row, now: _Row, changed: frozenset[str]) -> _Known:
         """An object is flushed that the block knows. Its key can be another one now.
@@ -667,13 +736,29 @@ class _Block:
             for name, listener in self._listeners.items():
                 event.listen(connection, name, listener)
 
-    def _executing(self, connection: Connection, statement: Any, *_: object) -> None:
+    def _is_storing(self) -> bool:
+        """Whether the session is storing objects, which the block is told of.
+
+        Not while the events of an application send something before that, or after it.
+        """
+
+        return bool(getattr(self._session, "_warn_on_events", False))
+
+    def _executing(
+        self, connection: Connection, statement: Any, many: Any, one: Any, _: object
+    ) -> None:
         self._is_asked = self._is_asked or connection is self._connection
-        # The session says so while it stores objects, which the block is told of. Not
-        # for what the events of an application send before that, and after it.
-        if not getattr(self._session, "_warn_on_events", False):
-            database = connection.dialect.name
-            self._check_bulk(_written_by(statement, self.write._tables, database))
+        is_storing = self._is_storing()
+        if is_storing and self._related_to is None and not (self.is_deciding or self.is_decided):
+            return
+        if isinstance(statement, Compiled):
+            # Until 2.1 a connection takes one that is.
+            statement = statement.statement
+        given = [*one, *(many[0] if many else ())]
+        written = [*_written_by(statement, given, self._watched, connection.dialect.name)]
+        if not is_storing:
+            self._check_bulk(written)
+        self._hear_of_others(connection, written)
 
     def _sending(self, connection: Connection, cursor: object, sent: str, *more: Any) -> None:
         values, context, is_many = more
@@ -681,22 +766,88 @@ class _Block:
             return
         # As somebody has written it, which can be an event while objects are flushed.
         database = connection.dialect.name
-        self._check_bulk(_written_in(sent, self.write._tables, database))
+        written = [*_written_in(sent, self._watched, database)]
+        self._check_bulk(written)
+        self._hear_of_others(connection, written)
         found = read(sent, database)
         if found.is_ending:
             raise RuntimeError(f"{ENDS.format(shown(found.text))} {_STORE}")
 
-    def _check_bulk(self, written: Iterable[str]) -> None:
-        """Refuse a statement that writes to these tables, unless nobody has to decide that.
+    def _check_bulk(self, written: Iterable[_Writing]) -> None:
+        """Refuse a statement that writes to the tables of the schema, unless it is allowed.
 
-        That is for the innermost of the blocks about a table to say. After a
-        block has decided what it stores, nothing may change that.
+        That is for the innermost of the blocks about a table to say, of those
+        whose transaction goes on. After a block has decided what it stores,
+        nothing may change that.
         """
 
-        for name in written:
-            about = [block for block in self._watch.blocks if name in block.write._tables.names]
-            if not about[-1].write._allows_bulk or (self.is_decided and self.is_open()):
+        for name, _ in written:
+            if not self.has(name):
+                continue
+            seeing = [block for block in self._watch.blocks if block.has(name)]
+            still_open = [block for block in seeing if block.is_open()]
+            if not still_open:
+                action = seeing[-1].write._asked.action
+                raise RuntimeError(_OVER.format(f"writes to {name!r}", action))
+            if not still_open[-1].write._allows_bulk:
                 raise RuntimeError(BULK.format(name))
+            if self.is_decided and self.is_open():
+                raise RuntimeError(_LATE.format(name, ""))
+            self.is_touched = True
+
+    def has(self, name: str) -> bool:
+        """Whether a table is one with the objects that the schema is about."""
+
+        # A schema of columns does not say which class they are of, but its objects do.
+        return name in self.write._tables.tables or any(name in kind.tables for kind in self._kinds)
+
+    def _hear_of_others(self, connection: Connection, written: Collection[_Writing]) -> None:
+        """Hear of a statement for another table that may change what is read for an object.
+
+        What is linked to the object that the block names is read before that.
+        """
+
+        if not written:
+            return
+        for rows in self._kinds:
+            for name, reads in rows.reads.items():
+                self._hear(reads.changed_by(written), name, rows)
+        known = self._related_to
+        if known is None or known.was is None or self._is_auditing():
+            return
+        for link in known.rows.links:
+            by = link.reads.changed_by(written)
+            self._hear(by, link.name, known.rows)
+            if by is not None and link not in known.linked:
+                # In another database it cannot be told, and counts as changed.
+                is_here, was = connection is self._connection, known.was.identity
+                known.linked[link] = link.read(connection, was) if is_here else None
+
+    def _hear(self, by: str | None, name: str | None, rows: Rows) -> None:
+        """Have what is written to a table decided again, or refuse it if that is too late."""
+
+        if by is None:
+            return
+        if not self.is_open():
+            what = f"changes what is linked to a {rows.mapper.class_.__name__}"
+            raise RuntimeError(_OVER.format(what, self.write._asked.action))
+        if self.is_decided and not self._is_storing():
+            what = "the object" if name is None else f"{name!r} of the object"
+            raise RuntimeError(_LATE.format(by, f", and may change {what}"))
+        self.is_touched = True
+
+    def _is_auditing(self) -> bool:
+        """Whether nothing is being stored but what the audit sink has added to the session.
+
+        An application can have its audit events linked to what they are about.
+        That they are added is no change which the policies have to be told of.
+        """
+
+        return self.is_deciding or (
+            self.is_decided
+            and self._is_storing()
+            and self._audited.issuperset(_pending(self._session))
+        )
 
     def _committing(self, connection: Connection, *_: object) -> None:
         # A commit() of the session has decided the block before, and has ended it.
@@ -722,6 +873,7 @@ class _Block:
                     requests.append(_written(asked, None, self._resource(rows, row)))
             elif row is not None:
                 changed = rows.changed(was.row, row, self._connection.dialect) | known.heard
+                changed.update(self._linked_anew(known, identity))
                 if identity != was.identity:
                     changed.add("id")
                 resource = self._resource(rows, row)
@@ -732,7 +884,19 @@ class _Block:
                 raise self._undecided("removed", rows.mapper, identity)
         if not requests and not deleted:
             raise RuntimeError(_NOTHING.format(asked.action))
-        self._ask(partial(self._decide_all, requests, deleted))
+        told = requests, [request for request, _ in deleted]
+        if self._allowed is None or not _are_alike(self._allowed, told):
+            self._ask(partial(self._decide_all, requests, deleted))
+            self._allowed = told
+
+    def _linked_anew(self, known: _Known, identity: tuple[Any, ...]) -> Iterator[str]:
+        """The names of the relationships behind which there are other rows than before."""
+
+        connection = self._connection
+        for link, before in known.linked.items():
+            now = None if before is None else link.read(connection, identity)
+            if not link.is_same(before, now, connection.dialect):
+                yield link.name
 
     def _find_row(self, known: _Known) -> tuple[tuple[Any, ...], Any]:
         """The row of an object as it is now, with the key that it has."""
@@ -792,6 +956,12 @@ class _Block:
 _INFO = "access_gate.writes"
 # How many rows of a transaction are remembered that are stored outside of a block.
 _MAX_REMEMBERED = 10_000
+
+
+def _pending(session: Session) -> IdentitySet:
+    """The objects that the next flush of a session is about, or the one that is going on."""
+
+    return session.new | session.dirty | session.deleted
 
 
 def _place(mapper: Mapper[Any], identity: Iterable[Any]) -> _Row:
@@ -881,18 +1051,26 @@ class _Watch:
 
         return self._seeing(mapper)[-1].write._allows_bulk
 
-    def _open(self, mapper: Mapper[Any], what: str) -> list[_Block]:
-        """The blocks that can decide what happens to an object, the one that has to last."""
+    def _open(
+        self, mapper: Mapper[Any], what: str, changed: frozenset[str] | None = None
+    ) -> list[_Block]:
+        """The blocks that can decide what happens to an object, the one that has to last.
+
+        ``changed`` has the names of what is changed of it, if it is not all.
+        """
 
         seeing = self._seeing(mapper)
         still_open = [block for block in seeing if block.is_open()]
         if not still_open:
             if seeing:
                 action = seeing[-1].write._asked.action
-                raise RuntimeError(_OVER.format(what, mapper.class_.__name__, action))
+                raise RuntimeError(_OVER.format(f"{what} a {mapper.class_.__name__}", action))
             return []
-        for block in still_open:
-            block.is_touched = True
+        # Of what changes in other rows that are linked to it, a block hears by the statements.
+        # If it is linked to one by a column of its own, that has changed as well.
+        if changed is None or not changed.issubset(mapper.relationships.keys()):
+            for block in still_open:
+                block.is_touched = True
         # The innermost of those that know what the object is to the policies.
         still_open.sort(key=lambda block: rows_of(block.schema, mapper) is not None)
         still_open[-1].check_connection(mapper)
@@ -940,7 +1118,7 @@ class _Watch:
         mapper = state.mapper
         place = _place(mapper, state.identity or ())
         now = _place(mapper, mapper.primary_key_from_instance(instance))
-        blocks = self._open(mapper, "stores")
+        blocks = self._open(mapper, "stores", changed)
         if not blocks:
             if place in self._created:
                 yield self._created, now, self._created.pop(place)
@@ -1026,9 +1204,11 @@ def _before_commit(session: Session) -> None:
     current = session.get_nested_transaction()
     for block in watch_of(session).blocks:
         if block.nested is current and not block.is_decided:
+            if block.is_deciding:
+                raise RuntimeError(_ENDED_BY_SINK)
             # commit() in a block keeps what it has stored, with the savepoint
             # and all around it.
-            session.flush()
+            block.store()
             block.decide()
 
 
@@ -1051,36 +1231,65 @@ def _is_autocommit(connection: Connection) -> bool:
 # -- Statements ----------------------------------------------------------------------------
 
 
-def _written_by(statement: Any, tables: _Tables, database: str) -> Iterator[str]:
-    """Those of the tables that a statement writes to."""
+def _written_by(
+    statement: Any, given: Iterable[str], tables: Names, database: str
+) -> Iterator[_Writing]:
+    """Those of the tables that a statement writes to, with these names of its parameters."""
 
     if isinstance(statement, visitors.ExternallyTraversible):
         for part in visitors.iterate(statement):
             if isinstance(part, UpdateBase):
                 # In a query too: WITH can have one.
-                yield from (name for name in map(name_of, _targets(part)) if name in tables.names)
+                columns = _columns_of(part)
+                how = _done_by(part, columns, given)
+                for table in _targets(part, columns):
+                    yield from ((name, how) for name in tables.of(table))
             elif isinstance(part, TextClause):
                 yield from _written_in(part.text, tables, database)
 
 
-def _targets(statement: UpdateBase) -> Iterator[TableClause]:
+def _columns_of(statement: UpdateBase) -> list[Any]:
+    """The columns that a statement gives values for, or their keys."""
+
+    # Until 2.1 SQLAlchemy keeps those that are set in a given order as pairs.
+    ordered = getattr(statement, "_ordered_values", None) or ()
+    return [*(getattr(statement, "_values", None) or ()), *(column for column, _ in ordered)]
+
+
+def _targets(statement: UpdateBase, columns: Iterable[Any]) -> Iterator[TableClause]:
     """The tables that an INSERT, an UPDATE or a DELETE is for."""
 
-    # MySQL and MariaDB can set columns of several tables with one UPDATE. Until 2.1
-    # SQLAlchemy keeps those that are set in a given order as pairs.
-    columns = [*(getattr(statement, "_values", None) or ())]
-    columns += [column for column, _ in getattr(statement, "_ordered_values", None) or ()]
+    # MySQL and MariaDB can set columns of several tables with one UPDATE.
     for given in (statement.table, *(getattr(column, "table", None) for column in columns)):
         if given is not None:
             yield from (part for part in visitors.iterate(given) if isinstance(part, TableClause))
 
 
-def _written_in(text: str, tables: _Tables, database: str) -> Iterator[str]:
+def _done_by(
+    statement: UpdateBase, columns: Iterable[Any], given: Iterable[str]
+) -> frozenset[str] | None:
+    """What a statement does to the rows of its table, or ``None`` if that cannot be told."""
+
+    if isinstance(statement, Update):
+        # A name of a parameter can be one of a value, too. It does not matter if it is not.
+        named = (getattr(column, "key", column) for column in columns)
+        return frozenset([CHANGES, *named, *given])
+    if isinstance(statement, Delete):
+        return frozenset([REMOVES])
+    # INSERT OR REPLACE and INSERT ... ON CONFLICT DO UPDATE do more than to add rows.
+    if isinstance(statement, Insert) and not (
+        statement._prefixes or getattr(statement, "_post_values_clause", None) is not None
+    ):
+        return frozenset([ADDS])
+    return None
+
+
+def _written_in(text: str, tables: Names, database: str) -> Iterator[_Writing]:
     """Those of the tables that a text writes to."""
 
     for writing in read(text, database).writings:
         for word in writing.names:
-            yield from tables.words.get(word, ())
+            yield from ((name, None) for name in tables.words.get(word, ()))
 
 
 # -- What is wrong -----------------------------------------------------------------------------
@@ -1100,8 +1309,17 @@ _TOO_MANY = (
     "whether this {} is one of them. Commit before the block."
 )
 _OVER = (
-    "The code {} a {} after it has ended the transaction of its block for {!r}. Open another "
-    "block for that."
+    "The code {} after it has ended the transaction of its block for {!r}. Open another block for "
+    "that."
+)
+_LATE = (
+    "A statement writes to {!r} after the block has decided what it stores{}. Run it in the block "
+    "before the commit(), or after the block."
+)
+_ENDED_BY_SINK = (
+    "The transaction is committed while the block decides what it stores, by a policy or an audit "
+    "sink. A sink can add its events to the session of a request, but has to leave the commit() "
+    "to the request."
 )
 _ELSEWHERE = "This {} is stored in another database than the block has read it from."
 _READ_ELSEWHERE = (

@@ -7,13 +7,24 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import suppress
 from functools import cached_property
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import sqlalchemy
-from sqlalchemy import Column, Select, bindparam, true
+from sqlalchemy import (
+    Column,
+    ColumnClause,
+    Select,
+    Table,
+    TableClause,
+    TextClause,
+    UniqueConstraint,
+    bindparam,
+    true,
+)
+from sqlalchemy.exc import DBAPIError, NoReferenceError, SQLAlchemyError
 from sqlalchemy.orm import (
     MANYTOONE,
     ColumnProperty,
@@ -29,7 +40,8 @@ from sqlalchemy.sql import visitors
 from ..abac import MAX_COLLECTION_ITEMS
 from ..types import Resource
 from ..writes import _alike
-from .sqlalchemy import IDENTIFIER, ColumnsSchema, RelatedValues
+from ._statements import word_of
+from .sqlalchemy import IDENTIFIER, ColumnsSchema, RelatedValues, _Prepared, _tables_of
 
 
 def object_resource(instance: object, schema: ColumnsSchema) -> Resource:
@@ -90,13 +102,62 @@ def name_of(table: Any) -> str:
     return str(getattr(table, "fullname", table))
 
 
+class Names:
+    """Tables by their names: an application can have more than one mapping for a table."""
+
+    def __init__(self, tables: Iterable[Any]) -> None:
+        self.tables = {name_of(table): table for table in tables}
+        # By the word that each is in a text, which does not have to tell the schema of the
+        # database that it is in.
+        self.words: dict[str, tuple[str, ...]] = {}
+        for name, table in self.tables.items():
+            word = word_of(str(table.name))
+            self.words[word] = (*self.words.get(word, ()), name)
+
+    def of(self, table: Any) -> list[str]:
+        """The names of those that a table can be, as an application has described it."""
+
+        name = name_of(table)
+        if name in self.tables:
+            return [name]
+        # It can have done that twice, and once without the schema of the database.
+        return [
+            other
+            for other in self.words.get(word_of(str(table.name)), ())
+            if self.tables[other].name == table.name
+            and (self.tables[other].schema is None) != (table.schema is None)
+        ]
+
+
 def _is_described(schema: ColumnsSchema, mapper: Mapper[Any]) -> bool:
     tables = set(mapper.tables)
     for prepared in schema._prepared.values():
         owner = _owner(prepared.given)
-        if not prepared.tables <= tables or not (owner is None or mapper.isa(owner)):
+        if not held_in(prepared) <= tables or not (owner is None or mapper.isa(owner)):
             return False
     return bool(schema._prepared)
+
+
+def held_in(prepared: _Prepared) -> frozenset[Any]:
+    """The tables with the rows that a column of a schema is about.
+
+    A class can be loaded together with its subclasses. A query for an attribute of it
+    selects from their tables as well then, which do not have a row of every object.
+    """
+
+    owner = _owner(prepared.given)
+    own = prepared.tables if owner is None else prepared.tables.intersection(owner.tables)
+    return own or prepared.tables
+
+
+def tables_with(schema: ColumnsSchema, mapper: Mapper[Any]) -> frozenset[Any]:
+    """The tables with rows of the objects that a schema describes, by the class of one of them.
+
+    An object of a subclass is one of them as well, and can have a row in another table.
+    """
+
+    classes = mapper.base_mapper.self_and_descendants
+    return frozenset().union(*(one.tables for one in classes if _is_described(schema, one)))
 
 
 def _owner(given: Any) -> Mapper[Any] | None:
@@ -130,17 +191,13 @@ class Related:
         self.name, self.many, self.mapper = name, given.many, mapper
         rows: Any = given.rows
         if isinstance(getattr(rows, "property", None), RelationshipProperty):
-            # Other objects can be related to one of the same class.
+            # An object can be related to one of its own class.
             parent: Any = aliased(rows.parent.entity, flat=True)
-            relationship = getattr(parent, rows.key)
+            relationship, keys = getattr(parent, rows.key), _keys_of(rows.parent, parent)
             counts = sqlalchemy.and_(true(), *given.conditions)
             exists = relationship.any(counts) if given.many else relationship.has(counts)
             # The columns of the object that tell which one it is.
             self.columns = tuple(rows.parent.primary_key)
-            keys = [
-                getattr(parent, rows.parent.get_property_by_column(column).key)
-                for column in self.columns
-            ]
         else:
             parent = sqlalchemy.inspect(rows).selectable
             # A null adds nothing to a list.
@@ -184,6 +241,234 @@ class Related:
             return sorted(held, key=repr)
 
 
+# What a statement does to rows. It stands among the names of the columns that one sets.
+ADDS: Final = "INSERT"
+REMOVES: Final = "DELETE"
+CHANGES: Final = "UPDATE"
+# Of so many rows behind a relationship it is told whether they are the same.
+_MOST_ROWS: Final = 10_000
+# For rows that hold nothing but whose they are.
+_ONE: Final = sqlalchemy.literal(1)
+
+
+class Reads:
+    """From which tables something is read, and what a statement has to do there to change it."""
+
+    def __init__(
+        self, parts: Iterable[Any], own: Collection[Any] = (), of: Collection[Any] = ()
+    ) -> None:
+        self.tables: dict[str, Any] = {}
+        # The columns that refer to one object, and the tables that it is in.
+        self._own, self._of = own, of
+        self._counts: dict[str, set[str]] = {}
+        found = [*_parts(parts)]
+        # Nobody knows which columns a text is about.
+        self.is_text = is_text = any(
+            isinstance(part, TextClause) or getattr(part, "is_literal", False) for part in found
+        )
+        for part in found:
+            if isinstance(part, TableClause):
+                self._depend(part, ADDS, REMOVES, *([CHANGES] if is_text else []))
+            elif isinstance(part, ColumnClause):
+                for column in part.base_columns:
+                    # That of the table for one of an alias.
+                    if isinstance(getattr(column, "table", None), TableClause):
+                        is_any = is_text or _follows(column)
+                        self._depend(column.table, CHANGES if is_any else str(column.key))
+
+    def _depend(self, table: Any, *what: str) -> None:
+        """Note what counts in a table, and what does in others by the rules of its foreign keys."""
+
+        known = self._counts.setdefault(name_of(table), set())
+        new = {*what} - known
+        if not new:
+            return
+        known |= new
+        self.tables[name_of(table)] = table
+        for constraint in getattr(table, "foreign_key_constraints", ()):
+            deletes = str(constraint.ondelete or "").upper()
+            updates = str(constraint.onupdate or "").upper()
+            for key in constraint.elements:
+                # Not a table that the application does not describe.
+                with suppress(NoReferenceError):
+                    there, is_read = key.column, not new.isdisjoint((key.parent.key, CHANGES))
+                    if key.parent in self._own and there.table in self._of:
+                        # This one is about the object itself.
+                        continue
+                    if REMOVES in new and deletes == "CASCADE" or is_read and deletes[:3] == "SET":
+                        self._depend(there.table, REMOVES)
+                    if is_read and (updates == "CASCADE" or updates[:3] == "SET"):
+                        self._depend(there.table, there.key)
+
+    def forget(self, name: str) -> None:
+        """Leave out a table, but not what its foreign keys refer to."""
+
+        del self.tables[name], self._counts[name]
+
+    def changed_by(self, written: Iterable[tuple[str, frozenset[str] | None]]) -> str | None:
+        """The table in which one of these writes can change it: its name, and what it does there.
+
+        That is ``None`` for one of which nobody can tell.
+        """
+
+        for table, how in written:
+            counts = self._counts.get(table)
+            if counts is not None and (how is None or not counts.isdisjoint(how)):
+                return table
+        return None
+
+
+class Link:
+    """A relationship to many rows, as what it is for one object.
+
+    That is which objects those are, or what the rows of a table between hold. It is read
+    from the tables, so it does not matter how an application changes them: by the
+    relationship, by objects of a class for the rows between, or by a statement.
+    """
+
+    def __init__(self, prop: RelationshipProperty[Any]) -> None:
+        self.name, self._prop, mapper = prop.key, prop, prop.mapper
+        # What refers to the object is the same in all of its rows.
+        own = {column for _, column in prop.synchronize_pairs}
+        self._between, others = _between(prop, own)
+        # In what else a query for it looks, and what a statement has to do with a row there
+        # for it to matter.
+        beside: list[Any] = []
+        if self._between is not None:
+            tables, keys = [self._between], {*self._between.primary_key}
+            # A row that is removed and added again can have another number, and is the same.
+            numbers = keys if others.isdisjoint(keys) else set()
+            held = [
+                column
+                for column in self._between.c
+                if column not in numbers and not _follows(column)
+            ]
+            # Whether it says no more than which objects those are.
+            self.is_plain = others.issuperset(held)
+        else:
+            tables, held, self.is_plain = [*mapper.tables], [*mapper.primary_key], True
+            beside = [mapper.polymorphic_on, prop.secondary, prop.secondaryjoin]
+            if prop.entity is not mapper:
+                # A query in place of a table.
+                beside.append(prop.entity.selectable)
+        self._columns = [column for column in held if column not in own]
+        # The names of the tables with these rows, and all that it depends on.
+        self.rows = {*map(name_of, tables)}
+        parts = [*tables, *self._columns, *beside, prop.primaryjoin]
+        self.reads = Reads(parts, own, prop.parent.tables)
+        # The table of the object has another name in that query, since it can be linked to
+        # one of its own class. But a text has the tables' own, so that it needs a query in
+        # which each of them is there once, and in which SQLAlchemy does not rename any.
+        self._is_readable = not self.reads.is_text or self._between is not None
+        if not self._is_readable and prop.secondary is None:
+            there = {
+                name_of(part)
+                for part in _parts([*tables, *beside])
+                if isinstance(part, TableClause)
+            }
+            self._is_readable = (
+                there.isdisjoint(map(name_of, prop.parent.tables))
+                and prop.parent.with_polymorphic is None
+                and mapper.with_polymorphic is None
+            )
+
+    @cached_property
+    def _statement(self) -> Select[Any]:
+        prop, parent = self._prop, self._prop.parent
+        if self._between is not None:
+            keys: Iterable[Any] = parent.primary_key
+            rows = parent.persist_selectable.join(self._between, prop.primaryjoin)
+            statement = sqlalchemy.select(*self._columns or [_ONE]).select_from(rows)
+        else:
+            one, other = parent.entity, prop.entity.entity
+            if not self.reads.is_text:
+                one = aliased(one, flat=True)
+            keys = _keys_of(parent, one)
+            held = [
+                getattr(other, prop.mapper.get_property_by_column(column).key)
+                for column in self._columns
+            ]
+            statement = sqlalchemy.select(*held or [_ONE]).select_from(one)
+            statement = statement.join(getattr(one, prop.key))
+            if prop.secondary is not None or prop.entity is not prop.mapper:
+                # An object can belong to it in more than one way.
+                statement = statement.distinct()
+        return statement.where(*_is_keyed(keys, parent.primary_key)).limit(_MOST_ROWS + 1)
+
+    def read(self, connection: Any, identity: Iterable[Any]) -> list[Any] | None:
+        """What it is for the object with a key, or ``None`` if that cannot be compared."""
+
+        if not self._is_readable:
+            return None
+        try:
+            rows = connection.execute(self._statement, _keyed(identity)).all()
+        except DBAPIError:
+            raise
+        except SQLAlchemyError:
+            # It can need more than a key, such as a value that a query of the application has.
+            return None
+        return None if len(rows) > _MOST_ROWS else sorted(rows, key=repr)
+
+    def is_same(self, before: list[Any] | None, after: list[Any] | None, dialect: Any) -> bool:
+        return (
+            before is not None
+            and after is not None
+            and len(before) == len(after)
+            and all(
+                _is_same(column.type, one[at], other[at], dialect)
+                for one, other in zip(before, after, strict=True)
+                for at, column in enumerate(self._columns)
+            )
+        )
+
+
+def _between(prop: RelationshipProperty[Any], own: set[Any]) -> tuple[Any, set[Any]]:
+    """The table whose rows link an object to others, and the columns that say which those are.
+
+    It is ``None`` if there is none between, but only the rows of the others.
+    """
+
+    table: Any = prop.secondary
+    if isinstance(table, TableClause):
+        pairs = prop.secondary_synchronize_pairs or ()
+        return table, own.union(column for _, column in pairs)
+    mapper, table = prop.mapper, prop.mapper.local_table
+    if prop.secondary is None and prop.entity is mapper and mapper.inherits is None:
+        if isinstance(table, Table):
+            # Association objects: at most one for the object and each of the others.
+            keys: list[Any] = [table.primary_key]
+            keys += [part for part in table.constraints if isinstance(part, UniqueConstraint)]
+            keys += [index for index in table.indexes if index.unique]
+            for columns in (set(key.columns) for key in keys):
+                if own < columns and all(column.foreign_keys for column in columns):
+                    return table, columns
+    return None, set()
+
+
+def _keys_of(mapper: Mapper[Any], one: Any) -> list[Any]:
+    """The columns of the key of a mapped class, or of that by another name."""
+
+    return [
+        getattr(one, mapper.get_property_by_column(column).key) for column in mapper.primary_key
+    ]
+
+
+def _parts(given: Iterable[Any]) -> Iterator[Any]:
+    """All that some tables, columns and conditions consist of."""
+
+    return (part for one in given for part in visitors.iterate(one))
+
+
+def _follows(column: Any) -> bool:
+    """Whether a column says nothing: the time of the last write, or what the database computes."""
+
+    return (
+        getattr(column, "onupdate", None) is not None
+        or getattr(column, "server_onupdate", None) is not None
+        or getattr(column, "computed", None) is not None
+    )
+
+
 def _is_keyed(columns: Iterable[Any], like: Iterable[Any]) -> list[Any]:
     return [
         column == bindparam(f"key_{index}", type_=own.type)
@@ -220,10 +505,16 @@ class Rows:
         self.fields: dict[str, int] = {}
         # And those of which only the session knows whether the code has changed
         # them: a column that is not loaded with the others, or that has another
-        # value after every change, and the relationships to other rows.
+        # value after every change.
         self.heard: set[str] = set()
+        # What the mapped class calls that which an attribute is read from, the tables
+        # of the other rows that it is read from, and what needs no other name.
+        self._sources: dict[str, str] = {}
+        self._others: dict[str, set[str]] = {}
+        self._told: set[str] = set()
         self._sort_columns()
         self.table = name_of(mapper.primary_key[0].table)
+        self.tables = {*map(name_of, tables_with(schema, mapper))}
         # The columns of a row that a write is about to change. Nobody else can,
         # until the transaction ends.
         self.statement = (
@@ -254,15 +545,15 @@ class Rows:
             for prop in mapper.column_attrs
             if isinstance(prop.columns[0], Column) and prop.columns[0].table in tables
         }
-        # The names that the mapped class has for what the attributes are read from.
-        sources: dict[str, str] = {}
-        told: set[str] = set()
+        sources, told = self._sources, self._told
         reads: set[str] = set()
         for name, prepared in schema._prepared.items():
             given = prepared.given
             if isinstance(given, RelatedValues):
                 prop = getattr(given.rows, "property", None)
+                self._others[name] = {*map(name_of, _tables_of(given.column))}
                 if isinstance(prop, RelationshipProperty):
+                    self._others[name].add(name_of(prop.secondary))
                     sources[name] = prop.key
                     if not prop.viewonly:
                         reads.add(prop.key)
@@ -291,23 +582,60 @@ class Rows:
                 self.heard.add(key)
             else:
                 self.fields[key] = self.loaded[key]
-        self.heard.update(
-            link.key
-            for link in mapper.relationships
-            # Another one row is another value in a column.
-            if link.direction is not MANYTOONE and not link.viewonly and link.key not in told
-        )
         # What is another value of the resource or of its row, by its name in the class.
         self.own = frozenset(stored) | reads
-        # A name that would mean two things among those that a write changes.
-        self.unclear = next(
-            (
-                name
-                for name in (*self.fields, *self.heard)
-                if name == "id" or name in schema.attributes and sources.get(name) != name
-            ),
-            None,
-        )
+
+    @cached_property
+    def links(self) -> list[Link]:
+        """The relationships to many rows, which a write can change beside the row.
+
+        Another one row is another value in a column.
+        """
+
+        many = [prop for prop in self.mapper.relationships if prop.direction is not MANYTOONE]
+        links = map(Link, many)
+        return [link for link in links if not (link.is_plain and link.name in self._told)]
+
+    @cached_property
+    def reads(self) -> dict[str | None, Reads]:
+        """What depends on other rows: attributes by their names, and the row itself.
+
+        The database changes that by the rules of its foreign keys.
+        """
+
+        tables = tables_with(self.schema, self.mapper)
+        row = Reads([*tables, *(column for table in tables for column in table.c)])
+        for table in self.tables:
+            # Of what is done to it there, a block hears anyway.
+            row.forget(table)
+        reads: dict[str | None, Reads] = {None: row}
+        for name, how in self._attributes.items():
+            source = how.statement if isinstance(how, Related) else self._selected[how]
+            if not isinstance(source, Column):
+                reads[name] = Reads([source])
+        return reads
+
+    @cached_property
+    def watched(self) -> Names:
+        """The tables in which a statement can change the row, or what is read beside it."""
+
+        beside = (*self.reads.values(), *(link.reads for link in self.links))
+        tables = (table for reads in beside for table in reads.tables.values())
+        return Names([*tables_with(self.schema, self.mapper), *tables])
+
+    @cached_property
+    def unclear(self) -> str | None:
+        """A name that would mean two things among those that a write changes."""
+
+        attributes, sources = self.schema.attributes, self._sources
+        for name in (*self.fields, *self.heard):
+            if name == "id" or name in attributes and sources.get(name) != name:
+                return name
+        for link in self.links:
+            # An attribute can have the name if it is about the same rows, by whatever relationship.
+            if link.name in attributes and link.rows.isdisjoint(self._others.get(link.name, ())):
+                return link.name
+        return None
 
     # -- One row ----------------------------------------------------------------
 

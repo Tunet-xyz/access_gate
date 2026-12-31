@@ -175,6 +175,13 @@ def _is_same(stored: object, written: object) -> bool:
 
 # -- For the adapters that store what is decided -------------------------------
 
+# How often a block decides what it stores, if that goes on to change.
+_MOST_DECISIONS: Final = 20
+_ENDLESS: Final = (
+    "What the block stores changes with each decision on it, so that none of them is on what is "
+    "stored. An audit sink, a policy or an event of the application changes it."
+)
+
 
 class _Refused(Exception):
     """Ends the transaction of a write. The denial is audited when that is over,
@@ -210,6 +217,13 @@ def _decide_written(engine: AuthorizationEngine, requests: Iterable[Authorizatio
         recorded = engine._record(request, decision)
         if not recorded.allowed:
             raise _NotAudited(recorded)
+
+
+def _are_alike(*told: Iterable[Iterable[AuthorizationRequest]]) -> bool:
+    """Whether the policies are asked the same twice."""
+
+    one, other = ([[request.to_dict() for request in part] for part in parts] for parts in told)
+    return _alike(one, other)
 
 
 def _not_decided(

@@ -53,7 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Policies can read what a write does. `action.attributes.changed` has the
     names of what it changes, and `action.attributes.previous` the attributes as
     they are stored: who may give a document away, which fields someone may
-    change, which steps a status takes.
+    change, which steps a status takes. A block compares what is behind the
+    relations of the object as well, so whoever may only change the title of a
+    team cannot add a member to it, or give one another role, whether the code
+    does that by the relation, by an object for the row between, or by a statement.
   - `write_requests()` returns the two requests, for `engine.explain()` and a
     `PolicyCase`. `"writes": true` declares such an action in a request schema.
     The log line, and OCSF and ECS events, have `resource_state` and the names in

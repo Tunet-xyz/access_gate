@@ -375,23 +375,28 @@ What else to know:
   is logged. So is one of the same table that a cascade deletes. A block can be
   inside another, and one write can open as many as you need.
 - **A bulk statement is not sent.** An `update()`, an `insert()`, a `delete()` or
-  an SQL text that writes to the table raises `RuntimeError` in a block. So it does
-  if an event of the session sends it, such as `before_flush`. If nobody has to
-  decide what such statements do to other objects, say `allow_bulk=True`. What they
-  do to the object that you name is decided all the same.
+  an SQL text that writes to the table, or to that of a subclass, raises
+  `RuntimeError` in a block. So it does if an event of the session sends it, such as
+  `before_flush`. If nobody has to decide what such statements do to other objects,
+  say `allow_bulk=True`. What they do to the object that you name is decided all the
+  same.
 - **Only the session ends the transaction.** `session.commit()` in a block is
-  decided before it happens. A `COMMIT` that you send as text would store what
-  nobody has decided yet, so it raises `RuntimeError`. The same goes for
-  creating or changing a table with MySQL, MariaDB or Oracle: they
+  decided before it happens, and what your code changes after that needs another
+  block. A `COMMIT` that you send as text would store what nobody has decided yet, so
+  it raises `RuntimeError`. The same goes for creating or changing a table with MySQL,
+  MariaDB or Oracle: they
   [store the transaction before that](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html).
 - **What the session is not told of is not decided**: what a trigger, a cascade,
   a procedure of the database or an event of a mapper does to other rows, what
-  another connection stores, and a `commit()` of the driver's own connection. A
-  link that is added from its other side is told of only if the two relationships
-  name each other in `back_populates`.
-- **Rows of other tables are not looked at.** The block reads what
-  [`related()`](filtering.md#sqlalchemy) takes from them, before and after. Who
-  may change them is a decision of its own, with a schema for them.
+  another connection stores, and a `commit()` of the driver's own connection.
+- **What an event of the session stores with the `commit()` is decided, too**, after
+  it: what it changes of an object, or adds for one. If it sends a statement by then
+  that may change what was decided, that raises `RuntimeError`.
+- **Rows of other tables are read, and not decided.** The block reads what
+  [`related()`](filtering.md#sqlalchemy) takes from them, before and after. It does so
+  with [what is linked to the object](#what-the-policies-can-ask) if your code writes
+  to one of those tables, which the application needs the right to read then. Who may
+  change such rows is a decision of its own, with a schema for them.
 - **It has to be possible to undo the block.** A connection in autocommit mode is
   refused, and so is a session that chooses a database for each object. A MySQL
   table without transactions (MyISAM) keeps what was refused. Python's SQLite
@@ -402,7 +407,9 @@ What else to know:
 - **Only the database is undone.** Send mail and start tasks after the `commit()`.
 - **The audit sink hears of a denial after the block is undone.** One that writes
   with the session of the request still loses it if the request then ends without a
-  `commit()`. Give it a session of its own.
+  `commit()`. Give it a session of its own. If it has to share that of the request,
+  let it `add()` its events and do no more: a `commit()` there is refused, and the
+  write with it.
 - **The [route audit](route-audit.md) lists such a route**, as one whose handler
   stores in a block of the write it is given. That it does so is for a test to
   show: one with a request that names another tenant.
@@ -496,9 +503,19 @@ those in `changed=`.
   `changed` has that name, and the relation's as well if its rows hold more than the
   two keys. Rows that point to the object with a foreign key, and are no part of such a
   relation, are objects of their own.
-- **With SQLAlchemy** a relationship has changed, whether many-to-many or
-  one-to-many, if your code has added an object to it or removed one. What changes in
-  that object is not told, so the role in a `Membership` needs a decision of its own.
+- **With SQLAlchemy** a relationship to many rows has changed if there are others behind
+  it than before, however your code does that: with `team.members.append()`, by
+  creating a `Membership`, by a statement, by deleting a member, or by a cascade that
+  the foreign keys of your models name (`ondelete`, `onupdate`).
+  - Rows that link two objects count with all that they hold, such as a role: those of
+    a `secondary` table, and association objects. Those are the objects of a class whose
+    primary key or unique constraint consists of foreign keys, such as `team_id` and
+    `person_id`.
+  - Of other objects it counts which ones they are. What changes in them needs a
+    decision of its own, or an attribute such as `related(Team.members, Member.role)`.
+  - A relationship with `viewonly=True` is told like any other, so a list of what may
+    change names it, too. If there are more than 10,000 rows, a relationship counts as
+    changed by any statement that may change them.
 - **A field that changes with every write** is left out if the model says so: one with
   `auto_now` in Django, one with `onupdate` and the `version_id_col` in SQLAlchemy. If
   your own code sets it, as some do with a version number, it is in `changed`, and a

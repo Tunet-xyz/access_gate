@@ -130,7 +130,7 @@ class Reader(Base):
     id = mapped_column(Integer, primary_key=True)
     active = mapped_column(Integer, default=1)
     shared = relationship("Memo", secondary=shares, back_populates="readers")
-    # The same rows, of which the memo is not told.
+    # The same rows, in a relationship that does not say so.
     unheard = relationship("Memo", secondary=shares, overlaps="shared,readers")
 
 
@@ -770,7 +770,7 @@ def test_links_that_are_an_attribute_have_changed_if_the_attribute_has(db: Sessi
     with guarded(UPDATE, trail, schema=schema)(db, Memo, 1) as memo:
         memo.readers.append(db.get(Reader, 3))
     with guarded(UPDATE, trail, schema=schema)(db, Memo, 1) as memo:
-        # The memo is not told of this one.
+        # From the other side, by a relationship that the one of the memo does not know.
         held(db.get(Reader, 2)).unheard.append(memo)
     with guarded(UPDATE, trail, schema=schema)(db, Memo, 1) as memo:
         db.execute(shares.delete())
@@ -2123,6 +2123,23 @@ def test_a_statement_deletes_an_object_before_the_session_has_stored_any(db: Ses
     assert trail.told == [("1", True, "roles", "written")]
 
 
+def test_a_statement_that_writes_to_several_tables(db: Session) -> None:
+    """Of the first one the block only has to hear, and the second one is its own."""
+
+    for statement in (
+        text("UPDATE write_note, write_memo SET title = 'x'"),
+        text("UPDATE write_memo, write_note SET title = 'x'"),
+        sa.delete(Note.__table__).add_cte(update(Memo.__table__).values(title="x").cte("all")),
+    ):
+        with (
+            pytest.raises(RuntimeError, match="A statement writes to 'write_memo'"),
+            guarded()(db, Memo, 1),
+        ):
+            db.execute(statement)
+    db.commit()
+    assert titles(db) == AT_FIRST
+
+
 def test_the_innermost_block_about_a_table_says_who_decides_statements(db: Session) -> None:
     everything = update(Memo.__table__).values(title="all")
     refused = pytest.raises(RuntimeError, match="A statement writes to 'write_memo'")
@@ -2153,27 +2170,118 @@ def test_the_innermost_block_about_a_table_says_who_decides_statements(db: Sessi
 
 
 @pytest.mark.parametrize("ends", ["the block", "commit()"])
-def test_nothing_changes_what_the_block_has_decided(db: Session, ends: str) -> None:
+@pytest.mark.parametrize("key", [None, 1, 6])
+@pytest.mark.parametrize(
+    ("statement", "table"),
+    [
+        pytest.param(
+            update(Memo.__table__).values(tenant="globex"), "write_memo", id="of the class"
+        ),
+        # Of what a subclass adds, the schema says nothing. But the object has it.
+        pytest.param(update(Report.__table__).values(pages=99), "write_report", id="of a subclass"),
+        pytest.param(text("UPDATE write_report SET pages = 99"), "write_report", id="text()"),
+    ],
+)
+def test_nothing_changes_what_the_block_has_decided(
+    db: Session, statement: Any, table: str, key: int | None, ends: str
+) -> None:
     """Not even an event of the application between that and the end of the transaction."""
 
     def send(session: Session) -> None:
         if session is db:
-            db.connection().execute(update(Memo.__table__).values(tenant="globex"))
+            db.connection().execute(statement)
 
     # After those that the block has.
     event.listen(Session, "before_commit", send)
     try:
         with (
-            pytest.raises(RuntimeError, match="A statement writes to 'write_memo'"),
-            guarded(allow_bulk=True)(db, Memo, 1) as memo,
+            pytest.raises(RuntimeError, match=f"'{table}' after the block has decided what it"),
+            guarded(allow_bulk=True)(db, *() if key is None else (Memo, key)) as memo,
         ):
-            memo.title = "new"
+            if key is None:
+                db.add(Report(id=9, tenant="acme"))
+            else:
+                memo.title = "new"
             if ends == "commit()":
                 db.commit()
     finally:
         event.remove(Session, "before_commit", send)
     db.rollback()
     assert rows(db)[1] == ("acme", 7, "draft", "one") and titles(db) == AT_FIRST
+    assert db.scalars(select(Report.pages)).all() == [10]
+
+
+@pytest.mark.parametrize("ends", ["commit", "rollback"])
+def test_a_statement_after_the_transaction_of_the_block(db: Session, ends: str) -> None:
+    """Nobody would decide what it does to the object of the block."""
+
+    for statement in (
+        update(Memo).values(tenant="globex"),
+        update(Report.__table__).values(pages=99),
+        text("UPDATE write_memo SET tenant = 'globex'"),
+    ):
+        for allow_bulk in (False, True):
+            with (
+                pytest.raises(RuntimeError, match="The code writes to 'write_.*' after it has end"),
+                guarded(allow_bulk=allow_bulk)(db, Memo, 6),
+            ):
+                getattr(db, ends)()
+                db.execute(statement)
+            db.rollback()
+    assert rows(db)[6][0] == "acme" and db.scalars(select(Report.pages)).all() == [10]
+    # In a block of its own, somebody does.
+    trail = Trail()
+    with guarded()(db, Memo, 1):
+        getattr(db, ends)()
+        with guarded(UPDATE, trail, allow_bulk=True)(db, Memo, 6):
+            db.execute(update(Report.__table__).values(pages=99))
+    assert names(trail) == ("pages",)
+
+
+def test_a_statement_after_the_savepoint_of_a_block_in_another_one(db: Session) -> None:
+    """The one around it goes on, and says what may be sent."""
+
+    everything = update(Memo.__table__).values(title="all")
+    strict, free = guarded(), guarded(allow_bulk=True)
+    with strict(db, Memo, 1), free(db, Memo, 3):
+        db.get_nested_transaction().rollback()
+        with pytest.raises(RuntimeError, match="or run the statement outside"):
+            db.execute(everything)
+    db.commit()
+    assert titles(db) == AT_FIRST
+    with free(db, Memo, 1), strict(db, Memo, 3):
+        db.get_nested_transaction().rollback()
+        db.execute(everything)
+    db.commit()
+    assert set(titles(db).values()) == {"all"}
+
+
+def test_objects_of_two_classes_with_one_table(db: Session) -> None:
+    """A schema of columns does not say of which classes its objects are."""
+
+    class Local(DeclarativeBase):
+        pass
+
+    class Plain(Local):
+        __table__ = Memo.__table__
+        __mapper_args__ = {
+            "include_properties": ["id", "form", "tenant", "revision"],
+            "version_id_col": Memo.__table__.c.revision,
+        }
+
+    schema = columns_schema({"tenant_id": Memo.__table__.c.tenant}, kind="memo")
+    late = [lambda: db.execute(update(Report.__table__).values(pages=99))]
+    event.listen(db, "before_commit", lambda _: late.pop()() if late else None)
+    with (
+        pytest.raises(RuntimeError, match="'write_report' after the block has decided"),
+        guarded(CREATE, schema=schema, allow_bulk=True)(db),
+    ):
+        # Only the first of them knows that a memo can be a report.
+        for new in (Report(id=9, tenant="acme"), Plain(id=10, tenant="acme", form="memo")):
+            db.add(new)
+            db.flush()
+    db.rollback()
+    assert 9 not in titles(db) and 10 not in titles(db)
 
 
 # -- Statements that end the transaction ------------------------------------------------
@@ -2449,6 +2557,79 @@ def test_a_schema_with_columns_of_two_tables(db: Session) -> None:
         ):
             pass
     assert not db.in_nested_transaction()
+
+
+@pytest.mark.parametrize("how", ["with_polymorphic", "polymorphic_load"])
+def test_a_class_that_is_loaded_together_with_its_subclasses(db: Session, how: str) -> None:
+    """A query for its attributes selects from their tables too, and it is about its own."""
+
+    class Local(DeclarativeBase):
+        metadata = Base.metadata
+
+    is_theirs = how == "polymorphic_load"
+
+    class Paper(Local):
+        __table__ = Memo.__table__
+        __mapper_args__ = {
+            "polymorphic_on": Memo.__table__.c.form,
+            "polymorphic_identity": "memo",
+            "include_properties": ["id", "form", "tenant", "title", "revision"],
+            "version_id_col": Memo.__table__.c.revision,
+        } | ({} if is_theirs else {"with_polymorphic": "*"})
+
+        notes = relationship(Note, overlaps="notes")
+
+    class Study(Paper):
+        __table__ = Report.__table__
+        __mapper_args__ = {"polymorphic_identity": "report"} | (
+            {"polymorphic_load": "inline"} if is_theirs else {}
+        )
+
+    papers = columns_schema(
+        {"tenant_id": Paper.tenant, "notes": related(Paper.notes)}, kind="memo", text=["notes"]
+    )
+    assert "write_report" in str(select(Paper.tenant))
+    trail = Trail()
+    with guarded(UPDATE, trail, schema=papers)(db, Paper, 1) as paper:
+        paper.title = "new"
+    with guarded(UPDATE, trail, schema=papers)(db, Paper, 6) as study:
+        study.pages = 11
+    assert [request.resource for request, _ in trail.records] == [
+        object_resource(paper, papers),
+        object_resource(study, papers),
+    ]
+    assert trail.records[0][0].resource.attributes == {"tenant_id": "acme", "notes": ("1",)}
+    assert [request.action_attributes["changed"] for request, _ in trail.records] == [
+        ("title",),
+        ("pages",),
+    ]
+    for key, kind in ((1, Paper), (6, Study)):
+        with (
+            pytest.raises(AuthorizationDenied),
+            guarded(UPDATE, trail, schema=papers)(db, kind, key) as paper,
+        ):
+            paper.tenant = "globex"
+    with (
+        pytest.raises(RuntimeError, match="A statement writes to 'write_memo'"),
+        guarded(UPDATE, trail, schema=papers)(db, Paper, 1),
+    ):
+        db.execute(update(Paper).values(tenant="globex"))
+    # What a subclass adds has a table of its own, and is a part of the object all the same.
+    with (
+        pytest.raises(RuntimeError, match="A statement writes to 'write_report'"),
+        guarded(UPDATE, trail, schema=papers)(db, Paper, 1),
+    ):
+        db.execute(update(Study.__table__).values(pages=12))
+    for key, changed in ((1, ()), (6, ("pages",))):
+        with guarded(UPDATE, trail, schema=papers, allow_bulk=True)(db, Paper, key):
+            db.execute(update(Study.__table__).values(pages=Study.__table__.c.pages + 1))
+        assert trail.records[-1][0].action_attributes["changed"] == changed
+    with pytest.raises(AuthorizationDenied), guarded(CREATE, trail, schema=papers)(db):
+        db.add(Study(id=9, tenant="globex"))
+    with guarded(CREATE, trail, schema=papers)(db):
+        db.add(Study(id=9, tenant="acme"))
+    db.commit()
+    assert rows(db)[9][0] == "acme" and rows(db)[1] == ("acme", 7, "draft", "new")
 
 
 def test_a_schema_of_the_columns_of_a_table(db: Session) -> None:

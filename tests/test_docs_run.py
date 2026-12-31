@@ -2110,6 +2110,16 @@ def test_the_guide_to_writes_without_a_framework(tmp_path: Path) -> None:
         assert [each.status for each in session.query(store.Document)] == ["archived", "draft"]
 
 
+def test_the_guide_to_writes_names_the_number_of_rows_that_are_compared() -> None:
+    pytest.importorskip("django")
+    pytest.importorskip("sqlalchemy")
+    from access_gate.adapters import _django_writes, _sqlalchemy_objects
+
+    most = [_django_writes._MOST_LINKS, _sqlalchemy_objects._MOST_ROWS]
+    guide = (ROOT / WRITES).read_text(encoding="utf-8")
+    assert re.findall(r"more\s+than ([0-9,]+)(?: such)? rows", guide) == [f"{n:,}" for n in most]
+
+
 def test_the_guide_to_writes_on_ones_own_account(
     stored: Any, caplog: pytest.LogCaptureFixture
 ) -> None:

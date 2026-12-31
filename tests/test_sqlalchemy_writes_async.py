@@ -13,7 +13,7 @@ import pytest
 sa = pytest.importorskip("sqlalchemy")
 pytest.importorskip("greenlet")
 
-from sqlalchemy import select, update  # noqa: E402
+from sqlalchemy import insert, select, update  # noqa: E402
 from sqlalchemy.exc import NoResultFound, PendingRollbackError  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncEngine,
@@ -32,11 +32,13 @@ from stored_papers import (  # noqa: E402
     Base,
     Paper,
     Person,
+    Seal,
     Trail,
     address,
     fill,
     for_asyncio,
     gate,
+    shares,
     stored,
 )
 
@@ -245,6 +247,29 @@ def test_related_rows_are_read_in_the_transaction_of_the_block(database: Any) ->
     )
     assert request.action_attributes["changed"] == ("readers",)
     assert request.action_attributes["previous"]["readers"] == ()
+
+
+def test_whatever_changes_what_is_linked_is_told(database: Any) -> None:
+    """The block reads that beside the statements that the code awaits."""
+
+    trail = Trail()
+
+    async def scenario(engine: AsyncEngine) -> None:
+        write = guarded(UPDATE, trail)
+        async with AsyncSession(engine) as session:
+            async with write(session, Paper, 1):
+                await session.execute(insert(Seal).values(paper_id=1, color="blue"))
+            async with write(session, Paper, 1):
+                await session.execute(insert(Seal).values(paper_id=2, color="blue"))
+            async with write(session, Paper, 1):
+                session.add(Seal(paper_id=1, color="green"))
+            async with write(session, Paper, 1):
+                await session.execute(shares.insert().values(paper_id=1, person_id=8))
+            await session.commit()
+
+    run(database, scenario)
+    changed = [request.action_attributes["changed"] for request, _ in trail.records]
+    assert changed == [("seal",), (), ("seal",), ("readers",)]
 
 
 def test_the_policies_run_on_the_event_loop(database: Any) -> None:
