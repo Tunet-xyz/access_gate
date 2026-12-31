@@ -38,7 +38,10 @@ from ..exceptions import AuthorizationDenied
 from ..filtering import _refused_anyway
 from ..types import _STORED, AuthorizationRequest, Decision, Resource
 from ..writes import (
+    _ENDLESS,
+    _MOST_DECISIONS,
     _alike,
+    _are_alike,
     _check_free,
     _decide_written,
     _not_decided,
@@ -76,6 +79,7 @@ from ._statements import (
     read,
     savepoint_in,
     shown,
+    words_read,
 )
 from .django_orm import ModelSchema, _resource
 
@@ -204,6 +208,10 @@ class Write:
         self.rows: set[Row] = set()
         self._strays: list[_Stray] = []
         self._told: list[_Refused] = []
+        # The words of what a decision has read, and whether what it was about may be
+        # another by now.
+        self._read: set[str] | None = None
+        self._is_touched = False
         self.is_open = False
         self.connection: Any = None
         # Of all connections, if no other write is around this one.
@@ -463,11 +471,19 @@ class Write:
         self._strays.append(stray)
         self._listener.noted(partial(self._strays.remove, stray))
 
-    def note_links(self, word: str) -> None:
-        """Rows of a table are about to change, which can be the one behind links of an object."""
+    def reads(self, text: str) -> None:
+        """A statement is sent that stores nothing."""
 
+        if self._read is not None:
+            self._read |= words_read(text, self.connection.vendor)
+
+    def touch(self, word: str) -> None:
+        """Rows of a table are about to change, which can be those behind links of an object."""
+
+        self._is_touched |= word in self.tables or word in (self._read or ())
         for key, named in self._named.items():
             for link in named.links.get(word, ()):
+                self._is_touched = True
                 if link not in named.linked:
                     self._note(named.linked, link, self._linked(link, self._found_by(key)))
 
@@ -493,8 +509,33 @@ class Write:
     def settle(self) -> bool:
         """Decide what the write has made of the objects. Returns whether it stored any.
 
-        Raises for the first that it may not store, which undoes them all.
+        Raises for the first that it may not store, which undoes them all. It decides
+        again if something was stored meanwhile that it may be about: by an audit sink,
+        by a policy, or by what makes the resource.
         """
+
+        allowed = None
+        try:
+            for _ in range(_MOST_DECISIONS):
+                self._read, self._is_touched = set(), False
+                requests, deleted = self._stores()
+                told = requests, [named.request for named in deleted]
+                if allowed is None or not _are_alike(allowed, told):
+                    _decide_written(self._engine, requests)
+                    for named in deleted:
+                        # Nothing is stored, so the decision on what was is that on the write.
+                        recorded = self._engine._record(named.request, named.decision)
+                        if not recorded.allowed:
+                            raise _NotAudited(recorded)
+                    allowed = told
+                if not self._is_touched:
+                    return bool(requests or deleted)
+        finally:
+            self._read = None
+        raise RuntimeError(_ENDLESS)
+
+    def _stores(self) -> tuple[list[AuthorizationRequest], list[_Named]]:
+        """What is stored now: the request for each object, and those that are deleted."""
 
         heard = self._listener.heard
         for save in [save for save in self._listener.saves if save.write is self]:
@@ -511,7 +552,7 @@ class Write:
             ]
         if strays:
             raise self._undecided(strays[0])
-        requests, deleted = [], []
+        requests, deleted = list[AuthorizationRequest](), list[_Named]()
         for key, named in self._named.items():
             found = self._found_by(key)
             row = self._row(type(named.row), found)
@@ -531,13 +572,7 @@ class Write:
                 requests.append(_written(self._asked, None, self._resource(stored)))
         if self._listener.heard == heard and (self._named or self._created):
             raise RuntimeError(_NOT_HEARD.format(self.alias))
-        _decide_written(self._engine, requests)
-        for named in deleted:
-            # Nothing is stored, so the decision on what was is that on the write.
-            recorded = self._engine._record(named.request, named.decision)
-            if not recorded.allowed:
-                raise _NotAudited(recorded)
-        return bool(requests or deleted)
+        return requests, deleted
 
     def _changed(self, named: _Named, row: Any, key: dict[str, object]) -> AuthorizationRequest:
         changed = {
@@ -861,6 +896,8 @@ class _Listener:
         self.heard += 1
         text = _text(sql, self.connection)
         if not may_change(text):
+            for write in self.writes():
+                write.reads(text)
             return execute(sql, params, many, context)
         statement = read(text, self.connection.vendor)
         if statement.is_ending and self.writes():
@@ -889,7 +926,7 @@ class _Listener:
         """What to note of a statement for a table once it is done. Raises if it may not be sent."""
 
         for write in self.writes():
-            write.note_links(word)
+            write.touch(word)
         table = self._table(word)
         if table is None:
             return

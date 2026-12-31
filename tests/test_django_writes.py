@@ -6,8 +6,9 @@ import logging
 import math
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from functools import partial
+from itertools import count
 from typing import Any
 
 import pytest
@@ -1724,6 +1725,218 @@ def test_a_sink_that_writes_to_the_same_database() -> None:
     ):
         pytest.fail("the block ran")
     assert events() == [(UPDATE, False)]
+
+
+class Auditing(Trail):
+    """A sink that does something in the transaction for each write that is allowed."""
+
+    def __init__(self, act: Callable[[], object], times: int = 1) -> None:
+        super().__init__()
+        self.act, self.left = act, times
+
+    def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+        super().record(request, decision)
+        if decision.allowed and self.left:
+            self.left -= 1
+            self.act()
+
+
+def undo() -> None:
+    with suppress(LookupError), transaction.atomic():
+        Essay.objects.filter(pk=1).update(tenant="globex")
+        raise LookupError
+
+
+# What a sink does to essay 1, whose status is changed, or to others: the names that a second
+# decision is told, if it takes one, and the policy that refuses it.
+AUDITS: dict[str, tuple[Callable[[], object], tuple[str, ...] | None, str | None]] = {
+    "stores its event": (
+        lambda: Event.objects.create(action="x", allowed=True),
+        None,
+        None,
+    ),
+    "changes nothing": (lambda: Essay.objects.filter(pk=1).update(owner=7), None, None),
+    "undoes it": (undo, None, None),
+    "sets a field": (
+        lambda: Essay.objects.filter(pk=1).update(title="late"),
+        ("status", "title"),
+        None,
+    ),
+    "adds a link": (
+        lambda: Essay.objects.get(pk=1).readers.add(2),
+        ("readers", "status"),
+        None,
+    ),
+    "adds a row that links": (
+        lambda: Review.objects.create(essay_id=1, reader_id=2),
+        ("judges", "status"),
+        None,
+    ),
+    "moves it": (
+        lambda: Essay.objects.filter(pk=1).update(tenant="globex"),
+        ("status", "tenant_id"),
+        "tenant",
+    ),
+    "saves it for someone else": (
+        lambda: saving(owner=8)(Essay.objects.get(pk=1)),
+        ("owner_id", "status"),
+        "owner",
+    ),
+    "changes another": (
+        lambda: Essay.objects.filter(pk=2).update(title="late"),
+        None,
+        "access_gate.write",
+    ),
+    "changes what a subclass adds to another": (
+        lambda: Thesis.objects.filter(pk=9).update(university="late"),
+        None,
+        "access_gate.write",
+    ),
+    "creates another": (
+        lambda: Essay.objects.create(tenant="acme", owner=7),
+        None,
+        "access_gate.write",
+    ),
+    "deletes it": (lambda: Essay.objects.get(pk=1).delete(), None, "access_gate.write"),
+}
+
+
+@pytest.mark.parametrize(("act", "changed", "policy"), AUDITS.values(), ids=AUDITS)
+def test_what_a_sink_stores_after_the_decision_is_decided_too(
+    act: Callable[[], object], changed: tuple[str, ...] | None, policy: str | None
+) -> None:
+    Thesis(id=9, tenant="acme", owner=7).save()
+    trail, essay = Auditing(act), Essay.objects.get(pk=1)
+
+    with (
+        nullcontext() if policy is None else pytest.raises(PermissionDenied) as refused,
+        gate(trail=trail).writing(ask(), UPDATE, ESSAYS, essay),
+    ):
+        saving(status="final")(essay)
+
+    # The first decision allowed the write, and was on another one.
+    assert trail.records[0][1].allowed and trail.inside[0]
+    assert trail.records[0][0].action_attributes["changed"] == ("status",)
+    if changed is not None:
+        assert len(trail.records) == 2 and trail.changed() == changed
+    if policy is None:
+        assert len(trail.records) == (1 if changed is None else 2)
+        assert stored()["status"] == "final"
+    else:
+        assert len(trail.records) == 2 and trail.inside[1] is False
+        assert refused.value.decision == trail.records[1][1]
+        assert refused.value.decision.policy == policy
+        assert stored() == {"tenant": "acme", "owner": 7, "status": "draft", "title": "one"}
+        assert Essay.objects.count() == 4 and not Essay.objects.filter(title="late").exists()
+        assert Thesis.objects.get(pk=9).university == ""
+
+
+def test_what_a_sink_stores_after_the_decision_on_a_new_object() -> None:
+    schema = model_schema(
+        Essay, kind="essay", attributes={"tenant_id": "tenant", "reader_ids": "readers"}
+    )
+
+    def write(act: Callable[[Essay], object]) -> Trail:
+        trail = Auditing(lambda: act(Essay.objects.get(title="new")))
+        with gate(TENANT, ANYTHING, trail=trail).writing(ask(), CREATE, schema):
+            Essay.objects.create(tenant="acme", title="new")
+        return trail
+
+    assert len(write(lambda essay: Event.objects.create(action="x", allowed=True)).records) == 1
+    Essay.objects.filter(title="new").delete()
+    # It is no attribute, so there is nothing that the policies could tell apart.
+    assert len(write(lambda essay: Essay.objects.filter(pk=essay.pk).update(owner=8)).records) == 1
+    Essay.objects.filter(title="new").delete()
+    # The rows of another table, which the resource is read from.
+    trail = write(lambda essay: essay.readers.add(1))
+    assert [request.resource.attributes["reader_ids"] for request, _ in trail.records] == [(), (1,)]
+    Essay.objects.filter(title="new").delete()
+    # One that it creates is decided as well.
+    trail = write(lambda essay: Essay.objects.create(tenant="acme"))
+    assert len({request.resource.identifier for request, _ in trail.records}) == 2
+    Essay.objects.filter(title="new").delete()
+    for act in (
+        lambda essay: Essay.objects.filter(pk=essay.pk).update(tenant="globex"),
+        lambda essay: Essay.objects.create(tenant="globex"),
+    ):
+        before = Essay.objects.count()
+        with pytest.raises(PermissionDenied) as refused:
+            write(act)
+        assert refused.value.decision.policy == "tenant" and Essay.objects.count() == before
+
+
+def test_what_a_sink_leaves_of_an_object_that_is_deleted() -> None:
+    def write(act: Callable[[], object]) -> Trail:
+        trail, essay = Auditing(act), Essay.objects.get(pk=1)
+        with gate(trail=trail).writing(ask(), UPDATE, ESSAYS, essay, deletes=True):
+            essay.delete()
+        return trail
+
+    # It stores it again, for someone else.
+    with pytest.raises(PermissionDenied) as refused:
+        write(lambda: Essay(id=1, tenant="acme", owner=8).save(force_insert=True))
+    assert refused.value.decision.policy == "owner" and stored()["owner"] == 7
+    trail = write(lambda: Essay(id=1, tenant="acme", owner=7, title="again").save())
+    assert [one.action_attributes.get("changed") for one, _ in trail.records] == [(), ("title",)]
+    assert stored()["title"] == "again"
+    trail = write(lambda: Event.objects.create(action="x", allowed=True))
+    assert len(trail.records) == 1 and not Essay.objects.filter(pk=1).exists()
+
+
+def test_what_a_policy_stores_while_it_decides() -> None:
+    def notes(request: AuthorizationRequest) -> Decision:
+        if request.action_attributes["changed"]:
+            Essay.objects.filter(pk=1).update(title="seen")
+        return Decision.allow("Fine.")
+
+    trail, essay = Trail(), Essay.objects.get(pk=1)
+    with gate(FunctionPolicy("notes", notes), trail=trail).writing(ask(), UPDATE, ESSAYS, essay):
+        saving(status="final")(essay)
+
+    told = [request.action_attributes["changed"] for request, _ in trail.records]
+    assert told == [("status",), ("status", "title")] and stored()["title"] == "seen"
+
+
+def test_a_sink_that_changes_the_object_with_each_decision() -> None:
+    owners, essay = count(100), Essay.objects.get(pk=1)
+    trail = Auditing(lambda: Essay.objects.filter(pk=1).update(owner=next(owners)), 1_000)
+
+    with (
+        pytest.raises(RuntimeError, match="changes with each decision on it"),
+        gate(ANYTHING, trail=trail).writing(ask(), UPDATE, ESSAYS, essay),
+    ):
+        saving(title="new")(essay)
+
+    assert len(trail.records) == 20
+    assert stored() == {"tenant": "acme", "owner": 7, "status": "draft", "title": "one"}
+
+
+def test_what_a_sink_does_to_the_object_of_a_block_around_it() -> None:
+    trail, essay = Trail(), Essay.objects.get(pk=1)
+    inside = Auditing(lambda: Essay.objects.filter(pk=1).update(title="late"))
+    readers = model_schema(Reader, kind="reader", attributes={"name": "name"})
+
+    with gate(trail=trail).writing(ask(), UPDATE, ESSAYS, essay):
+        reader = Reader.objects.get(pk=1)
+        with gate(ANYTHING, trail=inside).writing(ask(), UPDATE, readers, reader):
+            reader.name = "new"
+            reader.save()
+
+    # It has nothing to do with the object that is decided there.
+    assert len(inside.records) == 1
+    assert trail.changed() == ("title",) and len(trail.records) == 1
+
+
+def test_a_sink_that_stores_its_events_costs_the_block_nothing_more() -> None:
+    def statements(trail: Trail) -> list[str]:
+        essay = Essay.objects.get(pk=1)
+        with CaptureQueriesContext(connection) as sent:
+            with gate(trail=trail).writing(ask(), UPDATE, ESSAYS, essay):
+                saving(title="new")(essay)
+        return [query["sql"] for query in sent if "event" not in query["sql"]]
+
+    stores = Auditing(lambda: Event.objects.create(action="x", allowed=True))
+    assert len(statements(stores)) == len(statements(Trail())) and Event.objects.count() == 1
 
 
 def test_what_waits_for_the_commit_happens_only_if_the_write_is_allowed() -> None:

@@ -188,7 +188,9 @@ each in a block of its own.
 - **The audit sink hears of a denial after the rollback**, so that one that
   writes to the same database keeps it. With `ATOMIC_REQUESTS` the request is one
   transaction, and what the sink wrote goes with it when the request fails. Write
-  the audit trail somewhere else.
+  the audit trail somewhere else. Of an allow the sink hears before the commit, so if
+  it changes the object then, such as a counter, the block decides that too, and the
+  sink hears of it again.
 - **The [route audit](route-audit.md) cannot see a block inside a view.** Put
   `@checks_inside("document:update")` on the view, and it is listed as declared.
 - The block is synchronous, as Django's transactions are. In an asynchronous
@@ -686,8 +688,10 @@ If you [declare what a request holds](request-schema.md#actions-that-write), say
 Each object that is written is one decision for the audit sink: the denial, or
 the allow of what is stored now, or of what was if the object is deleted. An allow is
 recorded before the transaction is committed, so it stays in the trail if the
-database then refuses the commit. The metadata of a decision have `resource_state`,
-which is `"stored"` or `"written"`, and
+database then refuses the commit. If something changes the object between the two, there
+is a second one: an audit sink that writes in the same transaction, or an event of a
+SQLAlchemy session. One that changes it with each decision raises `RuntimeError`. The
+metadata of a decision have `resource_state`, which is `"stored"` or `"written"`, and
 [the log line](observability.md#a-log-line-for-each-decision) has that and the
 names in `changed`. No value that was stored is logged, before or after. A denial
 with `"written"` is someone who may change the resource and tried to make

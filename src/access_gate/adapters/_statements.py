@@ -182,6 +182,13 @@ def _read(text: str, database: str) -> Statement:
 _read_again = lru_cache(maxsize=512)(_read)
 
 
+@lru_cache(maxsize=512)
+def words_read(text: str, database: str) -> frozenset[str]:
+    """The words of a statement, which are those for the tables that it reads, and more."""
+
+    return frozenset(words_in(bare(text, database)))
+
+
 def _writings(text: str) -> Iterator[Writing]:
     before = 0
     for part in text.split(";"):

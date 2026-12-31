@@ -754,6 +754,42 @@ def test_the_resource_is_made_of_what_a_new_object_has_become(nested: bool) -> N
     assert [line[2:] for line in trail.lines()] == [("written", None)] * (1 + nested)
 
 
+def test_an_audit_sink_that_changes_the_object_after_the_decision() -> None:
+    """In the transaction of the view, whose block decides what is stored in the end."""
+
+    class Changing(Trail):
+        def __init__(self, **values: Any) -> None:
+            super().__init__()
+            self.values = values
+
+        def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+            super().record(request, decision)
+            if decision.allowed:
+                Dossier.objects.filter(pk=1).update(**self.values)
+
+    written = (UPDATE, "1", "written", None)
+    cabinet = Cabinet.objects.create(tenant="acme")
+    for values, changed in (
+        # Of the title the policies know that it changes, and have allowed that.
+        ({"title": "late"}, [("title",)]),
+        ({"cabinet": cabinet}, [("title",), ("cabinet", "title")]),
+    ):
+        trail = Changing(**values)
+        view, _ = traced(access_gate_authorizer=authorizer(trail))
+        assert ask("patch", view, 1, title="new").status_code == 200
+        assert [request.action_attributes["changed"] for request, _ in trail.records] == changed
+        assert trail.lines() == [written] * len(changed) and all(trail.inside)
+        assert Dossier.objects.filter(pk=1, **values).exists()
+        Dossier.objects.filter(pk=1).update(title="late", cabinet=None)
+
+    trail = Changing(tenant="globex")
+    view, _ = traced(access_gate_authorizer=authorizer(trail))
+    response = ask("patch", view, 1, title="new")
+    assert response.status_code == 403 and response.data == DENIED
+    assert stored() == ("acme", 7, "late")
+    assert trail.lines() == [written, (UPDATE, "1", "written", "tenant")]
+
+
 def test_an_error_in_the_handler_undoes_it() -> None:
     def broken(self: Any, request: Any) -> None:
         dossier = self.get_object()

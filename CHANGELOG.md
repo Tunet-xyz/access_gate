@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     decide what it does to other objects, and the route audit reports that. What
     would end the transaction before the decision always raises, such as a
     `COMMIT` that is sent as text or, on MySQL, a `CREATE TABLE`.
+  - Nothing changes what a block has decided until it is stored. What an audit
+    sink or an event of a SQLAlchemy session still does to the object is decided as
+    well, and refused if the policies deny it.
   - `check_write()` of the Django, FastAPI and Flask authorizers, and
     `acheck_write()` for asynchronous Django views, decide the two states that
     they are given.
