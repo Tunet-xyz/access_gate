@@ -392,6 +392,16 @@ the attribute belongs to and the condition that relates the rows to it:
 MEMBERS = related(Document, members.c.user_id, members.c.project_id == Document.project_id)
 ```
 
+A column of a mapped class is about the rows of that class only. If `Grant` and
+`GrantRequest` are in one table, `related(Document, Grant.user_id, Grant.document_id == Document.id)`
+does not count the requests, and neither does a relationship to `Grant`. To name
+other rows of the class that the attribute belongs to, such as the folder above a
+folder, use `aliased(Folder)`. Each table that `related()` reads needs a condition
+that relates its rows to the object, or to other rows that are. Without one, all of
+them would count for every object, so `related()` raises `ValueError`. It does the same
+for a query in a condition that names the class of the object, unless you call
+`.correlate(Document)` of it: SQLAlchemy would take that for a query about all documents.
+
 `filter_select()` raises `ValueError` if the statement does not select from the
 table that a column is of. `select(aliased(Document))` is such a statement: the
 columns of `Document` say nothing about the rows of the alias, and a subquery
@@ -424,9 +434,9 @@ def may_read(subject, document):
   `DOCUMENTS.resource({"owner_id": row.owner_id, ...}, row.id)`.
 
 **Some applications add a condition to all of their queries**, for rows that are
-marked as deleted, with `with_loader_criteria()`. It reaches the related rows of a
-filter with SQLAlchemy 2.1 and not with 2.0. So give it to `related()` as well, as
-`Share.revoked.is_(False)` is above.
+marked as deleted, with `with_loader_criteria()`. Whether it reaches the related rows
+of a filter depends on how you name them, and on the version of SQLAlchemy. So give it
+to `related()` as well, as `Share.revoked.is_(False)` is above.
 
 ### Which columns
 

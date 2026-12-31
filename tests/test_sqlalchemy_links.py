@@ -75,6 +75,7 @@ from access_gate.adapters import _sqlalchemy_objects  # noqa: E402
 from access_gate.adapters.sqlalchemy import (  # noqa: E402
     GuardedWrite,
     columns_schema,
+    object_resource,
     related,
 )
 
@@ -1780,6 +1781,66 @@ def test_a_related_value_that_an_event_changes_after_the_decision(
     db.commit()
     assert db.scalars(select(Team.name)).all() == [""] * 4
     assert db.scalars(select(func.count()).select_from(Member)).one() == 3
+
+
+@pytest.mark.parametrize(
+    ("bugs", "changed"),
+    [
+        (related(Team.bugs), ("bug_ids",)),
+        (related(Team, Bug.id, Bug.team_id == Team.id), ("bug_ids", "bugs")),
+        (related(Team, Task.id, Bug.team_id == Team.id), ("bug_ids", "bugs")),
+        (
+            related(Team, Person.id, Person.id == Bug.person_id, Bug.team_id == Team.id),
+            ("bug_ids", "bugs"),
+        ),
+    ],
+    ids=["a relationship", "a condition", "the class above", "two classes"],
+)
+def test_rows_that_become_ones_of_another_class(
+    db: Session, bugs: Any, changed: tuple[str, ...]
+) -> None:
+    """What tells the classes of a table apart is read as well, whoever adds it to the query."""
+
+    schema = columns_schema({"tenant_id": Team.tenant, "bug_ids": bugs}, kind="team")
+    tasks = Task.__table__
+    becomes = update(tasks).where(tasks.c.id == 2).values(kind="bug")
+    trail = Trail()
+    with guarded(trail, schema=schema)(db, Team, 1):
+        db.execute(becomes)
+    assert trail.attributes == [{"tenant_id": "acme", "bug_ids": (2,)}]
+    assert trail.changed == [changed]
+    db.rollback()
+    event.listen(db, "before_commit", lambda _: db.execute(becomes))
+    with (
+        pytest.raises(RuntimeError, match="'link_task' after .*, and may change 'bug_ids' of"),
+        guarded(schema=schema)(db, Team, 1) as team,
+    ):
+        team.name = "new"
+
+
+def test_a_value_of_another_row_of_the_same_class(db: Session) -> None:
+    """It is that of the other row, by whatever name the class has there."""
+
+    above, below = aliased(Team), Team.__table__.alias()
+    given = {
+        "tenant_id": Team.tenant,
+        "names_above": related(Team, above.name, above.id == Team.up_id),
+        "names_below": related(Team, below.c.name, below.c.up_id == Team.id),
+    }
+    schema = columns_schema(given, kind="team")
+    db.execute(update(Team).values(name=func.concat("team ", Team.id)))
+    db.commit()
+    trail = Trail()
+    for key, name in ((3, "new"), (1, "one")):
+        with guarded(trail, schema=schema)(db, Team, key) as team:
+            team.name = name
+    assert trail.changed == [("name",)] * 2
+    assert trail.attributes == [
+        {"tenant_id": "acme", "names_above": ("team 1",), "names_below": ()},
+        {"tenant_id": "acme", "names_above": (), "names_below": ("new",)},
+    ]
+    told = object_resource(db.get(Team, 3), schema).attributes
+    assert dict(told) == {"tenant_id": "acme", "names_above": ("one",), "names_below": ()}
 
 
 class Auditing(Trail):

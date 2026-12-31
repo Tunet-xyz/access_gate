@@ -2823,7 +2823,8 @@ def test_related_rows_count_here_if_they_do_in_a_list(db: Session, how: str) -> 
         memo.owner = 8
     assert set(trail.records[0][0].resource.attributes["shared"]) == listed
     assert set(object_resource(memo, schema).attributes["shared"]) == listed
-    if how == "the condition by name":
+    # A condition about rows of a class is one that the criteria always reach.
+    if how in ("the condition by name", "a condition instead"):
         assert listed == {"1"}
 
 

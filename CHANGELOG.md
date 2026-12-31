@@ -357,7 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query condition with explicit null handling and bound values. An attribute
   can be a column, a value of a related row (`"project__tenant_id"`), or a list:
   the values of many related rows (`"shared_with"`, `"groups__name"`), of those
-  alone that a condition selects, or a PostgreSQL array. `model_resource()`
+  alone that a condition selects, or a PostgreSQL array. Rows of another class
+  in the same table do not count, and rows that nothing relates to the object
+  raise `ValueError`. `model_resource()`
   reads the resource of one Django object, and `object_resource()` that of one
   SQLAlchemy object. `filter_select()` refuses a statement
   that the filter's columns say nothing about, such as one of an alias.

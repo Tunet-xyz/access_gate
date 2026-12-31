@@ -35,16 +35,35 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache, cached_property
+from itertools import combinations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, TypeDecorator, and_, false, not_, or_, true
+from sqlalchemy import (
+    Alias,
+    BooleanClauseList,
+    ColumnElement,
+    Lateral,
+    Select,
+    SelectBase,
+    TableValuedAlias,
+    TypeDecorator,
+    UnaryExpression,
+    and_,
+    false,
+    not_,
+    or_,
+    true,
+)
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import RelationshipProperty
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import Grouping
 from sqlalchemy.sql.expression import FunctionElement
+from sqlalchemy.sql.selectable import AliasedReturnsRows
 
 from ..filtering import (
     _OF_LISTS,
@@ -220,11 +239,180 @@ def _tables(selectable: Any) -> Iterator[Any]:
         yield selectable
 
 
+def _name_of(table: Any) -> str:
+    """What to call a table, or another name for one, in a message."""
+
+    if isinstance(table, Alias):
+        return f"an alias of {table.element.description}"
+    return str(table.description)
+
+
 def _tables_of(*expressions: Any) -> set[Any]:
     """What a statement has to select from for these expressions to mean its rows."""
 
     froms = sqlalchemy.select(*expressions).get_final_froms()
     return {table for selectable in froms for table in _tables(selectable)}
+
+
+def _inside(table: Any) -> Any:
+    """What is behind the name of a query, or of a function that gives rows."""
+
+    while isinstance(table, AliasedReturnsRows):
+        table = table.element
+    return table
+
+
+def _elements(*expressions: Any) -> list[Any]:
+    return [getattr(one, "__clause_element__", lambda one=one: one)() for one in expressions]
+
+
+def _queries_in(*expressions: Any) -> Iterator[Any]:
+    """The queries in some expressions that can be about the rows around them.
+
+    That is no query in place of a table, unless it is a LATERAL one.
+    """
+
+    waiting = _elements(*expressions)
+    while waiting:
+        part = waiting.pop()
+        if isinstance(part, Select):
+            yield part
+        elif isinstance(part, Lateral):
+            waiting.append(_inside(part))
+        elif isinstance(part, TableValuedAlias) or not isinstance(part, AliasedReturnsRows):
+            waiting.extend(part.get_children())
+
+
+def _around(query: Any, tables: Collection[Any], near: Collection[Any] = ()) -> set[Any]:
+    """The tables of which a query means the rows around it, and does not select from them.
+
+    That can be one of the object, or one from which the query just around it selects: ``near``.
+    """
+
+    named = {*query.get_final_froms()}
+    if query._correlate:
+        told = {table for one in query._correlate for table in _tables(one)}
+        return named.intersection(told, {*tables, *near})
+    if query._correlate_except is not None:
+        return named.intersection([*tables, *near]).difference(
+            *map(_tables, query._correlate_except)
+        )
+    # By itself SQLAlchemy looks no further than that, and leaves a query something to select from.
+    return named.intersection(near) if named.difference(near) else set()
+
+
+def _check_queries(name: str, tables: Collection[Any], *expressions: Any) -> None:
+    """Refuse a query that selects from a table of the object, if it does not say so.
+
+    What is meant is the object, most of the time. But SQLAlchemy does not take it for that: the
+    query is within an EXISTS, which does not select from the table either.
+    """
+
+    for query in _queries_in(*expressions):
+        froms = {*query.get_final_froms()} - _around(query, tables)
+        others = {table for one in query._correlate_except or () for table in _tables(one)}
+        if {table for one in froms for table in _tables(one)}.intersection(tables) - others:
+            raise ValueError(
+                f"A query in related() selects from all rows of {name}. If it is about the object "
+                f"itself, call .correlate({name}) of the query, and name no class in it that "
+                f"inherits from {name}. If it is about others, call .correlate_except({name})."
+            )
+        _check_queries(name, tables, *query.get_children())
+
+
+def _classes_in(*expressions: Any) -> list[Any]:
+    """The mapped classes, or aliases of them, whose attributes some expressions name."""
+
+    waiting = _elements(*expressions)
+    found: dict[Any, None] = {}
+    while waiting:
+        part = waiting.pop()
+        # A query in a condition selects from what it needs by itself.
+        if not isinstance(part, SelectBase):
+            one = part._annotations.get("parententity")
+            if one is not None:
+                found[one] = None
+            waiting.extend(part.get_children())
+    return [*found]
+
+
+def _others_in(parent: Any, *expressions: Any) -> tuple[Any, ...]:
+    """The classes of the other rows that some expressions are about.
+
+    An attribute of a class is one of its rows. To be about those, a query has to select from
+    the class: its table can have rows of other classes as well, and it can have a part of each
+    row in another table.
+    """
+
+    own, found = {*_tables(parent)}, dict[Any, set[Any]]()
+    for one in _classes_in(*expressions):
+        there, name = {*_tables(one.selectable)}, one.class_.__name__
+        if there <= own:
+            # The object itself.
+            continue
+        if not there.isdisjoint(own):
+            raise ValueError(
+                f"{name} is only in part in what the attribute belongs to, {parent}. Give "
+                f"related() the {name} itself, or name other rows by an aliased({name})."
+            )
+        if not one.is_mapper and one._base_alias() is not one:
+            raise ValueError(
+                f"The {name} of a with_polymorphic() does not say which rows count. Name them by "
+                f"{name}, or by an aliased({name})."
+            )
+        found[one] = there
+    # Of a class and a class that inherits from it, the second one says more of the same row.
+    general = set()
+    for one, other in combinations(found, 2):
+        if found[one].isdisjoint(found[other]):
+            continue
+        if not (one.is_mapper and other.is_mapper and (one.isa(other) or other.isa(one))):
+            raise ValueError(
+                f"related() cannot tell whether {one.class_.__name__} and {other.class_.__name__} "
+                "are one row of a table or two. Name one of two by an aliased() class."
+            )
+        general.add(other if one.isa(other) else one)
+    return tuple(one for one in found if one not in general)
+
+
+def _compared(condition: Any) -> Iterator[Any]:
+    """The comparisons in a condition, without the AND, OR and NOT that join them."""
+
+    if isinstance(condition, BooleanClauseList):
+        for part in condition.clauses:
+            yield from _compared(part)
+    elif isinstance(condition, Grouping) or (
+        isinstance(condition, UnaryExpression) and condition.operator is operators.inv
+    ):
+        yield from _compared(condition.element)
+    else:
+        yield condition
+
+
+def _unrelated(
+    tables: frozenset[Any], own: set[Any], counts: Any, classes: Iterable[Any]
+) -> set[Any]:
+    """The tables whose rows no condition relates to the object. All of them would count."""
+
+    compared = [*_compared(counts)]
+    groups = [_tables_of(part) for part in compared]
+    groups += [{*_tables(one.selectable)} for one in classes]
+    named = own.union(*groups)
+    near = named - tables
+    for part, group in zip(compared, groups, strict=False):
+        group.update(*(_around(query, tables, near) for query in _queries_in(part)))
+    for table in named:
+        if isinstance(table, Lateral | TableValuedAlias):
+            # A function can be about a column of other rows by itself, and so can such a query.
+            inside = _inside(table)
+            there = set() if isinstance(inside, SelectBase) else _tables_of(inside)
+            meant = (_around(query, tables, near) for query in _queries_in(table))
+            groups.append(there.union({table}, *meant))
+    linked = {*tables}
+    while more := [group for group in groups if not group.isdisjoint(linked)]:
+        groups = [group for group in groups if group.isdisjoint(linked)]
+        linked.update(*more)
+    return named - linked
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -240,6 +428,8 @@ class RelatedValues:
     # What it was given: the relationship, or the class or table, and what counts.
     rows: Any
     conditions: tuple[Any, ...]
+    # The mapped classes of the other rows, or aliases of them. Only rows of these count.
+    classes: tuple[Any, ...]
 
 
 def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
@@ -264,6 +454,10 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
 
         related(Document, members.c.user_id, members.c.project_id == Document.project_id)
 
+    An attribute of a mapped class is about the rows of that class, also where others share its
+    table. For other rows of the class that the attribute belongs to, give an ``aliased()`` one.
+    A query in a condition is about the object if it is told so: ``.correlate(Document)``.
+
     A related row with a null in that column adds nothing to a list.
     """
 
@@ -276,9 +470,11 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
                 "as further arguments."
             )
         parent, many = rows.parent.selectable, bool(prop.uselist)
-        others = {*_tables(prop.mapper.selectable), prop.secondary}
+        others = {*_tables(prop.entity.selectable), prop.secondary}
         if column is None and len(prop.mapper.primary_key) == 1:
             column = prop.mapper.primary_key[0]
+            if prop.entity is not prop.mapper:
+                column = getattr(prop.entity.entity, prop.mapper.get_property_by_column(column).key)
     else:
         prop, many, others = None, True, set()
         parent = getattr(sqlalchemy.inspect(rows, raiseerr=False), "selectable", None)
@@ -288,11 +484,25 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
         raise TypeError("related() requires a column of the related rows.")
     tables, own = frozenset(_tables(parent)), _tables_of(column)
     named = _tables_of(*conditions) if conditions else set()
+    counts = and_(true(), *conditions)
+    whose = getattr(sqlalchemy.inspect(rows), "class_", None)
+    name = str(parent) if whose is None else whose.__name__
+    # What a relationship of a class to itself leads to has the name of the class there.
+    _check_queries(name, tables - others, counts, *own, *named)
     if prop is None:
         if not own or own & tables:
             raise ValueError(f"{column} is not a column of rows related to {parent}.")
-        if not named & tables:
+        meant = (_around(query, tables) for query in _queries_in(counts))
+        if not named.union(*meant) & tables:
             raise ValueError(f"related() needs the condition that relates the rows to {parent}.")
+        classes = _others_in(parent, column, counts)
+        unrelated = _unrelated(tables, own, counts, classes)
+        if unrelated:
+            names = " and ".join(sorted(map(_name_of, unrelated)))
+            raise ValueError(
+                f"No condition of related() relates the rows of {names} to {parent}, so each "
+                "of them would count for every object."
+            )
     elif not own or not own <= others:
         raise ValueError(f"{column} is not a column of the rows that {rows} leads to.")
     elif not named <= others:
@@ -302,6 +512,15 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
             f"A condition is not only about the rows that {rows} leads to. "
             "Give the mapped class and all the conditions instead of the relationship."
         )
+    else:
+        classes = (prop.entity,)
+        for one in _classes_in(column, counts):
+            if not _leads_to(prop, one):
+                there, name = prop.mapper.class_.__name__, one.class_.__name__
+                raise ValueError(
+                    f"{rows} leads to other rows than those of {name}. Name the column by {there}, "
+                    f"or give a relationship that leads to {name}."
+                )
     keys = tuple(parent.primary_key)
     if not keys:
         raise ValueError(f"{parent} has no primary key.")
@@ -310,9 +529,12 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
         meets = and_(*conditions, criterion)
         if prop is not None:
             return cast("ColumnElement[bool]", rows.any(meets) if many else rows.has(meets))
+        found = sqlalchemy.exists()
+        if classes:
+            found = found.select_from(*(one.entity for one in classes))
         # Only the table of the attribute is that of the statement around this,
         # not another one that both of them select from.
-        return sqlalchemy.exists().where(meets).correlate(*tables)
+        return found.where(meets).correlate(*tables)
 
     return RelatedValues(
         key=f"{rows}.{column.key}" if prop is not None else str(column),
@@ -327,7 +549,20 @@ def related(rows: Any, column: Any = None, *conditions: Any) -> RelatedValues:
         exists=exists,
         rows=rows,
         conditions=conditions,
+        classes=classes,
     )
+
+
+def _leads_to(prop: RelationshipProperty[Any], one: Any) -> bool:
+    """Whether all the rows that a relationship leads to are of a class."""
+
+    if one is prop.entity:
+        return True
+    if not one.is_mapper:
+        return False
+    # Or it is the class of the rows between.
+    is_between = one.selectable is prop.secondary and not one.single
+    return is_between or (prop.entity is prop.mapper and prop.mapper.isa(one))
 
 
 def columns_schema(

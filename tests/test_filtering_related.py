@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -30,6 +31,7 @@ from sqlalchemy.orm import (  # noqa: E402
     declarative_base,
     joinedload,
     relationship,
+    with_polymorphic,
 )
 
 from access_gate import (  # noqa: E402
@@ -57,6 +59,7 @@ from access_gate.adapters.django_orm import (  # noqa: E402
 from access_gate.adapters.sqlalchemy import (  # noqa: E402
     columns_schema,
     filter_select,
+    object_resource,
     where_clause,
 )
 from access_gate.filtering import FieldTest  # noqa: E402
@@ -1126,6 +1129,531 @@ def test_a_related_list_is_no_null_whatever_a_schema_says(session: Session) -> N
         )
         found = session.scalars(filter_select(sa.select(Document), rows, columns)).all()
         assert len(found) == count
+
+
+# -- Classes that share a table, or that have two ------------------------------
+
+Kin: Any = declarative_base()
+
+
+class Binder(Kin):
+    __tablename__ = "kin_binder"
+    id = sa.Column(sa.Integer, primary_key=True)
+    notes = sa.Column(sa.String(40))
+    passes = relationship("Pass", viewonly=True)
+    given = relationship("Given", viewonly=True)
+    clerks = relationship("Clerk", viewonly=True)
+    heads = relationship("Head", viewonly=True)
+    staff = relationship(
+        "Staff",
+        secondary="kin_pass",
+        secondaryjoin="foreign(Pass.person) == Staff.person",
+        viewonly=True,
+    )
+
+
+class Sealed(Binder):
+    __tablename__ = "kin_sealed"
+    id = sa.Column(sa.ForeignKey("kin_binder.id"), primary_key=True)
+    person = sa.Column(sa.String(9))
+
+
+class Pass(Kin):
+    """Someone has asked for a binder. Only whom it was given to may read it."""
+
+    __tablename__ = "kin_pass"
+    id = sa.Column(sa.Integer, primary_key=True)
+    kind = sa.Column(sa.String(9), nullable=False)
+    binder_id = sa.Column(sa.ForeignKey("kin_binder.id"))
+    person = sa.Column(sa.String(9))
+    __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "asked"}
+
+
+class Given(Pass):
+    __mapper_args__ = {"polymorphic_identity": "given"}
+
+
+class Taken(Pass):
+    __mapper_args__ = {"polymorphic_identity": "taken"}
+
+
+class Staff(Kin):
+    __tablename__ = "kin_staff"
+    id = sa.Column(sa.Integer, primary_key=True)
+    kind = sa.Column(sa.String(9), nullable=False)
+    person = sa.Column(sa.String(9))
+    __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "staff"}
+
+
+class Clerk(Staff):
+    """A part of each row is in another table."""
+
+    __tablename__ = "kin_clerk"
+    id = sa.Column(sa.ForeignKey("kin_staff.id"), primary_key=True)
+    binder_id = sa.Column(sa.ForeignKey("kin_binder.id"))
+    __mapper_args__ = {"polymorphic_identity": "clerk"}
+
+
+class Head(Clerk):
+    """These have a part in that one as well, and none of their own."""
+
+    __mapper_args__ = {"polymorphic_identity": "head"}
+
+
+_place = sa.func.row_number().over(partition_by=Pass.binder_id, order_by=Pass.id.desc())
+_placed = sa.select(Pass, _place.label("place")).subquery()
+Last = aliased(Pass, _placed)
+Binder.last = relationship(
+    Last, primaryjoin=sa.and_(Binder.id == Last.binder_id, _placed.c.place == 1), viewonly=True
+)
+PASSES, CLERKS = Pass.__table__, Clerk.__table__
+EVERYONE = with_polymorphic(Staff, [Clerk])
+
+
+@pytest.fixture(scope="module")
+def binders(sqlalchemy_url: str) -> Iterator[Any]:
+    engine = sa.create_engine(sqlalchemy_url)
+    Kin.metadata.create_all(engine)
+    with Session(engine) as session:
+        notes = '["ann", "kim"]'
+        session.add_all([Binder(id=1, notes=notes), Binder(id=2), Sealed(id=3, person="ann")])
+        session.flush()
+        session.add_all(
+            [
+                Pass(id=1, binder_id=1, person="eve"),
+                Given(id=2, binder_id=1, person="ann"),
+                Taken(id=3, binder_id=1, person="bob"),
+                Given(id=4, binder_id=2, person="bob"),
+                Pass(id=5, binder_id=2, person="kim"),
+                Pass(id=6, binder_id=3, person="eve"),
+                Staff(id=1, person="eve"),
+                Clerk(id=2, binder_id=1, person="ann"),
+                Clerk(id=3, binder_id=2, person="bob"),
+                Head(id=4, binder_id=2, person="kim"),
+            ]
+        )
+        session.commit()
+    yield engine
+    Kin.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def kin(binders: Any) -> Iterator[Session]:
+    with Session(binders) as session:
+        yield session
+
+
+def by(one: Any, column: Any = None) -> Any:
+    """The people in the rows of a class, or of an alias, that are about a binder."""
+
+    column = one.person if column is None else column
+    return of_other_rows(Binder, column, one.binder_id == Binder.id)
+
+
+ASKED = ({1: "ann bob eve", 2: "bob kim", 3: "eve"},)
+GIVEN = ({1: "ann", 2: "bob", 3: ""},)
+CLERKS_OF = ({1: "ann", 2: "bob kim", 3: ""},)
+HEADS_OF = ({1: "", 2: "kim", 3: ""},)
+PASSES_OF_CLERKS = ({1: "ann", 2: "bob kim", 3: ""},)
+CLERK_OF = sa.select(Clerk.person).where(Clerk.binder_id == Binder.id)
+THEIRS = CLERK_OF.correlate(Binder)
+KINDS: dict[str, tuple[Any, ...]] = {
+    "passes, a relationship": (*ASKED, lambda: of_other_rows(Binder.passes, Pass.person)),
+    "passes, a condition": (*ASKED, lambda: by(Pass)),
+    "given, a relationship": (*GIVEN, lambda: of_other_rows(Binder.given, Given.person)),
+    "given, a relationship and the class above": (
+        *GIVEN,
+        lambda: of_other_rows(Binder.given, Pass.person, Pass.id > 0),
+    ),
+    "given, a condition": (*GIVEN, lambda: by(Given)),
+    "given, a condition of the class above": (*GIVEN, lambda: by(Pass, Given.person)),
+    "given, a column of the class above": (*GIVEN, lambda: by(Given, Pass.person)),
+    "given, a condition of the table": (
+        *GIVEN,
+        lambda: of_other_rows(Binder, Given.person, PASSES.c.binder_id == Binder.id),
+    ),
+    "given, a column of the table": (*GIVEN, lambda: by(Given, PASSES.c.person)),
+    "given, an expression": (
+        *GIVEN,
+        lambda: by(Pass, sa.func.lower(Given.person, type_=sa.String(9)).label("person")),
+    ),
+    "given, an alias": (*GIVEN, lambda: by(aliased(Given))),
+    "given, to someone": (
+        *GIVEN,
+        lambda: of_other_rows(
+            Binder, Staff.person, Staff.person == Given.person, Given.binder_id == Binder.id
+        ),
+    ),
+    "given, to anyone": (
+        *GIVEN,
+        lambda: of_other_rows(
+            Binder, EVERYONE.person, EVERYONE.person == Given.person, Given.binder_id == Binder.id
+        ),
+    ),
+    "clerks, a relationship": (*CLERKS_OF, lambda: of_other_rows(Binder.clerks, Clerk.person)),
+    "clerks, a relationship and the class above": (
+        *CLERKS_OF,
+        lambda: of_other_rows(Binder.clerks, Staff.person),
+    ),
+    "clerks, a condition": (*CLERKS_OF, lambda: by(Clerk)),
+    "clerks, a column of the class above": (*CLERKS_OF, lambda: by(Clerk, Staff.person)),
+    "clerks, a condition of the table": (
+        *CLERKS_OF,
+        lambda: of_other_rows(Binder, Clerk.person, CLERKS.c.binder_id == Binder.id),
+    ),
+    "clerks, by one condition or another": (
+        *CLERKS_OF,
+        lambda: of_other_rows(
+            Binder,
+            Clerk.person,
+            sa.or_(Clerk.binder_id == Binder.id, Clerk.binder_id + 10 == Binder.id),
+            Clerk.id > 0,
+        ),
+    ),
+    "clerks, by what is not so": (
+        *CLERKS_OF,
+        lambda: of_other_rows(
+            Binder,
+            Clerk.person,
+            sa.not_(sa.or_(Clerk.binder_id != Binder.id, Clerk.id < 0)),
+            Clerk.id > 0,
+        ),
+    ),
+    "clerks, by a query that finds a row": (
+        *CLERKS_OF,
+        lambda: of_other_rows(
+            Binder,
+            Staff.person,
+            sa.select(CLERKS.c.id)
+            .where(CLERKS.c.id == Staff.id, CLERKS.c.binder_id == Binder.id)
+            .correlate(Binder, Staff)
+            .exists(),
+        ),
+    ),
+    "clerks, an alias": (*CLERKS_OF, lambda: by(aliased(Clerk))),
+    "clerks, an alias of each table": (*CLERKS_OF, lambda: by(aliased(Clerk, flat=True))),
+    "clerks, the tables": (
+        *CLERKS_OF,
+        lambda: of_other_rows(
+            Binder, Staff.person, CLERKS.c.id == Staff.id, CLERKS.c.binder_id == Binder.id
+        ),
+    ),
+    "heads, a relationship": (*HEADS_OF, lambda: of_other_rows(Binder.heads, Head.person)),
+    "heads, a condition": (*HEADS_OF, lambda: by(Head)),
+    "heads, a condition of the classes above": (
+        *HEADS_OF,
+        lambda: of_other_rows(Binder, Staff.person, Clerk.binder_id == Binder.id, Head.id > 0),
+    ),
+    "heads, an alias": (*HEADS_OF, lambda: by(aliased(Head))),
+    # A query is about the object if it says so.
+    "passes of clerks, a relationship": (
+        *PASSES_OF_CLERKS,
+        lambda: of_other_rows(Binder.passes, Pass.person, Pass.person.in_(THEIRS)),
+    ),
+    "passes of clerks, a condition": (
+        *PASSES_OF_CLERKS,
+        lambda: of_other_rows(
+            Binder, Pass.person, Pass.binder_id == Binder.id, Pass.person.in_(THEIRS)
+        ),
+    ),
+    "passes of clerks, by what the query is of": (
+        *PASSES_OF_CLERKS,
+        lambda: of_other_rows(
+            Binder,
+            Pass.person,
+            Pass.binder_id == Binder.id,
+            Pass.person.in_(CLERK_OF.correlate_except(Clerk)),
+        ),
+    ),
+    "passes of the clerks of others": (
+        {1: "bob", 2: "bob kim", 3: ""},
+        lambda: of_other_rows(
+            Binder.passes,
+            Pass.person,
+            Pass.person.in_(CLERK_OF.where(Binder.id == 2).correlate_except(Binder)),
+        ),
+    ),
+    "clerks, by nothing but a query": (
+        *CLERKS_OF,
+        lambda: of_other_rows(Binder, Staff.person, Staff.person.in_(THEIRS)),
+    ),
+    "clerks, by a query about them": (
+        *CLERKS_OF,
+        lambda: of_other_rows(
+            Binder,
+            Staff.person,
+            Binder.id
+            == sa.select(CLERKS.c.binder_id).where(CLERKS.c.id == Staff.id).scalar_subquery(),
+        ),
+    ),
+    "the last": (
+        {1: "bob", 2: "kim", 3: "eve"},
+        lambda: of_other_rows(Binder.last, Last.person),
+    ),
+    "the last, if someone has asked": (
+        {1: "", 2: "kim", 3: "eve"},
+        lambda: of_other_rows(Binder.last, Last.person, Last.kind == "asked"),
+    ),
+    "a condition on the rows between": (
+        {1: "ann eve", 2: "", 3: ""},
+        lambda: of_other_rows(Binder.staff, Staff.person, Pass.id < 3),
+    ),
+}
+
+
+@pytest.mark.parametrize(("expected", "make"), KINDS.values(), ids=KINDS)
+def test_other_rows_count_only_if_they_are_of_the_class(
+    kin: Session, expected: dict[int, str], make: Any
+) -> None:
+    """A table with rows of several classes has a column with the class of each. What a
+    condition of the application says of one class is not about the others."""
+
+    schema = columns_schema({"people": make()}, kind="binder")
+    listed: dict[int, list[str]] = {key: [] for key in expected}
+    for person in ("ann", "bob", "eve", "kim"):
+        rows = engine_for(R("people").contains(person)).resource_filter(ANN, READ, schema)
+        found = kin.scalars(filter_select(sa.select(Binder.id), rows)).all()
+        table = filter_select(sa.select(Binder.__table__.c.id), rows)
+        assert sorted(kin.connection().scalars(table)) == sorted(found)
+        for key in found:
+            listed[key].append(person)
+    assert {key: " ".join(people) for key, people in listed.items()} == expected
+    told = {key: object_resource(kin.get(Binder, key), schema) for key in expected}
+    assert {key: " ".join(one.attributes["people"]) for key, one in told.items()} == expected
+
+
+def test_a_relationship_to_an_alias_has_the_keys_of_its_rows(kin: Session) -> None:
+    schema = columns_schema({"last": of_other_rows(Binder.last)}, kind="binder", text=["last"])
+
+    rows = engine_for(R("last").contains("5")).resource_filter(ANN, READ, schema)
+
+    assert kin.scalars(filter_select(sa.select(Binder.id), rows)).all() == [2]
+    assert object_resource(kin.get(Binder, 1), schema).attributes["last"] == ("3",)
+
+
+def test_a_clause_about_the_rows_of_a_class_in_other_statements(kin: Session) -> None:
+    schema = columns_schema({"people": by(Given), "clerks": by(Clerk)}, kind="binder")
+    clause = where_clause(
+        engine_for(R("people").contains("bob") & R("clerks").contains("kim")).resource_filter(
+            ANN, READ, schema
+        )
+    )
+
+    assert [binder.id for binder in kin.query(Binder).filter(clause)] == [2]
+    for one in (Binder, Binder.__table__):
+        kin.execute(sa.update(one).where(clause).values(notes="new"))
+        assert kin.scalars(sa.select(Binder.id).where(Binder.notes == "new")).all() == [2]
+
+
+def test_the_object_by_a_class_that_it_inherits_from(kin: Session) -> None:
+    """The conditions can name it by any of its classes. It is one row."""
+
+    others = of_other_rows(
+        Sealed, Pass.person, Pass.binder_id == Binder.id, Pass.person != Sealed.person
+    )
+    schema = columns_schema({"others": others}, kind="binder")
+
+    for person, expected in (("eve", [3]), ("ann", [])):
+        rows = engine_for(R("others").contains(person)).resource_filter(ANN, READ, schema)
+        assert kin.scalars(filter_select(sa.select(Sealed.id), rows)).all() == expected
+    assert object_resource(kin.get(Sealed, 3), schema).attributes["others"] == ("eve",)
+
+
+def test_other_rows_of_the_class_that_the_attribute_belongs_to(session: Session) -> None:
+    above = aliased(Document)
+    columns = {"above": of_other_rows(Document, above.title, above.id == Document.parent_id)}
+    schema = columns_schema(columns, kind="document")
+
+    assert selected(session, R("above").contains("one"), columns=columns) == {"two", "three"}
+    assert selected(session, R("above").contains("two"), columns=columns) == {"four"}
+    told = [object_resource(session.get(Document, key), schema) for key in (1, 2, 3, 4)]
+    assert [one.attributes["above"] for one in told] == [(), ("one",), ("one",), ("two",)]
+
+
+def test_a_function_of_the_object_is_related_to_it(kin: Session) -> None:
+    """No condition has to say so: it is about a column of the object by itself."""
+
+    names = sa.func.json_each(Binder.notes).table_valued(sa.column("value", sa.String))
+    newest = (
+        sa.select(Pass.person)
+        .where(Pass.binder_id == Binder.id)
+        .order_by(Pass.id.desc())
+        .limit(2)
+        .correlate(Binder)
+        .lateral("newest")
+    )
+    for column, database, expected in (
+        (names.c.value, "sqlite", {"kim": [1], "bob": []}),
+        (newest.c.person, "postgresql", {"kim": [2], "ann": [1]}),
+    ):
+        people = of_other_rows(Binder, column, Binder.id > 0)
+        schema = columns_schema({"people": people}, kind="binder")
+        for person, keys in expected.items():
+            rows = engine_for(R("people").contains(person)).resource_filter(ANN, READ, schema)
+            statement = filter_select(sa.select(Binder.id), rows)
+            if kin.get_bind().dialect.name == database:
+                assert kin.scalars(statement).all() == keys
+
+
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (
+            lambda: of_other_rows(Binder.passes, Given.person),
+            "Binder.passes leads to other rows than those of Given",
+        ),
+        (
+            lambda: of_other_rows(Binder.passes, Pass.person, Given.person != "eve"),
+            "Name the column by Pass, or give a relationship that leads to Given",
+        ),
+        (lambda: of_other_rows(Binder.staff, Staff.person, Given.id > 0), "than those of Given"),
+        (lambda: of_other_rows(Binder.last, Pass.person), "rows that Binder.last leads to"),
+        (
+            lambda: of_other_rows(Binder.passes, Pass.person, aliased(Given, PASSES).id > 0),
+            "than those of Given",
+        ),
+        (
+            lambda: of_other_rows(Binder, Given.person, Taken.binder_id == Binder.id),
+            "whether (Given and Taken|Taken and Given) are one row of a table or two",
+        ),
+        # Also with one that has nothing to do with these, whichever of them comes first.
+        *(
+            (
+                lambda order=order: of_other_rows(
+                    Binder,
+                    order[0].person,
+                    order[1].person == order[0].person,
+                    order[2].person == order[0].person,
+                    Pass.binder_id == Binder.id,
+                ),
+                "whether (Given and Taken|Taken and Given) are one row of a table or two",
+            )
+            for order in permutations((Staff, Given, Taken))
+        ),
+        (
+            lambda: of_other_rows(
+                Binder, Staff.person, Staff.id == EVERYONE.id, EVERYONE.id == Binder.id
+            ),
+            "whether Staff and Staff are one row of a table or two",
+        ),
+        (
+            lambda: by(EVERYONE.Clerk),
+            r"The Clerk of a with_polymorphic\(\) does not say which rows count",
+        ),
+        (
+            lambda: of_other_rows(
+                Binder, Pass.person, Pass.binder_id == Binder.id, Pass.person == Sealed.person
+            ),
+            r"Sealed is only in part .*, kin_binder. .* by an aliased\(Sealed\)",
+        ),
+        # Such a query is about all binders, or about none that SQLAlchemy would tell.
+        *(
+            (make, r"selects from all rows of Binder\. .*\.correlate\(Binder\) of the query")
+            for query in (CLERK_OF, CLERK_OF.correlate(None), CLERK_OF.correlate(Pass))
+            for make in (
+                lambda query=query: of_other_rows(
+                    Binder.passes, Pass.person, Pass.person.in_(query)
+                ),
+                lambda query=query: of_other_rows(
+                    Binder, Pass.person, Pass.binder_id == Binder.id, Pass.person.in_(query)
+                ),
+                lambda query=query: of_other_rows(
+                    Binder,
+                    Pass.person,
+                    Pass.binder_id == Binder.id,
+                    Pass.id.in_(sa.select(Staff.id).where(Staff.person.in_(query))),
+                ),
+                lambda query=query: of_other_rows(
+                    Binder,
+                    Pass.person,
+                    Pass.binder_id == Binder.id,
+                    Pass.person == query.scalar_subquery(),
+                ),
+                lambda query=query: of_other_rows(
+                    Binder, query.lateral().c.person, Binder.notes == "x"
+                ),
+                lambda query=query: of_other_rows(
+                    Binder.passes,
+                    Pass.person,
+                    Pass.person.in_(sa.union(sa.select(Staff.person), query)),
+                ),
+            )
+        ),
+        # That has the table in its own join.
+        (
+            lambda: of_other_rows(
+                Binder.passes,
+                Pass.person,
+                Pass.person.in_(
+                    sa.select(Sealed.person).where(Sealed.id == Binder.id).correlate(Binder)
+                ),
+            ),
+            "name no class in it that inherits from Binder",
+        ),
+        (
+            lambda: of_other_rows(
+                PASSES,
+                Staff.person,
+                Staff.person == PASSES.c.person,
+                Staff.id.in_(sa.select(CLERKS.c.id).where(CLERKS.c.binder_id == PASSES.c.id)),
+            ),
+            r"selects from all rows of kin_pass\.",
+        ),
+        # Without what relates them, each of them would count for every binder.
+        (
+            lambda: of_other_rows(
+                Binder, Staff.person, Staff.person.in_(CLERK_OF.correlate_except(Binder))
+            ),
+            "needs the condition that relates the rows to kin_binder",
+        ),
+        (
+            lambda: of_other_rows(
+                Binder,
+                Staff.person,
+                Staff.id == sa.select(sa.func.max(Staff.id)).scalar_subquery(),
+                Binder.id > 0,
+            ),
+            "relates the rows of kin_staff to kin_binder",
+        ),
+        (
+            lambda: of_other_rows(
+                Binder,
+                Staff.person,
+                # Of the join that a query for clerks selects from, and not of the rows around it.
+                Binder.id
+                == sa.select(Clerk.binder_id).where(Clerk.id == Staff.id).scalar_subquery(),
+            ),
+            "relates the rows of kin_staff to kin_binder",
+        ),
+        (lambda: by(Pass, Staff.person), "relates the rows of kin_staff to kin_binder"),
+        (lambda: by(PASSES.c, CLERKS.c.id), "relates the rows of kin_clerk to kin_binder"),
+        (
+            lambda: by(Given, aliased(Given).person),
+            "relates the rows of an alias of kin_pass to kin_binder",
+        ),
+        (lambda: by(Pass, Last.person), "relates the rows of anon_1 to kin_binder"),
+        (
+            lambda: of_other_rows(Binder, Pass.person, (Pass.person == "ann") | (Binder.id == 1)),
+            "relates the rows of kin_pass to kin_binder",
+        ),
+        (
+            lambda: of_other_rows(
+                Binder, Pass.person, ~((Pass.person == "ann") & (Binder.id == 1))
+            ),
+            "relates the rows of kin_pass to kin_binder",
+        ),
+        (
+            lambda: of_other_rows(
+                Binder, Pass.person, Pass.binder_id == Binder.id, Clerk.id == Staff.id
+            ),
+            "relates the rows of kin_clerk and kin_staff to kin_binder",
+        ),
+    ],
+)
+def test_other_rows_that_are_not_clear(make: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        make()
 
 
 def test_a_version_that_cuts_text_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:

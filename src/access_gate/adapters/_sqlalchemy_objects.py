@@ -175,7 +175,19 @@ def _column(given: Any) -> Any:
     """The column of a table behind an attribute, or the expression that it is."""
 
     prop = getattr(given, "property", None)
-    return prop.columns[0] if isinstance(prop, ColumnProperty) else given
+    if not isinstance(prop, ColumnProperty):
+        return given
+    if isinstance(given.parent, Mapper):
+        return prop.columns[0]
+    # That of a class by another name, such as aliased(Folder), is of other rows of the table.
+    return given.expression._deannotate()
+
+
+def _kinds_of(given: RelatedValues) -> list[Any]:
+    """What tells the related rows from those of other classes in the same tables."""
+
+    kinds = (one.mapper.polymorphic_on for one in given.classes)
+    return [kind for kind in kinds if kind is not None]
 
 
 class Related:
@@ -209,6 +221,8 @@ class Related:
         statement: Select[Any] = test.with_only_columns(_column(given.column)).select_from(parent)
         statement = statement.where(*_is_keyed(keys, self.columns))
         self.statement = statement if given.many else statement.limit(2)
+        # SQLAlchemy adds what tells the classes of a table apart when it sends the query.
+        self.parts = [self.statement, *_kinds_of(given)]
         # A session chooses its database by this class, which has to be the one
         # that a list is of. SQLAlchemy 2.1 has that of the other rows here.
         told: Any = getattr(self.statement, "_propagate_attrs", None)
@@ -610,9 +624,9 @@ class Rows:
             row.forget(table)
         reads: dict[str | None, Reads] = {None: row}
         for name, how in self._attributes.items():
-            source = how.statement if isinstance(how, Related) else self._selected[how]
-            if not isinstance(source, Column):
-                reads[name] = Reads([source])
+            parts = how.parts if isinstance(how, Related) else [self._selected[how]]
+            if not isinstance(parts[0], Column):
+                reads[name] = Reads(parts)
         return reads
 
     @cached_property
