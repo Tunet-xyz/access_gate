@@ -155,6 +155,14 @@ class Writing:
     text: str
     values_before: int
 
+    @property
+    def may_remove(self) -> bool:
+        """Whether it can delete rows, as REPLACE and MERGE do, too."""
+
+        if self.how == "insert":
+            return "_replace" in self.names
+        return self.how not in {"update", "copy", "into table"}
+
 
 @dataclass(frozen=True, slots=True)
 class Statement:
@@ -326,12 +334,13 @@ def columns_set(writing: Writing) -> frozenset[str] | None:
     return frozenset(named)
 
 
-def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] | None:
-    """Which values are the keys, if an UPDATE or a DELETE is only for the rows that have them.
+def _condition(writing: Writing, columns: Sequence[str]) -> tuple[str, int, str] | None:
+    """What is true of all rows that an UPDATE or a DELETE is for.
 
-    ``columns`` are the words of what the key consists of. Each key is given by
-    the places of its parts among the values. ``None`` if the statement says it
-    in another way than Django does, or gives a row another key.
+    How a column of the table is named there, as a pattern, then the place of
+    the first value, and the condition itself. ``None`` if the statement says it
+    in another way than Django does, or gives a row another key: ``columns`` are
+    the words of what the key consists of.
     """
 
     clauses = _cut(writing.text, _CLAUSES)
@@ -346,27 +355,66 @@ def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] |
         if named is None or joined or not named.isdisjoint(columns):
             return None
     own = rf"(?:(?:{_A_NAME}\.)*{_spelled(words_in(target[1])[-1])}\.)?"
-    parts = [own + _spelled(column) for column in columns]
     _, begin, condition = clauses[-1]
-    place = writing.values_before + writing.text.count("%s", 0, begin)
+    return own, writing.values_before + writing.text.count("%s", 0, begin), condition
+
+
+def _opened(condition: str, depth: int) -> tuple[str, int]:
+    """A condition without the parentheses around it, and in how many it is with these."""
+
+    while depth < _DEEPEST and (inside := _inside(condition)) is not None:
+        condition, depth = inside, depth + 1
+    return condition, depth
+
+
+def _joined_by(
+    mark: str, place: int, condition: str, depth: int = 0
+) -> Iterator[tuple[int, str, int]]:
+    """The conditions that are joined by "and", or by "or", with whatever else is one of them.
+
+    Each with the place of its first value, and in how many parentheses it is.
+    """
+
+    condition, depth = _opened(condition, depth)
+    parts = _cut(condition, _JOINED)
+    if len(parts) == 1 or depth >= _DEEPEST or any(one not in ("", mark) for one, _, _ in parts):
+        yield place, condition, depth
+        return
+    for _, _, part in parts:
+        yield from _joined_by(mark, place, part, depth)
+        place += part.count("%s")
+
+
+def _is_one_of(column: str, condition: str) -> bool:
+    """Whether a condition is that a column has one of the values that are sent for it."""
+
+    return bool(re.fullmatch(rf"{column}(?:=%s| in\(%s(?:,%s)*\))", condition, re.IGNORECASE))
+
+
+def _closed_up(condition: str) -> str:
+    return re.sub(r" ?([=(),.]) ?", r"\1", condition.strip())
+
+
+def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] | None:
+    """Which values are the keys, if an UPDATE or a DELETE is only for the rows that have them.
+
+    ``columns`` are the words of what the key consists of. Each key is given by
+    the places of its parts among the values. ``None`` if the statement says it
+    in another way than Django does, or gives a row another key.
+    """
+
+    about = _condition(writing, columns)
+    if about is None:
+        return None
+    own, place, condition = about
+    parts = [own + _spelled(column) for column in columns]
     found: dict[int, range] = {}
-    waiting = [(place, condition, 0)]
-    while waiting:
-        place, condition, depth = waiting.pop()
-        while depth < _DEEPEST and (inside := _inside(condition)) is not None:
-            condition, depth = inside, depth + 1
-        all_of = _cut(condition, _JOINED)
-        if len(all_of) > 1:
-            if depth < _DEEPEST and all(mark in ("", "and") for mark, _, _ in all_of):
-                for _, _, part in all_of:
-                    waiting.append((place, part, depth))
-                    place += part.count("%s")
-            # Whatever else it is, it is one more thing that has to be true.
-            continue
-        places = range(place, place + condition.count("%s"))
-        condition = re.sub(r" ?([=(),.]) ?", r"\1", condition.strip())
+    # Whatever else is among them, it is one more thing that has to be true.
+    for begin, one_of_all, _ in _joined_by("and", place, condition):
+        places = range(begin, begin + one_of_all.count("%s"))
+        condition = _closed_up(one_of_all)
         if len(parts) == 1:
-            if re.fullmatch(rf"{parts[0]}(?:=%s| in\(%s(?:,%s)*\))", condition, re.IGNORECASE):
+            if _is_one_of(parts[0], condition):
                 return [(at,) for at in places]
             continue
         for at, part in enumerate(parts):
@@ -379,6 +427,35 @@ def keys_in(writing: Writing, columns: Sequence[str]) -> list[tuple[int, ...]] |
     if len(found) < len(parts):
         return None
     return [tuple(found[at][0] for at in range(len(parts)))]
+
+
+def referring_in(
+    writing: Writing, columns: Sequence[str], others: Sequence[str]
+) -> list[list[tuple[str, range]]] | None:
+    """Which values some other columns have, if an UPDATE or a DELETE is for all such rows.
+
+    That is how Django tells of the objects that refer to others: the rows that
+    have one of the values in this column, or in that one, or in each of two if
+    one of them says to what kind of object. Each way in which a row can be one
+    of them is given by its columns, with the places of their values. ``None``
+    if anything else is said of the rows.
+    """
+
+    about = _condition(writing, columns)
+    if about is None:
+        return None
+    own, place, condition = about
+    found = []
+    for begin, way, depth in _joined_by("or", place, condition):
+        having = []
+        for at, one_of_all, _ in _joined_by("and", begin, way, depth):
+            closed = _closed_up(one_of_all)
+            named = next((one for one in others if _is_one_of(own + _spelled(one), closed)), None)
+            if named is None:
+                return None
+            having.append((named, range(at, at + closed.count("%s"))))
+        found.append(having)
+    return found
 
 
 def key_inserted(writing: Writing, columns: Sequence[str]) -> tuple[int | None, ...] | None:

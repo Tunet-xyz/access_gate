@@ -110,9 +110,40 @@ def rename_document(request, pk):
     return JsonResponse({"title": document.title})
 ```
 
+### Several objects at once
+
+Give the block a queryset or a list of them, and use the queryset that you get from it:
+
+```python
+from django.shortcuts import redirect
+from django.views.decorators.http import require_POST
+
+
+@require_POST
+def archive_documents(request):
+    rows = authorizer.resource_filter(request, "document:read", DOCUMENTS)
+    chosen = Document.objects.filter(pk__in=request.POST.getlist("chosen"))
+    with authorizer.writing(
+        request, "document:update", DOCUMENTS, filter_queryset(chosen, rows)
+    ) as documents:
+        documents.update(status="archived")
+    return redirect("/documents/")
+```
+
+Each document is decided as it is stored and as the block leaves it, and has a record of
+its own in the audit trail. If the policies deny one, all of them stay as they were.
+
+- **You get exactly the objects that were decided**, without the order and the annotations
+  of your queryset, and can filter them further. Do not use your own in the block: it asks
+  the database again, and what another request has added by then is refused.
+- **The block finds them first, and locks them after that.** If your queryset asks for
+  something that another request can change in between, such as a status, give it
+  `select_for_update()`, or filter what you get by it once more.
+- **A block takes 10,000 objects at most.**
+
 ### Deletes
 
-With `deletes=True` a block may delete the object that you name. A delete stores
+With `deletes=True` a block may delete the objects that you name. A delete stores
 nothing, so it is decided on the object as it was:
 
 ```python
@@ -140,9 +171,20 @@ Do not leave out `http_method_names`. A `DeleteView` deletes in two places: in
 method `DELETE`. The block is only in the first, so the view must not accept the
 second.
 
-If other documents refer to this one, Django deletes them with it (`CASCADE`) or
-changes them (`SET_NULL`), and the block refuses that. Delete or change those first,
-each in a block of its own.
+**What goes with an object is decided, too.** If you delete a folder, the folders in it
+go with it, and one of these can belong to someone else. So the policies decide each
+object of the model that refers to a deleted one with `CASCADE`, with the action of the
+block and as it was before that, and it has a record of its own. If they deny one, all of
+them stay. It makes no difference whether Django deletes them or the database does so by
+itself (`DB_CASCADE`, in Django 6.1), nor whether they refer to the object itself or to
+something else that goes with it.
+
+- **One that only loses its reference is refused** (`SET_NULL`, `SET_DEFAULT`, `SET()`).
+  Change such objects before that, in a block of their own.
+- **So is any other that your code or a signal deletes.** Name them all. To delete a
+  project with the documents in it, for example, give the block
+  `Document.objects.filter(project=project)`, and delete the project inside of it.
+- **Not more than 10,000 objects** can go with those that you name.
 
 ### What a block refuses
 
@@ -154,9 +196,10 @@ each in a block of its own.
   `save()`, `delete()` and `bulk_update()` do, and `filter(pk=...).update(...)`
   does. Any other that writes to the table of the model raises `RuntimeError`
   before it is sent: an `update()` of all drafts, a `bulk_create()`, SQL of your
-  own unless the key is one of its parameters. If nobody has to decide what such
-  statements do to other objects, say `allow_bulk=True`. What they do to the
-  object that you name is decided all the same, as its row is read again.
+  own unless the key is one of its parameters. Give the block a
+  [queryset](#several-objects-at-once) of the drafts, and it decides each. If nobody has
+  to decide what such statements do to other objects, say `allow_bulk=True`. What they do
+  to the objects that you name is decided all the same, as their rows are read again.
 - **Packages that keep a tree or an order** in the table move other rows with such
   statements. If the code of a block has django-mptt, django-treebeard or
   django-ordered-model do that, the block needs `allow_bulk=True`.
@@ -173,9 +216,10 @@ each in a block of its own.
   parent class. If the block makes an employee a manager, or ends that, `changed` has
   all that `Manager` adds, and at least the pointer `employee_ptr`.
 - **What the database does to other rows by itself is not seen**: by a trigger, a
-  rule, a cascade, a function or a statement that was prepared before. Neither is
-  what does not go through Django's cursors: `cursor.callproc()`, psycopg's
-  `cursor.copy()`, and all that your code sends over the connection of the driver.
+  rule, a function, a statement that was prepared before, or a foreign key with an
+  `ON DELETE` that the model does not name. Neither is what does not go through
+  Django's cursors: `cursor.callproc()`, psycopg's `cursor.copy()`, and all that your
+  code sends over the connection of the driver.
 - **It is tested with SQLite, PostgreSQL, MySQL and MariaDB.** It can read the
   statements that Django makes for Oracle, SQL Server and CockroachDB, but no test
   has run on one of these.
@@ -232,7 +276,8 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
 
 `get_object()` locks the object and decides it as it is stored. A `create()` names
 no object, and each document that it stores is decided. `write_action()` takes
-`deletes=True` and `allow_bulk=True` as `writing()` does. A denial is answered as
+`deletes=True` and `allow_bulk=True` as `writing()` does, and decides
+[what goes with a deleted object](#deletes), too. A denial is answered as
 any other of the view is, so a caller who may not know of the object gets a 404,
 and someone who is not signed in a 401 if the view has a way to do that. A request
 that fails validation stores nothing and is not audited.
@@ -245,7 +290,9 @@ An action of your own works the same. One that stores something although nobody
 decided it, because it did not call `get_object()`, is undone, answered with a
 403 and logged. For one that reads one document and creates another, use
 `object_action("document:read")` and put the create into
-`self.access_gate_authorizer.writing(...)`.
+`self.access_gate_authorizer.writing(...)`. For one that changes several, use
+`filtered_action("document:read")`, and give `writing()` those that are chosen of
+`self.filter_queryset(self.get_queryset())`.
 
 ## SQLAlchemy
 

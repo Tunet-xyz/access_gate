@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import partial, wraps
 from inspect import isawaitable
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from asgiref.sync import iscoroutinefunction, sync_to_async
 from django.core.exceptions import PermissionDenied
@@ -22,7 +22,7 @@ from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
-    from django.db.models import Model
+    from django.db.models import Model, QuerySet
 
     from ..policy_source import ManagedPolicySet
     from .django_orm import ModelSchema
@@ -32,6 +32,8 @@ _RESOLVER_POLICY = "access_gate.resolver"
 _DJANGO_RESPONSES = (Http404, PermissionDenied)
 
 View = TypeVar("View", bound=Callable[..., object])
+_Object = TypeVar("_Object", bound="Model")
+_Queryset = TypeVar("_Queryset", bound="QuerySet[Any]")
 Resolved = TypeVar("Resolved")
 SubjectResolverFunction = Callable[[HttpRequest], Subject | Awaitable[Subject]]
 ResourceResolverFunction = Callable[..., Resource | None | Awaitable[Resource | None]]
@@ -285,18 +287,57 @@ class DjangoAuthorizer:
             partial(self.engine._decide_write, asked, before, after, changed)
         )
 
+    @overload
     def writing(
         self,
         request: HttpRequest,
         action: str,
         schema: ModelSchema,
-        instance: Model | None = None,
+        target: Model | None = None,
         *,
         deletes: bool = False,
         allow_bulk: bool = False,
         using: str | None = None,
-    ) -> AbstractContextManager[None]:
-        """Store an object in a ``with`` block, and keep that only if it is allowed.
+    ) -> AbstractContextManager[None]: ...
+
+    @overload
+    def writing(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ModelSchema,
+        target: _Queryset,
+        *,
+        deletes: bool = False,
+        allow_bulk: bool = False,
+        using: str | None = None,
+    ) -> AbstractContextManager[_Queryset]: ...
+
+    @overload
+    def writing(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ModelSchema,
+        target: Iterable[_Object],
+        *,
+        deletes: bool = False,
+        allow_bulk: bool = False,
+        using: str | None = None,
+    ) -> AbstractContextManager[QuerySet[_Object]]: ...
+
+    def writing(
+        self,
+        request: HttpRequest,
+        action: str,
+        schema: ModelSchema,
+        target: Model | Iterable[Model] | None = None,
+        *,
+        deletes: bool = False,
+        allow_bulk: bool = False,
+        using: str | None = None,
+    ) -> AbstractContextManager[Any]:
+        """Store objects in a ``with`` block, and keep that only if it is allowed.
 
         Give the object that the write changes, or none for a write that
         creates one::
@@ -307,15 +348,23 @@ class DjangoAuthorizer:
             with authorizer.writing(request, "document:create", DOCUMENTS):
                 form.save()
 
-        The block runs in a transaction. Before it, the row of the object is
+        For several objects, give a queryset or a list of them, and use what
+        the block gives you: a queryset of exactly the objects that it has
+        decided, also if others match by then::
+
+            chosen = Document.objects.filter(pk__in=request.POST.getlist("chosen"))
+            with authorizer.writing(request, "document:archive", DOCUMENTS, chosen) as documents:
+                documents.update(archived=True)
+
+        The block runs in a transaction. Before it, the row of each object is
         locked and the action decided on the object as it is stored, whatever
         ``document`` has been given in memory by then. After it, the action is
-        decided on what the row has become, or on each object of the model that
+        decided on what each row has become, or on each object of the model that
         the block has created. Policies can read ``action.attributes.changed``
         and ``.previous``, as in ``AuthorizationEngine.authorize_write()``;
         ``changed`` also names the fields of the model that the schema does not.
 
-        A denial undoes the block, is audited, and raises Django's
+        One denial undoes the block, is audited, and raises Django's
         ``PermissionDenied``, which is an :class:`~access_gate.AuthorizationDenied`
         too and so has the ``decision``. The denial handler is not called: a
         block cannot answer a request. Someone whom the policies allow to
@@ -326,15 +375,20 @@ class DjangoAuthorizer:
         for a new one, or a new one in the block of an object that is named.
         Give it a block of its own, which can be inside this one.
 
-        With ``deletes=True`` the block may delete the object that is named,
-        and is then decided on what that was. No block deletes another one.
+        With ``deletes=True`` the block may delete the objects that are named,
+        and is then decided on what they were. Those of the model that Django or
+        the database deletes with them (``CASCADE``, ``DB_CASCADE``) are decided
+        in the same way, each on what it was before the block. One that would
+        lose its reference to a deleted object instead (``SET_NULL``) is refused,
+        unless it is named as well. No block deletes any others.
 
         A statement that writes to the table of the model and does not say to
         which rows by their keys raises ``RuntimeError`` before it is sent: an
         ``update()`` of whatever a filter finds, ``bulk_create()``, SQL of your
-        own. With ``allow_bulk=True`` it is sent, and nobody decides what it
-        does to other objects than the one that is named. A statement that
-        would end the transaction raises in any case.
+        own. Give the block a queryset of what it is for. With
+        ``allow_bulk=True`` it is sent, and nobody decides what it does to other
+        objects than those that are named. A statement that would end the
+        transaction raises in any case.
 
         Keep other effects out of the block, or in ``transaction.on_commit()``.
         ``using`` names the database if the routers do not. For synchronous
@@ -348,7 +402,7 @@ class DjangoAuthorizer:
             request,
             action,
             schema,
-            instance,
+            target,
             deletes=deletes,
             allow_bulk=allow_bulk,
             using=using,

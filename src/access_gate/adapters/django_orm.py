@@ -23,11 +23,11 @@ the column values this schema names, in the form its types describe:
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from types import MappingProxyType
-from typing import Any, TypeVar, cast
+from typing import Any, Final, TypeVar, cast
 
 from django.apps import apps
 from django.core.exceptions import FullResultSet, ObjectDoesNotExist, ValidationError
@@ -388,16 +388,14 @@ def model_schema(
     return ModelSchema(kind, columns, identity, frozenset(absent), model)
 
 
-def _related_values(
-    model: type[models.Model],
-    path: str,
-    key_of: Callable[[str], object],
-    condition: Q | None = None,
-) -> QuerySet[Any]:
-    """What related rows hold at the end of ``path``, for one row of ``model``.
+def _rows_behind(
+    model: type[models.Model], path: str, condition: Q | None
+) -> tuple[Any, Any, str, str]:
+    """The rows behind the first relation to many on ``path``, of which ``condition`` says
+    which count.
 
-    ``key_of`` gives what that row has at the end of another path, to which
-    the related rows refer. ``condition`` says which of them count.
+    Then the field by which they refer to a row of ``model``, the path to what
+    that row has for them, and the one from them to the end of ``path``.
     """
 
     steps, names = _steps(model, path), path.split("__")
@@ -416,14 +414,30 @@ def _related_values(
             near, far = far, near
         others = relation.remote_field.through
         back, onward = others._meta.get_field(near), [far, *onward]
-    key = key_of("__".join([*names[:crossing], back.target_field.attname]))
     rows: Any = QuerySet(others)
     if counted is not None:
         # The rows of a linking table count if the ones that they lead to do.
         rows = counted if others is step.related_model else rows.filter(**{f"{far}__in": counted})
+    return rows, back, "__".join([*names[:crossing], back.target_field.attname]), "__".join(onward)
+
+
+def _related_values(
+    model: type[models.Model],
+    path: str,
+    key_of: Callable[[str], object],
+    condition: Q | None = None,
+) -> QuerySet[Any]:
+    """What related rows hold at the end of ``path``, for one row of ``model``.
+
+    ``key_of`` gives what that row has at the end of another path, to which
+    the related rows refer. ``condition`` says which of them count.
+    """
+
+    rows, back, near, onward = _rows_behind(model, path, condition)
+    key = key_of(near)
     # To filter(), None would be every row that refers to nothing.
     rows = rows.none() if key is None else rows.filter(**{back.attname: key}).order_by()
-    return cast("QuerySet[Any]", rows.annotate(**{_VALUE: F("__".join(onward))}))
+    return cast("QuerySet[Any]", rows.annotate(**{_VALUE: F(onward)}))
 
 
 def _related_test(test: FieldTest, model: type[models.Model]) -> Q:
@@ -585,6 +599,14 @@ def filter_queryset(queryset: _Queryset, rows: ResourceFilter) -> _Queryset:
     return cast("_Queryset", kept)
 
 
+def _ends(step: Any) -> tuple[str, str]:
+    """The columns that a relation to one row compares: here, and there."""
+
+    if step.concrete:
+        return step.attname, step.target_field.attname
+    return step.field.target_field.attname, step.field.attname
+
+
 def _next(value: Any, step: Any, primary: bool) -> Any:
     """The row that a relation to one row leads to, or ``None``."""
 
@@ -596,10 +618,7 @@ def _next(value: Any, step: Any, primary: bool) -> Any:
             if type(model._base_manager) is models.Manager:
                 return None
     # A manager may have left it out. The database has it, and so has the filter.
-    if step.concrete:
-        near, far = step.attname, step.target_field.attname
-    else:
-        near, far = step.field.target_field.attname, step.field.attname
+    near, far = _ends(step)
     key = getattr(value, near)
     if key is None:
         return None
@@ -609,6 +628,17 @@ def _next(value: Any, step: Any, primary: bool) -> Any:
     if primary:
         step.set_cached_value(value, found)
     return found
+
+
+def _distinct(held: Any, last: Any, *keys: str) -> Any:
+    """What related rows hold, each once, after the columns by which they refer to others."""
+
+    written: Any = F(_VALUE)
+    if _stored_kind(last) in _STRING_FIELDS:
+        # To a collation "Staff" and "staff" may be one value. The list has both.
+        written = _Characters(written)
+    held = held.filter(**_NOT_NULL).annotate(**{_CHARACTERS: written})
+    return held.values_list(*keys, _VALUE, _CHARACTERS).distinct()
 
 
 def _read(instance: Any, path: str, condition: Q | None = None, *, primary: bool = False) -> object:
@@ -623,15 +653,10 @@ def _read(instance: Any, path: str, condition: Q | None = None, *, primary: bool
     steps = _steps(model, path)
     if any(map(_has_many, steps)):
         held = _related_values(model, path, partial(_read, instance, primary=primary), condition)
-        held = held.using(instance._state.db).filter(**_NOT_NULL)
-        written: Any = F(_VALUE)
-        if _stored_kind(steps[-1]) in _STRING_FIELDS:
-            # To a collation "Staff" and "staff" may be one value. The list has both.
-            written = _Characters(written)
-        held = held.annotate(**{_CHARACTERS: written}).values_list(_VALUE, _CHARACTERS).distinct()
+        values = _distinct(held.using(instance._state.db), steps[-1])
         # One more than a policy compares: ResourceSchema.resource() refuses those.
         # The database has no order for them, and the same ones are the same list.
-        return sorted(value for value, _ in held[: MAX_COLLECTION_ITEMS + 1])
+        return sorted(value for value, _ in values[: MAX_COLLECTION_ITEMS + 1])
     for step in steps[:-1]:
         value = _next(value, step, primary)
         if value is None:
@@ -668,13 +693,23 @@ def model_resource(instance: models.Model, schema: ModelSchema) -> Resource:
     return _resource(instance, schema)
 
 
-def _resource(instance: models.Model, schema: ModelSchema, *, primary: bool = False) -> Resource:
+def _resource(
+    instance: models.Model,
+    schema: ModelSchema,
+    *,
+    primary: bool = False,
+    lists: Mapping[str, object] = MappingProxyType({}),
+) -> Resource:
+    """``lists`` are the attributes that are read already."""
+
     if not isinstance(schema, ModelSchema) or schema.model is None:
         raise TypeError("model_resource requires a schema that model_schema() returned.")
     if not isinstance(instance, schema.model):
         raise TypeError(f"model_resource requires a {schema.model.__name__} object.")
     stored = {
-        name: _read(instance, column.column, _condition(column), primary=primary)
+        name: lists[name]
+        if name in lists
+        else _read(instance, column.column, _condition(column), primary=primary)
         for name, column in schema.attributes.items()
     }
     if schema.identifier is not None:
@@ -686,3 +721,97 @@ def _resource(instance: models.Model, schema: ModelSchema, *, primary: bool = Fa
         if isinstance(identifier, tuple):
             identifier = None if None in identifier else key.value_to_string(instance)
     return schema.resource(stored, identifier)
+
+
+# -- Several objects at once -----------------------------------------------------------------
+
+# To a query for the rows of many keys, so many are given at a time.
+_AT_ONCE: Final = 500
+
+
+def _parts(values: Collection[Any], size: int = _AT_ONCE) -> Iterator[list[Any]]:
+    listed = list(values)
+    for begin in range(0, len(listed), size):
+        yield listed[begin : begin + size]
+
+
+def _resources(instances: Sequence[Any], schema: ModelSchema, alias: str) -> list[Resource]:
+    """The resources of objects that are being written, with as many queries as one of them takes.
+
+    They have been read over the connection with that alias, and nothing is assigned to them.
+    """
+
+    model: Any = schema.model
+    lists: list[dict[str, object]] = [{} for _ in instances]
+    for name, column in schema.attributes.items():
+        steps = _steps(model, column.column)
+        reached: list[Any] = [*instances]
+        for step in steps[:-1]:
+            if _has_many(step):
+                break
+            _fill(reached, step)
+            reached = [
+                found for value in reached if (found := _next(value, step, True)) is not None
+            ]
+        if any(map(_has_many, steps)):
+            held = _lists(instances, model, column.column, _condition(column), alias)
+            for one, values in zip(lists, held, strict=True):
+                one[name] = values
+    return [
+        _resource(instance, schema, primary=True, lists=one)
+        for instance, one in zip(instances, lists, strict=True)
+    ]
+
+
+def _fill(values: Iterable[Any], step: Any) -> None:
+    """Read what a relation to one row leads to, for all of these at once, as :func:`_next` does."""
+
+    near, far = _ends(step)
+    asking = [
+        value for value in values if not step.is_cached(value) and getattr(value, near) is not None
+    ]
+    if len(asking) < 2:
+        return
+    waiting: dict[object, list[Any]] = {}
+    for value in asking:
+        waiting.setdefault(getattr(value, near), []).append(value)
+    database = router.db_for_write(step.related_model, instance=asking[0])
+    rows: Any = QuerySet(step.related_model).using(database)
+    for keys in _parts(waiting):
+        found = {getattr(row, far): row for row in rows.filter(**{f"{far}__in": keys})}
+        rest = [key for key in keys if key not in found]
+        # To a collation "acme" and "ACME" may be one key. Then each of the rest is asked for.
+        is_known = not (rest and found and rows.filter(**{f"{far}__in": rest}).exists())
+        for key in keys:
+            if key in found or is_known:
+                for value in waiting[key]:
+                    step.set_cached_value(value, found.get(key))
+
+
+def _lists(
+    instances: Sequence[Any], model: Any, path: str, condition: Q | None, alias: str
+) -> list[object]:
+    """What related rows hold at the end of ``path``, for each of some objects."""
+
+    if len(instances) == 1:
+        return [_read(instances[0], path, condition, primary=True)]
+    rows, back, near, onward = _rows_behind(model, path, condition)
+    keys = [_read(instance, near, primary=True) for instance in instances]
+    found: dict[object, list[Any]] = {key: [] for key in keys if key is not None}
+    for part in _parts(found):
+        held = rows.using(alias).filter(**{f"{back.attname}__in": part}).order_by()
+        values = _distinct(
+            held.annotate(**{_VALUE: F(onward)}), _steps(model, path)[-1], back.attname
+        )[: MAX_COLLECTION_ITEMS + 1]
+        listed = [(back.get_prep_value(key), value) for key, value, _ in values]
+        if len(listed) > MAX_COLLECTION_ITEMS or any(key not in found for key, _ in listed):
+            # Those of fewer objects at a time, down to one: also if to a collation "acme" and
+            # "ACME" are one key.
+            half = len(instances) // 2
+            return [
+                *_lists(instances[:half], model, path, condition, alias),
+                *_lists(instances[half:], model, path, condition, alias),
+            ]
+        for key, value in listed:
+            found[key].append(value)
+    return [[] if key is None else sorted(found[key]) for key in keys]

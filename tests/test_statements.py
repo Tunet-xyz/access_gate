@@ -6,9 +6,10 @@ import random
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Iterator
 
 import pytest
-from random_statements import KEYS, Statement, new_database, rows
+from random_statements import KEYS, OTHERS, Statement, new_database, rows
 from sql_texts import ENDING, ENDING_THERE, GOING_ON, READING, STORING, TEXTS
 
 from access_gate.adapters._statements import (
@@ -19,6 +20,7 @@ from access_gate.adapters._statements import (
     keys_in,
     may_change,
     read,
+    referring_in,
     savepoint_in,
     shown,
     word_of,
@@ -222,7 +224,7 @@ def test_what_a_statement_does_to_a_savepoint(sql: str, found: tuple[str, str] |
         ("postgresql", "UPDATE paper SET a = 1 WHERE a = %s AND id = %s AND b = %s", [(1,)]),
         ("postgresql", "UPDATE paper SET a = 1 WHERE a = %s AND (b > %s AND id = %s)", [(2,)]),
         ("postgresql", "UPDATE paper SET a = 1 WHERE (b = %s OR c = %s) AND id = %s", [(2,)]),
-        ("postgresql", "UPDATE paper SET a = 1 WHERE id = %s AND id = %s", [(1,)]),
+        ("postgresql", "UPDATE paper SET a = 1 WHERE id = %s AND id = %s", [(0,)]),
         ("postgresql", "SELECT %s; UPDATE paper SET a = %s WHERE id = %s", [(2,)]),
         ("postgresql", "UPDATE paper SET a = '%s' WHERE id = %s", [(0,)]),
         ("postgresql", "UPDATE paper SET a = '%%s' WHERE id = %s", [(0,)]),
@@ -299,13 +301,14 @@ def test_the_rows_with_a_key_of_two_columns(sql: str, places: list[tuple[int, ..
     assert keys_in(writing(sql), ["_a", "_b"]) == places
 
 
-def test_no_row_with_another_key_is_changed() -> None:
-    """Whatever the statement is: this is what SQLite says it changes."""
+def changes(
+    seed: int, counted: Counter[str], *, refers: bool = False
+) -> Iterator[tuple[Statement, dict[object, object], set[object], Writing]]:
+    """Statements at random, the rows before each, those that SQLite says it changes, as read."""
 
-    seed = random.randrange(2**32)
-    choose, there, counted = random.Random(seed), new_database(), Counter[str]()
+    choose, there = random.Random(seed), new_database()
     for _ in range(3_000):
-        statement = Statement(choose)
+        statement = Statement(choose, refers=refers)
         table, before = statement.table, rows(there, statement.table)
         there.execute("begin")
         try:
@@ -321,14 +324,142 @@ def test_no_row_with_another_key_is_changed() -> None:
         found = read(statement.text, "sqlite")
         assert found.values == len(statement.values)
         (part,) = [part for part in found.writings if word_of(table) in part.names]
-        places = keys_in(part, [word_of(column) for column in KEYS[table]])
+        yield statement, before, changed, part
+    there.close()
+
+
+def test_no_row_with_another_key_is_changed() -> None:
+    seed, counted = random.randrange(2**32), Counter[str]()
+    for statement, _, changed, part in changes(seed, counted):
+        places = keys_in(part, [word_of(column) for column in KEYS[statement.table]])
         counted[f"{'nobody knows' if places is None else 'named'}, {bool(changed)}"] += 1
         if places is not None:
             named = {tuple(statement.values[place] for place in key) for key in places}
             assert changed <= named, (seed, statement.text, statement.values)
-    there.close()
     # It is about something: some of each kind.
     assert counted.pop("wrong", 0) < 600 and len(counted) == 4 and min(counted.values()) > 100
+
+
+# -- The rows that refer to others -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("database", "sql", "ways"),
+    [
+        # As Django writes them.
+        (
+            "sqlite",
+            'DELETE FROM "paper" WHERE "paper"."shelf_id" IN (%s, %s, %s)',
+            [[("shelf_id", (0, 1, 2))]],
+        ),
+        (
+            "postgresql",
+            'UPDATE "paper" SET "a" = %s, "b" = NULL WHERE ("paper"."shelf_id" IN (%s, %s) OR '
+            '"paper"."after_id" IN (%s) OR "paper"."shelf_id" = %s)',
+            [[("shelf_id", (1, 2))], [("after_id", (3,))], [("shelf_id", (4,))]],
+        ),
+        (
+            "mysql",
+            "DELETE FROM `paper` WHERE (`paper`.`kind_id` = %s AND "
+            "`paper`.`object_id` IN (%s, %s))",
+            [[("kind_id", (0,)), ("object_id", (1, 2))]],
+        ),
+        (
+            "microsoft",
+            "UPDATE [paper] SET [a] = NULL WHERE ([paper].[after_id] IN (%s) OR "
+            "([paper].[kind_id] = %s AND [paper].[object_id] IN (%s)));",
+            [[("after_id", (0,))], [("kind_id", (1,)), ("object_id", (2,))]],
+        ),
+        ("oracle", 'DELETE FROM "PAPER" WHERE "PAPER"."SHELF_ID" = %s', [[("shelf_id", (0,))]]),
+        # As others do.
+        ("postgresql", "DELETE FROM paper WHERE after_id = %s", [[("after_id", (0,))]]),
+        (
+            "postgresql",
+            "DELETE FROM paper WHERE ((paper.after_id = %s) AND (shelf_id in (%s,%s)))",
+            [[("after_id", (0,)), ("shelf_id", (1, 2))]],
+        ),
+        (
+            "postgresql",
+            "DELETE FROM paper WHERE after_id = %s OR (shelf_id = %s OR shelf_id = %s)",
+            [[("after_id", (0,))], [("shelf_id", (1,))], [("shelf_id", (2,))]],
+        ),
+        # It is about other rows, too, or it cannot be told about which.
+        ("postgresql", "DELETE FROM paper", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = %s OR id = %s", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = %s OR title = %s", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = %s AND title = %s", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id <> %s", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id >= %s", None),
+        ("postgresql", "DELETE FROM paper WHERE NOT after_id = %s", None),
+        ("postgresql", "DELETE FROM paper WHERE NOT (after_id = %s OR shelf_id = %s)", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id NOT IN (%s, %s)", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id IS NULL", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = 7", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id IN (%s, 7)", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = %s + 1", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id = ANY(%s)", None),
+        ("postgresql", "DELETE FROM paper WHERE after_id IN (SELECT id FROM crew)", None),
+        # "and" comes first, whatever it looks like.
+        (
+            "postgresql",
+            "DELETE FROM paper WHERE after_id = %s OR shelf_id = %s AND title = %s",
+            None,
+        ),
+        ("postgresql", "DELETE FROM paper USING crew WHERE after_id = %s", None),
+        ("postgresql", "DELETE FROM paper WHERE crew.after_id = %s", None),
+        ("postgresql", "DELETE FROM paper AS p WHERE p.after_id = %s", None),
+        ("postgresql", "INSERT INTO paper (after_id) VALUES (%s)", None),
+    ],
+)
+def test_the_rows_that_refer_to_others(
+    database: str, sql: str, ways: list[list[tuple[str, tuple[int, ...]]]] | None
+) -> None:
+    others = [word_of(column) for column in ("shelf_id", "after_id", "kind_id", "object_id")]
+    found = referring_in(writing(sql, database), ["_id"], others)
+    told = found and [[(column, tuple(places)) for column, places in way] for way in found]
+    expected = ways and [[(word_of(column), places) for column, places in way] for way in ways]
+    assert told == expected
+
+
+def test_no_row_that_refers_to_no_such_other_is_changed() -> None:
+    seed, counted = random.randrange(2**32), Counter[str]()
+    for statement, before, changed, part in changes(seed, counted, refers=True):
+        keys, others = KEYS[statement.table], OTHERS[statement.table]
+        ways = referring_in(part, [*map(word_of, keys)], [*map(word_of, others)])
+        counted[f"{'nobody knows' if ways is None else 'told'}, {bool(changed)}"] += 1
+        # The key comes first in each of these, and then all columns.
+        at = {word_of(column): place for place, column in enumerate(keys + keys + others)}
+        for key in changed if ways is not None else ():
+            row = before[key]
+            assert isinstance(row, tuple) and any(
+                all(
+                    row[at[column]] in [statement.values[at_] for at_ in those]
+                    for column, those in way
+                )
+                for way in ways or ()
+            ), (seed, statement.text, statement.values, row)
+    assert counted.pop("wrong", 0) < 600 and len(counted) == 4 and min(counted.values()) > 100
+
+
+@pytest.mark.parametrize(
+    ("sql", "removes"),
+    [
+        ("DELETE FROM paper WHERE id = 1", True),
+        ("TRUNCATE paper", True),
+        ("REPLACE INTO paper VALUES (1)", True),
+        ("INSERT OR REPLACE INTO paper VALUES (1)", True),
+        ("MERGE INTO paper USING crew ON paper.id = crew.id WHEN MATCHED THEN DELETE", True),
+        ("INSERT INTO paper VALUES (1)", False),
+        ("INSERT INTO paper VALUES (1) ON CONFLICT DO NOTHING", False),
+        ("UPDATE paper SET a = 1", False),
+        ("COPY paper FROM STDIN", False),
+        ("SELECT * INTO paper FROM crew", False),
+    ],
+)
+def test_which_statements_can_remove_rows(sql: str, removes: bool) -> None:
+    for database in ("sqlite", "postgresql", "mysql"):
+        for found in read(sql, database).writings:
+            assert "_paper" not in found.names or found.may_remove is removes
 
 
 # -- New rows ----------------------------------------------------------------------------

@@ -163,8 +163,9 @@ class DocumentViewSet(AccessGateViewMixin, ModelViewSet):
 - **`write_action("...")`** is for what creates, changes or deletes an object. It
   is decided on the object as it is stored, when the view calls `get_object()`, and
   once the handler is done on what that has stored. `deletes=True` lets the handler
-  delete the object. Neither the handler nor the serializer changes, and a denial
-  undoes everything they stored ([deciding what a write stores](writes.md)).
+  delete the object, and what goes with it is decided, too. Neither the handler nor the
+  serializer changes, and a denial undoes everything they stored
+  ([deciding what a write stores](writes.md)).
 - **`access_gate_schema`** takes the place of `get_access_gate_resource(obj)`. A
   view that has that method too uses it for its objects.
 - **`access_gate_hidden_without`** names the action without which nobody learns
@@ -438,7 +439,7 @@ the resource as it is. These decide what the view makes of it as well:
 
 | | A write, on both states of its resource |
 | --- | --- |
-| Django | `with authorizer.writing(request, "document.update", DOCUMENTS, document):` around what stores it |
+| Django | `with authorizer.writing(request, "document.update", DOCUMENTS, document):` around what stores it, or with a queryset for several |
 | Django REST Framework | `write_action("document.update")` in `access_gate_actions` |
 | FastAPI with SQLAlchemy | `authorizer.require_write("document.update", DOCUMENTS)`, a dependency that gives the handler a `write`, and `async with write(session, Document, key) as document:` around what stores it |
 | Flask with SQLAlchemy | `@authorizer.require_write("document.update", DOCUMENTS)`, and `with write(session, Document, key) as document:` in the view |

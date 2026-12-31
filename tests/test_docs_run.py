@@ -1768,13 +1768,84 @@ def test_the_guide_to_writes_in_django(stored: Any) -> None:
     assert kept(ours) == ("three", "acme")
 
 
+def test_the_guide_to_writes_on_several_objects_in_django(stored: Any) -> None:
+    from django.core.exceptions import PermissionDenied
+    from django.test import RequestFactory, override_settings
+
+    in_views, _, archiving, *_ = read(WRITES)
+    sink, ada = MemorySink(), stored.User.objects.create(username="ada of several")
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    policies = [
+        TenantBoundaryPolicy(),
+        OwnerPolicy(actions={"document:update", "document:delete"}),
+        AuthenticatedPolicy(actions={"document:read"}),
+    ]
+    page = run(
+        in_views,
+        archiving,
+        engine=AuthorizationEngine(policies, audit_sink=sink),
+        Document=stored.Document,
+        DocumentForm=None,
+    )
+    documents, project = stored.Document.objects, stored.Project.objects.create(tenant_id="acme")
+    one, two, shared, theirs = (
+        documents.create(tenant_id=tenant, owner=owner, status="draft", project=project)
+        for tenant, owner in (("acme", ada), ("acme", ada), ("acme", None), ("globex", ada))
+    )
+
+    def ask(*chosen: Any, method: str = "post") -> int:
+        request = getattr(RequestFactory(), method)("/", {"chosen": [one.pk for one in chosen]})
+        request.user = ada
+        with override_settings(ROOT_URLCONF=()):
+            return int(page.archive_documents(request).status_code)
+
+    def archived() -> set[int]:
+        there = documents.filter(project=project, status="archived")
+        return {*there.values_list("pk", flat=True)}
+
+    assert ask(one, method="get") == 405
+    # One of them may be read, and not changed.
+    with pytest.raises(PermissionDenied):
+        ask(one, shared)
+    assert not archived()
+    # Of one that she may not read she is told as little as of one that does not exist.
+    assert ask(one, two, theirs) == 302
+    assert archived() == {one.pk, two.pk}
+    assert decided_in(sink) == [
+        ("update", False, "stored", ()),
+        ("update", True, "written", ("status",)),
+        ("update", True, "written", ("status",)),
+    ]
+
+    # As the guide says of deletes: a project with the documents in it.
+    request = RequestFactory().post("/")
+    request.user = ada
+
+    def delete_project() -> None:
+        inside = documents.filter(project=project)
+        with page.authorizer.writing(
+            request, "document:delete", page.DOCUMENTS, inside, deletes=True
+        ):
+            project.delete()
+
+    with pytest.raises(PermissionDenied):
+        delete_project()
+    assert documents.filter(project=project).count() == 4
+    documents.filter(pk__in=[shared.pk, theirs.pk]).update(owner=ada, tenant_id="acme")
+    project.refresh_from_db()
+    sink.records.clear()
+    delete_project()
+    assert not documents.filter(pk__in=[one.pk, two.pk, shared.pk, theirs.pk]).exists()
+    assert decided_in(sink) == [("delete", True, "stored", ())] * 4
+
+
 def test_the_guide_to_writes_on_deletes_in_django(stored: Any) -> None:
     from django.core.exceptions import PermissionDenied
     from django.http import Http404
     from django.test import RequestFactory
     from django.views.generic import DeleteView
 
-    in_views, _, deleting, *_ = read(WRITES)
+    in_views, _, _, deleting, *_ = read(WRITES)
     sink, ada = MemorySink(), stored.User.objects.create(username="ada of the deletes")
     ada.access_gate_attributes = {"tenant_id": "acme"}
     policies = [
@@ -1824,6 +1895,8 @@ def test_the_guide_to_writes_on_deletes_in_django(stored: Any) -> None:
 
 def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
     pytest.importorskip("rest_framework")
+    from rest_framework.decorators import action
+    from rest_framework.response import Response
     from rest_framework.serializers import ModelSerializer
     from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -1832,7 +1905,7 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
             model = stored.Document
             fields = ["id", "title", "status", "tenant_id", "owner"]
 
-    in_views, _, _, in_a_view_set, *_ = read(WRITES)
+    in_views, _, _, _, in_a_view_set, *_ = read(WRITES)
     sink, ada = MemorySink(), stored.User.objects.create(username="ada v.")
     ada.access_gate_attributes = {"tenant_id": "acme"}
     owners = OwnerPolicy(actions={"document:delete"})
@@ -1898,6 +1971,33 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
     del new["owner"]
     for view, status in ((ForOwners, 403), (OfOnesOwn, 201)):
         assert ask("post", view=view, **new, tenant_id="acme") == status
+
+    # An action of one's own that changes several, as the guide says.
+    class Archive(page.DocumentViewSet):  # type: ignore[misc,name-defined]
+        access_gate_actions = {"archive": page.filtered_action("document:read")}
+
+        @action(detail=False, methods=["post"])
+        def archive(self, request: Any) -> Any:
+            rows = self.filter_queryset(self.get_queryset())
+            chosen = rows.filter(pk__in=request.data["chosen"])
+            with self.access_gate_authorizer.writing(
+                request, "document:update", page.DOCUMENTS, chosen
+            ) as mine:
+                return Response(mine.update(status="archived"))
+
+    mine = documents.create(title="mine", tenant_id="acme", owner=ada, status="draft")
+    sent = {"chosen": [shared.pk, mine.pk, theirs.pk]}
+    request = APIRequestFactory().post("/", sent, format="json")
+    force_authenticate(request, ada)
+    sink.records.clear()
+    assert Archive.as_view({"post": "archive"})(request).data == 2
+    archived = documents.filter(status="archived", pk__in=sent["chosen"])
+    assert {*archived.values_list("pk", flat=True)} == {shared.pk, mine.pk}
+    assert [(asked.action, decision.allowed) for asked, decision in sink.records] == [
+        ("document:read", True),
+        ("document:update", True),
+        ("document:update", True),
+    ]
 
 
 def sqlalchemy_documents(folder: Path) -> Any:
@@ -1965,7 +2065,7 @@ def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from sqlalchemy.pool import NullPool
 
-    _, _, _, _, in_fastapi, *_ = read(WRITES)
+    _, _, _, _, _, in_fastapi, *_ = read(WRITES)
     store, sink = sqlalchemy_documents(tmp_path), MemorySink()
     engine = create_async_engine(f"sqlite+aiosqlite:///{store.path}", poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -2019,7 +2119,7 @@ def test_the_guide_to_writes_in_fastapi(tmp_path: Path) -> None:
 
 def test_the_guide_to_writes_in_flask(tmp_path: Path) -> None:
     pytest.importorskip("flask")
-    _, _, _, _, in_fastapi, in_flask, several, _, elsewhere, *_ = read(WRITES)
+    _, _, _, _, _, in_fastapi, in_flask, several, _, elsewhere, *_ = read(WRITES)
     schema = in_fastapi.source[in_fastapi.source.index("DOCUMENTS = ") :].partition("authorizer")
     store, sink = sqlalchemy_documents(tmp_path), MemorySink()
     from access_gate.adapters.sqlalchemy import columns_schema
@@ -2110,7 +2210,7 @@ def test_the_guide_to_writes_without_a_framework(tmp_path: Path) -> None:
     from access_gate import AuthorizationDenied
 
     pytest.importorskip("sqlalchemy")
-    _, _, _, _, _, _, _, alone, *_ = read(WRITES)
+    _, _, _, _, _, _, _, _, alone, *_ = read(WRITES)
     from sqlalchemy.exc import NoResultFound
 
     from access_gate.adapters.sqlalchemy import columns_schema
@@ -2141,6 +2241,8 @@ def test_the_guide_to_writes_names_the_number_of_rows_that_are_compared() -> Non
     guide = (ROOT / WRITES).read_text(encoding="utf-8")
     assert re.findall(r"more\s+than ([0-9,]+)(?: such)? rows", guide) == [f"{n:,}" for n in most]
     assert f"block decides {_sqlalchemy_objects._MOST_ROWS:,} objects at most." in guide
+    assert f"**A block takes {_django_writes._MOST_ROWS:,} objects at most.**" in guide
+    assert f"**Not more than {_django_writes._MOST_ROWS:,} objects** can go with those" in guide
 
 
 def test_the_guide_to_writes_on_ones_own_account(

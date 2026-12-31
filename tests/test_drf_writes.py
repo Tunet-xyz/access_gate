@@ -605,9 +605,7 @@ def test_a_view_deletes_the_object_that_it_has_found(
     assert trail.lines() == [
         (DELETE, "2", "stored", "owner"),
         (DELETE, "3", "stored", "tenant"),
-        (DELETE, "1", "stored", None)
-        if deletes
-        else (DELETE, None, "written", "access_gate.write"),
+        (DELETE, "1", "stored", None) if deletes else (DELETE, "1", "written", "access_gate.write"),
     ]
     assert ("has removed the Dossier object 1" in caplog.text) is not deletes
 

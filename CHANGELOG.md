@@ -23,13 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `engine.authorize_write(subject, action, before, after)` allows a write only if
   the policies allow the action on the resource as it is stored and on what the
   write makes of it. `enforce_write()` raises for a denial.
-  - `DjangoAuthorizer.writing(request, action, schema, instance)` is a block
+  - `DjangoAuthorizer.writing(request, action, schema, target)` is a block
     around what stores an object. It reads both states from the database, in a
     transaction and with the row locked, and undoes everything that the block
-    stored unless both are allowed. Without an object it decides each one that
-    the block creates, and with `deletes=True` the block may delete the one that
-    it names. An object of the model that nobody decided is not kept, nor is a
-    new one of a subclass that takes over the row of a stored one.
+    stored unless both are allowed. The target can be a queryset or a list of
+    objects as well: each is decided, and the block gives you a queryset of exactly
+    these. Without one it decides each object that the block creates. An object of
+    the model that nobody decided is not kept, nor is a new one of a subclass that
+    takes over the row of a stored one.
   - `write_action("document:update")` in the `access_gate_actions` of a Django
     REST Framework view does that with its handler, and
     `write_action("document:delete", deletes=True)` for one that deletes. Neither
@@ -47,12 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     decide what it does to other objects, and the route audit reports that. What
     would end the transaction before the decision always raises, such as a
     `COMMIT` that is sent as text or, on MySQL, a `CREATE TABLE`.
-  - With `deletes=True` a block for SQLAlchemy decides each object that a delete
-    takes along, as it was stored: whoever may delete a folder does not delete what
-    someone else has in it. It does not matter whether a cascade of the session
-    deletes that, or the database with `ON DELETE CASCADE`, also from a row of
-    another table. What the database would only change by itself, such as with
-    `ON DELETE SET NULL`, is refused.
+  - With `deletes=True` a block may delete the objects that it names. It decides
+    each object that a delete takes along, too, as it was stored: whoever may delete
+    a folder does not delete what someone else has in it. It does not matter whether
+    Django or a SQLAlchemy session deletes that because of a cascade, or the database
+    does by itself (`ON DELETE CASCADE`, `DB_CASCADE` in Django 6.1), also from a row
+    of another table. What would only be changed by a delete, such as with `SET NULL`,
+    is refused.
   - Nothing changes what a block has decided until it is stored. What an audit
     sink or an event of a SQLAlchemy session still does to the object is decided as
     well, and refused if the policies deny it.

@@ -9,6 +9,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from enum import Enum
 
+from django.contrib.auth.models import User
+from django.db.models import QuerySet
+from django.http import HttpRequest
 from sqlalchemy import select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 from starlette.requests import Request
@@ -36,6 +39,7 @@ from access_gate import (
     SubjectAttribute,
 )
 from access_gate.adapters.django import DjangoAuthorizer
+from access_gate.adapters.django_orm import ModelSchema, model_schema
 from access_gate.adapters.fastapi import FastAPIAuthorizer
 from access_gate.adapters.flask import FlaskAuthorizer
 from access_gate.adapters.sqlalchemy import columns_schema, filter_select, related
@@ -179,3 +183,34 @@ def authorizers(engine: AuthorizationEngine, managed: ManagedPolicySet) -> None:
     decides[0].decide_many([])
     DjangoAuthorizer("engine")  # type: ignore[arg-type]
     FastAPIAuthorizer(managed)  # type: ignore[call-arg]
+
+
+class Users(QuerySet[User]):
+    """That of an application, with methods of its own."""
+
+    def retire(self) -> int:
+        return self.update(is_active=False)
+
+
+USERS: ModelSchema = model_schema(User, kind="user", attributes={"name": "username"})
+
+
+def blocks(authorizer: DjangoAuthorizer, request: HttpRequest, user: User, users: Users) -> int:
+    """The block of several objects gives a queryset of those, and the others give nothing."""
+
+    maybe = user if user.is_active else None
+    with (
+        authorizer.writing(request, "user:create", USERS),
+        authorizer.writing(request, "user:update", USERS, maybe),
+    ):
+        user.save()
+    with authorizer.writing(request, "user:retire", USERS, users) as retiring:
+        retired = retiring.retire()
+    with authorizer.writing(request, "user:delete", USERS, [user], deletes=True) as going:
+        left: int = going.exclude(username="ann").count()
+        going.delete()
+    with authorizer.writing(request, "user:update", USERS, user) as nothing:
+        nothing.update(is_active=False)  # type: ignore[attr-defined]
+    authorizer.writing(request, "user:update", USERS, 7)  # type: ignore[call-overload]
+    authorizer.writing(request, "user:update", USERS, ["7"])  # type: ignore[type-var]
+    return retired + left

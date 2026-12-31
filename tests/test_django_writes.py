@@ -681,6 +681,16 @@ def test_a_relation_of_another_package(monkeypatch: pytest.MonkeyPatch) -> None:
     # The links are the same as before.
     assert changes(replace) == ("readers",)
     assert changes(replace) == ()
+    # Those of several objects are asked for one by one.
+    trail = Trail()
+    with gate(ANYTHING, trail=trail).writing(ask(), UPDATE, ESSAYS, Essay.objects.all()) as those:
+        those.get(pk=2).readers.set([1])
+    told = {
+        request.resource.identifier: request.action_attributes["changed"]
+        for request, _ in trail.records
+        if request.resource is not None
+    }
+    assert told == {"1": (), "2": ("readers",), "3": ()}
 
 
 def test_a_block_that_changes_no_link_does_not_read_them() -> None:
@@ -846,6 +856,33 @@ def test_links_that_are_an_attribute_have_changed_if_the_attribute_has() -> None
     # And one that is something else of them says nothing of who they are.
     names = schema("readers__name")
     assert changes(lambda essay: essay.readers.add(2), names) == ("reader_ids", "readers")
+
+
+def test_the_links_of_several_objects_are_those_of_each() -> None:
+    first, second, third = Essay.objects.order_by("pk")
+    first.readers.set([2, 1])
+    second.readers.set([2])
+    first.see_also.add(second)
+    first.cites.add(third, second)
+    second.cites.add(first)
+    for essay, reader, grade in ((first, 1, 3), (first, 1, 2), (third, 2, 1)):
+        Review(essay=essay, reader_id=reader, grade=grade).save()
+        Reply(essay=essay, reader_id=reader, text=f"text {grade}").save()
+    links, them = _django_rows.links_beside(ESSAYS, Essay, []), models.QuerySet(Essay)
+
+    assert {"see_also", "cites", "judges", "repliers", "cited_by"} <= {one.name for one, _ in links}
+    for link, _ in links:
+        for name, keys in (("id", [3, 1, 99, 2]), ("title", ["two", "one"]), ("id", [])):
+            each = {
+                key: [*_django_rows.rows_behind(link, them.filter(**{name: key}))] for key in keys
+            }
+            assert _django_rows.rows_behind_each(link, them, name, keys, 9) == each, link.name
+            most = sum(map(len, each.values()))
+            found = _django_rows.rows_behind_each(link, them, name, keys, most)
+            assert found == each and (most > 1 or not keys or name != "id"), link.name
+            if most:
+                # Then they are asked for by themselves, which tells which has too many.
+                assert _django_rows.rows_behind_each(link, them, name, keys, most - 1) is None
 
 
 def test_the_same_links_in_another_order_are_the_same() -> None:
@@ -2001,8 +2038,8 @@ def test_arguments_that_cannot_be_right() -> None:
     crew = Crew.objects.get(pk=1)
     for other in (crew, "1", 1):
         with (
-            pytest.raises(TypeError, match=f"Essay objects, not a {type(other).__name__}"),
-            authorizer.writing(ask(), UPDATE, ESSAYS, other),  # type: ignore[arg-type]
+            pytest.raises(TypeError, match=f"objects, not a {type(other).__name__}"),
+            authorizer.writing(ask(), UPDATE, ESSAYS, other),  # type: ignore[call-overload]
         ):
             pytest.fail("the block ran")
     for reserved in ("changed", "previous"):

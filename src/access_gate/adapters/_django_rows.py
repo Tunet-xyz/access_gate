@@ -5,18 +5,18 @@ Private to the adapters for Django and Django REST Framework.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, cast
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import EmptyResultSet, ValidationError
 from django.db import models
-from django.db.models import ManyToManyRel
+from django.db.models import ManyToManyRel, QuerySet
 
 from ..writes import _alike
-from ._statements import bare, words_in
-from .django_orm import ModelSchema, _condition
+from ._statements import bare, words_in, words_read
+from .django_orm import ModelSchema, _condition, _has_many, _parts, _steps
 
 # -- Tables -------------------------------------------------------------------------------
 
@@ -32,6 +32,8 @@ class Table:
     # Those in which its objects have the same key: this one, that of the parent class to
     # which the key points, and so on.
     same: tuple[str, ...]
+    # The columns that say to which others its rows refer, by the words for them.
+    referring: dict[str, Any] = field(compare=False)
 
 
 _TABLES: dict[object, Table] = {}
@@ -52,7 +54,14 @@ def table_of(model: Any, connection: Any) -> Table:
             pointers = own._meta.parents.items()
             own = next((parent for parent, one in pointers if one == own._meta.pk), None)
         columns = tuple(word(column.column) for column in _columns(model._meta.pk))
-        _TABLES[place] = Table(model, same[0], columns, tuple(same))
+        # With a generic relation one of them says to which kind of object, and one to which.
+        generic = {getattr(relation, "fk_field", None) for relation in model._meta.private_fields}
+        referring = {
+            word(column.column): column
+            for column in model._meta.local_concrete_fields
+            if isinstance(column, models.ForeignKey) or column.name in generic
+        }
+        _TABLES[place] = Table(model, same[0], columns, tuple(same), referring)
     return _TABLES[place]
 
 
@@ -78,6 +87,12 @@ Row = tuple[str, tuple[object, ...]]
 def key_name(model: type[models.Model]) -> str:
     key: Any = model._meta.pk
     return str(key.attname)
+
+
+def columns_of(model: Any) -> tuple[str, ...]:
+    """The names under which an object has the parts of its key."""
+
+    return tuple(column.attname for column in _columns(model._meta.pk))
 
 
 def keys_of(instance: models.Model) -> dict[Any, object]:
@@ -150,17 +165,30 @@ def _sent(column: Any, key: Any, connection: Any) -> tuple[object, ...]:
     )
 
 
+def as_sent(model: Any, key: object, connection: Any) -> tuple[object, ...]:
+    """The key of a row as Django sends it."""
+
+    return _sent(model._meta.pk, key, connection)
+
+
+def received(column: Any, sent: object, connection: Any) -> object:
+    """A key, or what refers to one, that is given as it was sent."""
+
+    part = as_read(column, sent)
+    if isinstance(part, datetime) and part.tzinfo is None:
+        # Without the time zone, which is that of the database, if there are any.
+        part = part.replace(tzinfo=connection.timezone)
+    return part
+
+
 def found_by(table: Table, key: tuple[object, ...], connection: Any) -> dict[str, object]:
     """How to find a row whose key is given as it was sent."""
 
-    parts = []
-    for column, sent in zip(_columns(table.model._meta.pk), key, strict=True):
-        part = as_read(column, sent)
-        if isinstance(part, datetime) and part.tzinfo is None:
-            # Without the time zone, which is that of the database, if there are any.
-            part = part.replace(tzinfo=connection.timezone)
-        parts.append(part)
-    return {"pk": parts[0] if len(parts) == 1 else tuple(parts)}
+    parts = tuple(
+        received(column, sent, connection)
+        for column, sent in zip(_columns(table.model._meta.pk), key, strict=True)
+    )
+    return {"pk": parts[0] if len(parts) == 1 else parts}
 
 
 def plain(value: Any) -> object:
@@ -249,22 +277,85 @@ def _columns_behind(link: Any) -> list[Any]:
     ]
 
 
+def _back(link: Any) -> Any:
+    """How the rows behind a link refer to the object that has it, if Django made the link."""
+
+    relation = link.field if isinstance(link, ManyToManyRel) else link
+    if not isinstance(relation, models.ManyToManyField):
+        # One of another package, of which only the other side is known.
+        return None
+    name = relation.m2m_field_name() if link is relation else relation.m2m_reverse_field_name()
+    return _through(link)._meta.get_field(name)
+
+
 def rows_behind(link: Any, objects: Any) -> Any:
     """The rows behind a link of some objects, in an order that does not depend on their keys."""
 
-    field = link.field if isinstance(link, ManyToManyRel) else link
-    if not isinstance(field, models.ManyToManyField):
-        # One of another package, of which only the other side is known.
+    back = _back(link)
+    if back is None:
         return objects.order_by(f"{link.name}__pk").values_list(f"{link.name}__pk")
-    own, other = field.m2m_field_name(), field.m2m_reverse_field_name()
-    if link is not field:
-        own, other = other, own
+    relation = link.field if isinstance(link, ManyToManyRel) else link
+    names = {relation.m2m_field_name(), relation.m2m_reverse_field_name()} - {back.name}
     through = _through(link)
     # Named, because it need not be the primary key of a class that has several parents.
-    keys = objects.values(through._meta.get_field(own).target_field.name)
-    rows = models.QuerySet(through).using(objects.db).filter(**{f"{own}__in": keys})
+    keys = objects.values(back.target_field.name)
+    rows = QuerySet(through).using(objects.db).filter(**{f"{back.name}__in": keys})
+    order = [through._meta.get_field(name).attname for name in names]
+    return rows.order_by(*order, "pk").values_list(
+        *(column.attname for column in _columns_behind(link))
+    )
+
+
+def rows_behind_each(
+    link: Any, objects: Any, name: str, keys: Sequence[object], most: int
+) -> dict[object, list[Any]] | None:
+    """The same for each of several objects, by the keys that they have under a name.
+
+    ``None`` if there are more than so many of them, or if they have to be asked
+    for one object at a time.
+    """
+
+    back, found = _back(link), dict[object, list[Any]]((key, []) for key in keys)
     names = [column.attname for column in _columns_behind(link)]
-    return rows.order_by(through._meta.get_field(other).attname, "pk").values_list(*names)
+    if back is None or back.attname not in names:
+        return None
+    for part in _parts(found):
+        having = objects.filter(**{f"{name}__in": part})
+        own = {to: key for key, to in having.values_list(name, back.target_field.attname)}
+        rows = list(rows_behind(link, having)[: most + 1])
+        for row in rows:
+            key = own.get(row[names.index(back.attname)])
+            if len(rows) > most or key not in found:
+                # To a collation "acme" and "ACME" may be one key.
+                return None
+            found[key].append(row)
+    return found
+
+
+def tables_read(schema: ModelSchema, connection: Any) -> frozenset[str]:
+    """The words for what a resource is read from, besides the rows of its object.
+
+    More words than those for tables, if it depends on a condition which rows count.
+    """
+
+    words = set[str]()
+    for column in (*schema.attributes.values(), schema.identifier):
+        if column is None:
+            continue
+        for step in _steps(cast("Any", schema.model), column.column)[:-1]:
+            behind = [step.related_model, *step.related_model._meta.get_parent_list()]
+            words.update(table_of(model, connection).word for model in behind)
+            if step.many_to_many:
+                words.update(table.word for table in tables_behind(step, connection))
+            condition = _condition(column) if _has_many(step) else None
+            if condition is not None:
+                counted = QuerySet(step.related_model).using(connection.alias).filter(condition)
+                try:
+                    text, _ = counted.query.get_compiler(connection=connection).as_sql()
+                except EmptyResultSet:
+                    continue
+                words |= words_read(text, connection.vendor)
+    return frozenset(words)
 
 
 def _told(schema: ModelSchema) -> set[str]:

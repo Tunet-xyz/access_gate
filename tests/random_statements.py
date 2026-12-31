@@ -9,6 +9,8 @@ import random
 import sqlite3
 
 KEYS = {"things": ["id"], "pairs": ["x", "y"]}
+# In which a row could have the keys of others.
+OTHERS = {"things": ["a", "b", "set"], "pairs": ["a"]}
 
 
 def new_database() -> sqlite3.Connection:
@@ -37,12 +39,16 @@ def rows(connection: sqlite3.Connection, table: str) -> dict[object, object]:
 
 
 class Statement:
-    """The text of an UPDATE or a DELETE, and what is sent with it."""
+    """The text of an UPDATE or a DELETE, and what is sent with it.
 
-    def __init__(self, choose: random.Random) -> None:
+    It names its rows by their keys, or by those of others to which they refer.
+    """
+
+    def __init__(self, choose: random.Random, *, refers: bool = False) -> None:
         self.choose = choose
         self.table = choose.choice(["things", "things", "pairs"])
         self.values: list[int] = []
+        self._named = self._of_others if refers else self._key
         self.text = self._text()
 
     def _value(self, low: int = 0, high: int = 13) -> str:
@@ -95,13 +101,13 @@ class Statement:
     def _condition(self, depth: int = 0) -> str:
         kind = self.choose.random()
         if kind < 0.3 or depth > 3:
-            return self._key()
+            return self._named()
         if kind < 0.45:
             return self._other(depth)
         joined = self.choose.choices([" AND ", " and ", " OR ", "\nAND\n"], [6, 1, 2, 1])[0]
         parts = [
             self.choose.choice(
-                [self._key, lambda: self._other(depth), lambda: self._condition(depth + 1)]
+                [self._named, lambda: self._other(depth), lambda: self._condition(depth + 1)]
             )()
             for _ in range(self.choose.randint(2, 3))
         ]
@@ -130,6 +136,15 @@ class Statement:
         if kind < 0.9:
             return f"({y}, {x}) = ({value(0, 5)}, {value(0, 4)})"
         return f"{x} = {value(0, 4)}"
+
+    def _of_others(self) -> str:
+        """What names the rows that have the keys of some others."""
+
+        choose, name = self.choose, self._name(self.choose.choice(OTHERS[self.table]))
+        if choose.random() < 0.3:
+            return f"{name} = {self._value(0, 3)}"
+        values = ", ".join(self._value(0, 3) for _ in range(choose.randint(1, 3)))
+        return choose.choice(["{} IN ({})", "{} in ({})", "({} IN ({}))"]).format(name, values)
 
     def _other(self, depth: int) -> str:
         """What names no row, and is one more condition or takes another one back."""

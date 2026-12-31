@@ -415,7 +415,8 @@ class AccessGatePermission(BasePermission):  # type: ignore[misc]
           makes of it: a client who sends another owner or another tenant is
           refused, and what the view has stored is undone. Whoever may do it
           to no object at all is refused before the view runs. With
-          ``deletes=True`` the view may delete the object that it has got.
+          ``deletes=True`` the view may delete the object that it has got, and
+          what goes along with that is decided, too.
 
     ``access_gate_schema``
         What the resource of a row is, as

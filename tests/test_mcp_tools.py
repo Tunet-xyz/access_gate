@@ -657,6 +657,15 @@ def test_the_recipe_for_writes_keeps_documents_in_their_tenant(
     assert kept() == stored
     assert ask(page.document_delete, "acme", pk=ours.pk) == 200
     assert kept() == stored[1:]
+    last = page.Document.objects.get(tenant_id="acme")
+    asked = RequestFactory().post("/", {"chosen": [theirs.pk, last.pk]})
+    ann.access_gate_roles, asked.user = (), ann
+    with pytest.raises(PermissionDenied):
+        page.documents_delete(asked)
+    assert kept() == stored[1:]
+    ann.access_gate_roles = ("editor",)
+    assert page.documents_delete(asked).status_code == 200
+    assert kept() == stored[1:2]
 
 
 def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:

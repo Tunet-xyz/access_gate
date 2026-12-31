@@ -381,11 +381,9 @@ def test_a_statement_about_another_object_is_refused(
                 model.objects.filter(pk=1).update(version=2)
             BY_KEY[name](model, 2)
         assert everything(model) == before
-        # Of an object that is gone nothing is known.
-        there = None if name == "delete" else "2"
-        assert trail.lines()[-1] == (action, there, "written", UNDECIDED)
+        assert trail.lines()[-1] == (action, "2", "written", UNDECIDED)
         [record] = [record for record in caplog.records if record.name == LOGGER]
-        done = "changed" if there else "removed"
+        done = "removed" if name == "delete" else "changed"
         assert f"The write {action!r} has {done} the {model.__name__} object 2" in caplog.text
         assert f"It was at {__file__}:" in record.getMessage()
     assert len(trail.records) == 2
@@ -394,21 +392,16 @@ def test_a_statement_about_another_object_is_refused(
 @both
 def test_one_of_several_objects_is_not_decided(model: Any) -> None:
     before = everything(model)
-    statements: list[tuple[str | None, Callable[[], object]]] = [
-        ("2", lambda: model.objects.filter(pk__in=[1, 2]).update(version=5)),
-        ("2", lambda: bulk_update(model, 1, 2)),
-        (
-            "2",
-            lambda: send(
-                f"UPDATE {table(model, 'owner')} SET version = 5 WHERE {key_of(model)} = %s",
-                [(1,), (2,)],
-                many=True,
-            ),
+    statements: list[Callable[[], object]] = [
+        lambda: model.objects.filter(pk__in=[1, 2]).update(version=5),
+        lambda: bulk_update(model, 1, 2),
+        lambda: send(
+            f"UPDATE {table(model, 'owner')} SET version = 5 WHERE {key_of(model)} = %s",
+            [(1,), (2,)],
+            many=True,
         ),
-        # The second refers to the first, and goes with it.
-        (None, lambda: model.objects.get(pk=1).delete()),
     ]
-    for there, statement in statements:
+    for statement in statements:
         trail = Trail()
         with (
             pytest.raises(PermissionDenied, match="nobody decided"),
@@ -416,7 +409,7 @@ def test_one_of_several_objects_is_not_decided(model: Any) -> None:
         ):
             statement()
         assert everything(model) == before
-        assert trail.lines() == [(UPDATE, there, "written", UNDECIDED)]
+        assert trail.lines() == [(UPDATE, "2", "written", UNDECIDED)]
 
 
 @both
@@ -471,8 +464,30 @@ BULK: dict[str, Callable[[Any], object]] = {
     "replace": lambda model: send(
         f"REPLACE INTO {table(model, 'owner')} ({key_of(model)}, version) VALUES (%s, %s)", [1, 5]
     ),
-    "shelf": lambda model: Shelf.objects.get(pk=1).delete(),
 }
+
+
+@both
+def test_an_object_can_lose_what_it_refers_to(model: Any) -> None:
+    """Django says of which rows it takes a deleted shelf, by the key of the shelf."""
+
+    trail, before = Trail(), everything(model)
+    model.objects.filter(pk=3).update(shelf=Shelf.objects.create(id=2))
+
+    for action, key, shelf, there in ((CREATE, None, 1, "1"), (UPDATE, 1, 2, "3")):
+        with (
+            pytest.raises(PermissionDenied, match="nobody decided"),
+            block(model, action, key, trail=trail),
+        ):
+            Shelf.objects.get(pk=shelf).delete()
+        assert trail.lines()[-1] == (action, there, "written", UNDECIDED)
+    assert Shelf.objects.count() == 2
+    with block(model, trail=trail):
+        Shelf.objects.get(pk=1).delete()
+    assert trail.lines()[2:] == [(UPDATE, "1", "written", None)]
+    assert trail.records[-1][0].action_attributes["changed"] == ("shelf",)
+    before[0]["shelf_id"], before[2]["shelf_id"] = None, 2
+    assert everything(model) == before
 
 
 def insert(model: Any, *keys: int) -> None:
@@ -506,7 +521,7 @@ def test_a_statement_that_does_not_say_which_rows_it_changes_is_not_sent(
     with block(model, trail=trail):
         with (
             noting(model) as sent,
-            pytest.raises(RuntimeError, match="allow_bulk=True"),
+            pytest.raises(RuntimeError, match=r"allow_bulk=True\. .* give writing\(\) a queryset"),
             transaction.atomic(),
         ):
             BULK[name](model)
@@ -605,7 +620,7 @@ def test_the_object_of_the_block_can_be_deleted(model: Any, name: str) -> None:
     assert everything(model) == before[1:]
     # It is decided on what it was, and that is recorded once.
     assert trail.lines() == [
-        (UPDATE, None, "written", UNDECIDED),
+        (UPDATE, "1", "written", UNDECIDED),
         (DELETE, "1", "stored", None),
     ]
 
@@ -634,7 +649,7 @@ def test_a_block_that_may_delete_its_object(model: Any) -> None:
         model(id=1, tenant="globex", owner=7).save()
     assert trail.lines() == [
         (DELETE, "2", "stored", "owner"),
-        (DELETE, None, "written", UNDECIDED),
+        (DELETE, "2", "written", UNDECIDED),
         (DELETE, "1", "written", None),
         (DELETE, "1", "written", "tenant"),
     ]
@@ -1620,7 +1635,7 @@ def test_another_model_of_the_same_table() -> None:
     for change, there in (
         (lambda: SlipRow.objects.filter(pk=2).update(title="new"), "2"),
         (lambda: SlipRow(id=2, title="new").save(), None),
-        (lambda: SlipRow.objects.filter(pk=2).delete(), None),
+        (lambda: SlipRow.objects.filter(pk=2).delete(), "2"),
     ):
         trail = Trail()
         with pytest.raises(PermissionDenied, match="nobody decided"), block(Slip, trail=trail):

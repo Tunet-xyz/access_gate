@@ -761,9 +761,9 @@ def test_statements_by_keys_of_a_type(name: str) -> None:
         delete(ours)
     names = [str(ours), str(new)] if identifier == "key" else ["acme", "new"]
     assert [(name, allowed) for name, allowed, _ in trail.lines[:3]] == [(names[0], True)] * 3
-    # What is refused is known, too, but not of one that is gone.
+    # What is refused is known, too, also of one that would be gone.
     known = str(theirs) if identifier == "key" else "globex"
-    assert [line[:2] for line in trail.lines[3:7]] == [(known, False)] * 3 + [(None, False)]
+    assert [line[:2] for line in trail.lines[3:7]] == [(known, False)] * 4
     assert [line[:2] for line in trail.lines[7:]] == [(names[1], True), (names[0], True)]
     assert {thing.pk: thing.title for thing in model.objects.all()} == {theirs: "", new: "new"}
 
