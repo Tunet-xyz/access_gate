@@ -447,7 +447,8 @@ the resource as it is. These decide what the view makes of it as well:
 | Flask, with another store | `authorizer.check_write("document.update", before=..., after=...)` |
 
 [Deciding what a write stores](writes.md) shows each of them, and what a policy
-can ask about a change.
+can ask about a change. A [`WriteGuard`](write-guard.md) refuses what Django or
+SQLAlchemy would store outside of such a block.
 
 ## With SessionArmor
 

@@ -74,6 +74,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `changed`.
 
   See `docs/writes.md`.
+- Guards against writes that nobody decides. A block decides only what the code in
+  it stores. A `WriteGuard` finds where somebody forgot one: a statement that writes
+  to a guarded table is not sent, and raises `RuntimeError`, unless it comes from a
+  block that decides the rows of this table.
+  - `WriteGuard(DOCUMENTS, Share)` of `access_gate.adapters.django` takes schemas,
+    models, and the labels of apps. In the list of the middleware it guards every
+    request, and as a decorator or in a `with` block what no request runs.
+  - `WriteGuard(database, DOCUMENTS, Share)` of `access_gate.adapters.sqlalchemy`
+    guards what an engine sends from then on, for whomever. It takes schemas, mapped
+    classes, tables, and your base class for all of its tables.
+  - What belongs to an object is guarded with it: the rows between it and others, and
+    those that the schema has an attribute from. So are rows that the database would
+    delete or change by a foreign key.
+  - `report_only=True` sends everything and logs what a guard would refuse, with the
+    line of the application that sent it. `with guard.exempt("why"):` is for what
+    nobody has to decide.
+
+  See `docs/write-guard.md`.
 - Request schemas. A policy that reads `legl_hold`, asks for the role
   `editors` where there is only `editor`, or compares a number with `"5"` is
   valid, and does nothing. `RequestSchema` declares what an application puts

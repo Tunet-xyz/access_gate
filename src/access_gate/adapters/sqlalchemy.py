@@ -25,6 +25,10 @@ and after it::
     with write(session, Document, document_id) as document:
         document.title = title
     session.commit()
+
+A ``WriteGuard`` refuses what the application would store without such a block::
+
+    guard = WriteGuard(database, DOCUMENTS)
 """
 
 from __future__ import annotations
@@ -82,6 +86,7 @@ from ..filtering import (
 from ..types import Resource, _plain_text
 
 if TYPE_CHECKING:
+    from ._sqlalchemy_guard import WriteGuard
     from ._sqlalchemy_objects import object_resource
     from ._sqlalchemy_writes import GuardedWrite
 
@@ -90,6 +95,7 @@ __all__ = [
     "ColumnsSchema",
     "GuardedWrite",
     "RelatedValues",
+    "WriteGuard",
     "columns_schema",
     "filter_select",
     "object_resource",
@@ -1171,6 +1177,8 @@ if not TYPE_CHECKING:
 
         if name == "GuardedWrite":
             from ._sqlalchemy_writes import GuardedWrite as found
+        elif name == "WriteGuard":
+            from ._sqlalchemy_guard import WriteGuard as found
         elif name == "object_resource":
             from ._sqlalchemy_objects import object_resource as found
         else:

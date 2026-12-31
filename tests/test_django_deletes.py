@@ -49,7 +49,12 @@ from access_gate import (  # noqa: E402
     TenantBoundaryPolicy,
     filtering,
 )
-from access_gate.adapters import _django_rows, _django_writes, django_orm  # noqa: E402
+from access_gate.adapters import (  # noqa: E402
+    _django_guard,
+    _django_rows,
+    _django_writes,
+    django_orm,
+)
 from access_gate.adapters._django_deletes import rules_of, ways_back  # noqa: E402
 from access_gate.adapters._statements import words_read  # noqa: E402
 from access_gate.adapters.django import DjangoAuthorizer  # noqa: E402
@@ -332,6 +337,12 @@ def tables(request: pytest.FixtureRequest) -> Iterator[None]:
         ContentType.objects.clear_cache()
 
 
+def wrappers(database: Any) -> list[Any]:
+    """What a connection calls for a statement, but for the guard of another test module."""
+
+    return [one for one in database.execute_wrappers if one is not _django_guard._hear]
+
+
 @pytest.fixture(autouse=True)
 def rows() -> Iterator[None]:
     """The topic 2 is in 1, and 3 in that. The others have to do with 1 only if a test says so."""
@@ -354,7 +365,7 @@ def rows() -> Iterator[None]:
     yield
     assert _django_writes._WRITES.get() == ()
     for name in ("default", "other"):
-        assert connections[name].execute_wrappers == []
+        assert wrappers(connections[name]) == []
         Topic.objects.using(name).update(keeper=None)
         for model in (Topic, Folio, Leaf, Mark, Board, Section, Member):
             model.objects.using(name).all().delete()  # type: ignore[attr-defined]

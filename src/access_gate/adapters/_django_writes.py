@@ -1265,7 +1265,7 @@ _OTHER_KEY = (
     "decided. Leave the key of an object alone while it is being saved."
 )
 _NOT_READ = (
-    "The block of a write cannot tell what a statement of the type {} does. Send it as a text."
+    "It cannot be told what a statement of the type {} does, so it is not sent. Send it as a text."
 )
 _NOT_HEARD = (
     "The block of a write does not hear the statements that are sent over the connection {!r}, so "

@@ -12,7 +12,8 @@ from enum import Enum
 from django.contrib.auth.models import User
 from django.db.models import QuerySet
 from django.http import HttpRequest
-from sqlalchemy import select
+from sqlalchemy import Engine, Table, select
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 from starlette.requests import Request
 
@@ -38,10 +39,11 @@ from access_gate import (
     Subject,
     SubjectAttribute,
 )
-from access_gate.adapters.django import DjangoAuthorizer
+from access_gate.adapters.django import DjangoAuthorizer, WriteGuard
 from access_gate.adapters.django_orm import ModelSchema, model_schema
 from access_gate.adapters.fastapi import FastAPIAuthorizer
 from access_gate.adapters.flask import FlaskAuthorizer
+from access_gate.adapters.sqlalchemy import WriteGuard as EngineGuard
 from access_gate.adapters.sqlalchemy import columns_schema, filter_select, related
 
 subjects = [
@@ -214,3 +216,29 @@ def blocks(authorizer: DjangoAuthorizer, request: HttpRequest, user: User, users
     authorizer.writing(request, "user:update", USERS, 7)  # type: ignore[call-overload]
     authorizer.writing(request, "user:update", USERS, ["7"])  # type: ignore[type-var]
     return retired + left
+
+
+def guards(engine: Engine, asynchronous: AsyncEngine, table: Table) -> int:
+    """What a guard and an exemption are around keeps its type."""
+
+    guard = WriteGuard(USERS, User, "library", except_for=["library.Audit"], report_only=True)
+    WriteGuard.for_all_models(except_for=[User, "sessions"])
+    of_engine = EngineGuard(engine, by_columns, Document, Document.__table__, table)
+    EngineGuard(asynchronous, Base, Base.metadata, except_for=[Share], report_only=True)
+
+    @guard
+    @of_engine.exempt("The import checks each row by itself.")
+    def imported(number: int) -> int:
+        return number
+
+    @guard.exempt("The import checks each row by itself.")
+    async def awaited(number: int) -> int:
+        return await awaited(imported(number))
+
+    with guard, guard.exempt("A sample."), of_engine.exempt("A sample."):
+        count: int = imported(7)
+    imported("7")  # type: ignore[arg-type]
+    guard.exempt()  # type: ignore[call-arg]
+    WriteGuard(7)  # type: ignore[arg-type]
+    EngineGuard(Document)  # type: ignore[arg-type]
+    return count

@@ -28,6 +28,10 @@ with [`USING` and `WITH CHECK`](https://www.postgresql.org/docs/current/sql-crea
 | creates a document in `acme` | there is none | allowed | stays |
 | creates a document in `globex` | there is none | denied | is undone |
 
+You say where a write is decided, with a block around the code that stores something.
+Where somebody forgets that, nothing is decided. A [`WriteGuard`](write-guard.md) refuses
+such a write.
+
 ## Django
 
 Put what stores the object into a `with` block:
@@ -225,7 +229,9 @@ something else that goes with it.
   has run on one of these.
 - **Nobody decides on objects of other models.** Give each its own block and
   schema, and leave a form the rows that the user may refer to
-  ([a filter for a field](frameworks.md#lists-and-objects)).
+  ([a filter for a field](frameworks.md#lists-and-objects)). That includes the shares and
+  the members of an object that the block does not name: it does not notice what your code
+  does to them.
 - **Only the database is rolled back.** Send mail and start tasks in
   `transaction.on_commit()`, which runs only for a write that stays. A MySQL
   table without transactions (MyISAM) keeps what was refused.
@@ -493,7 +499,8 @@ def empty_trash(write):
   [`related()`](filtering.md#sqlalchemy) takes from them, before and after. It does so
   with [what is linked to the object](#what-the-policies-can-ask) if your code writes
   to one of those tables, which the application needs the right to read then. Who may
-  change such rows is a decision of its own, with a schema for them.
+  change such rows is a decision of its own, with a schema for them. What is linked to an
+  object that the block does not name is not even noticed.
 - **It has to be possible to undo the block.** A connection in autocommit mode is
   refused, and so is a session that chooses a database for each object. A MySQL
   table without transactions (MyISAM) keeps what was refused. Python's SQLite

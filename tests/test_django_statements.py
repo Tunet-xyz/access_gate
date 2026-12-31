@@ -39,7 +39,7 @@ from access_gate import (  # noqa: E402
     SubjectAttribute,
     TenantBoundaryPolicy,
 )
-from access_gate.adapters import _django_writes  # noqa: E402
+from access_gate.adapters import _django_guard, _django_writes  # noqa: E402
 from access_gate.adapters.django import DjangoAuthorizer  # noqa: E402
 from access_gate.adapters.django_orm import model_schema  # noqa: E402
 
@@ -164,6 +164,12 @@ def tables(request: pytest.FixtureRequest) -> Iterator[None]:
                     editor.delete_model(model)
 
 
+def wrappers(database: Any) -> list[Any]:
+    """What a connection calls for a statement, but for the guard of another test module."""
+
+    return [one for one in database.execute_wrappers if one is not _django_guard._hear]
+
+
 @pytest.fixture(autouse=True)
 def rows() -> Iterator[None]:
     """Of each kind 1 and 2 of acme, of the owners 7 and 8, and 3 of globex."""
@@ -180,7 +186,7 @@ def rows() -> Iterator[None]:
     yield
     assert _django_writes._WRITES.get() == ()
     for database in (connection, connections["other"]):
-        assert database.execute_wrappers == []
+        assert wrappers(database) == []
         for model in (Slip, Work, Shelf, Stamp):
             model.objects.using(database.alias).all().delete()
 
@@ -1772,7 +1778,7 @@ def third() -> Iterator[str]:
     try:
         yield "third"
     finally:
-        assert connections["third"].execute_wrappers == []
+        assert wrappers(connections["third"]) == []
         connections["third"].connection.close()
         del connections["third"], connections.settings["third"]
 
@@ -1788,7 +1794,7 @@ def test_a_connection_that_is_made_in_the_block(third: str, is_there: bool) -> N
         # What another tool adds for a statement goes with it, and not the ears of the block.
         with connections[third].execute_wrapper(note), connections[third].cursor() as cursor:
             cursor.execute("CREATE TABLE filtering_tests_slip (id integer, version integer)")
-            assert len(connections[third].execute_wrappers) == 2
+            assert len(wrappers(connections[third])) == 2
         with connections[third].cursor() as cursor:
             for _ in range(2):
                 with pytest.raises(RuntimeError, match="writes to 'filtering_tests_slip'"):
@@ -1828,7 +1834,7 @@ def test_a_block_in_another_thread() -> None:
     def create() -> object:
         try:
             with block(Slip, CREATE, None):
-                assert len(connections["default"].execute_wrappers) == 1
+                assert len(wrappers(connections["default"])) == 1
             return "stored"
         except Exception as error:
             return error
@@ -1880,7 +1886,7 @@ def test_what_another_tool_makes_of_a_statement() -> None:
         tool.__enter__()
         with pytest.raises(RuntimeError, match="writes to 'filtering_tests_slip'"):
             send("DELETE FROM filtering_tests_slip")
-    assert len(connection.execute_wrappers) == 1
+    assert len(wrappers(connection)) == 1
     tool.__exit__(None, None, None)
     assert everything(Slip) == before
 
@@ -1920,7 +1926,7 @@ def test_a_block_that_hears_nothing_is_an_error(action: str, key: int | None) ->
 @both
 def test_what_waits_for_the_commit_is_outside_of_the_block(model: Any) -> None:
     def afterwards() -> None:
-        heard.append(list(connection.execute_wrappers))
+        heard.append(wrappers(connection))
         model.objects.filter(pk=2).update(version=5)
         model.objects.update(title="new")
         model(id=9, tenant="acme").save(using="other")

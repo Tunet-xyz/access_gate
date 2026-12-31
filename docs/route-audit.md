@@ -88,7 +88,9 @@ the report, so a reviewer reads why a route is open without opening the code.
 On a class-based view, each covers the class it decorates and not its
 subclasses. A Django view that stores something in a
 [`writing()`](writes.md) block decides it inside as well, so mark it with
-`@checks_inside`.
+`@checks_inside`. The audit cannot tell whether it stores something outside of the block,
+too. A [`WriteGuard`](write-guard.md) refuses that when it happens, and in code that no
+route runs.
 
 For routes you do not own, such as the Django admin or another package's
 URLs, pass patterns. They are matched like shell globs against the whole path:

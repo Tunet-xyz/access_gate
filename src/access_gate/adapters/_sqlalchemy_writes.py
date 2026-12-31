@@ -491,6 +491,10 @@ class _Before:
     request: AuthorizationRequest | str
 
 
+# Which blocks hear what is sent over a connection. A guard asks for them.
+HEARING: Final[weakref.WeakKeyDictionary[Connection, list[_Block]]] = weakref.WeakKeyDictionary()
+
+
 class _Block:
     """One block of a write: the objects that it may store, and those that it stored."""
 
@@ -626,6 +630,7 @@ class _Block:
             raise
         finally:
             for connection in self._heard_from:
+                HEARING[connection].remove(self)
                 for name, listener in self._listeners.items():
                     event.remove(connection, name, listener)
             self._watch.blocks.remove(self)
@@ -1131,6 +1136,7 @@ class _Block:
     def hear(self, connection: Connection) -> None:
         if not any(other is connection for other in self._heard_from):
             self._heard_from.append(connection)
+            HEARING.setdefault(connection, []).append(self)
             for name, listener in self._listeners.items():
                 event.listen(connection, name, listener)
 
@@ -1207,6 +1213,17 @@ class _Block:
 
         # A schema of columns does not say which class they are of, but its objects do.
         return name in self._rules.own or any(name in kind.tables for kind in self._kinds)
+
+    def is_about(self, table: Any) -> bool:
+        """The same for a table that somebody may have described once more."""
+
+        return any(map(self.has, self._watched.of(table)))
+
+    def mappers(self) -> list[Mapper[Any]]:
+        """The classes that the schema is known to be about."""
+
+        mapper = self.write._tables.mapper
+        return [kind.mapper for kind in self._kinds] if mapper is None else [mapper]
 
     def _hear_of_others(self, connection: Connection, written: Collection[_Writing]) -> None:
         """Hear of a statement for another table that may change what is read for an object.

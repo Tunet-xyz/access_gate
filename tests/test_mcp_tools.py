@@ -612,6 +612,34 @@ def test_the_rest_framework_recipe_lists_what_is_the_callers(
     assert [ask(ann, "post").status_code, ask(ann, "delete", hers.pk).status_code] == [403, 403]
 
 
+def test_the_recipe_for_a_guard_makes_a_forgotten_block_an_error(
+    with_table: Callable[[str, str], Any],
+) -> None:
+    from django.test import RequestFactory
+
+    page = with_table("refuse_undecided_writes", "Contract")
+    contracts = page.Contract.objects
+    ours = contracts.create(tenant_id="acme", title="old")
+
+    def ask(view: Any, title: str) -> int:
+        asked = RequestFactory().post("/", {"title": title})
+        asked.user = SimpleNamespace(
+            pk=7, is_authenticated=True, access_gate_attributes={"tenant_id": "acme"}
+        )
+        # As Django puts a middleware around a view.
+        return int(page.guard(view)(asked, pk=ours.pk).status_code)
+
+    def kept() -> list[str]:
+        return list(contracts.order_by("pk").values_list("title", flat=True))
+
+    assert ask(page.contract_rename, "new") == 200
+    with pytest.raises(RuntimeError, match="Nobody decides what this statement stores"):
+        ask(page.contract_touch, "touched")
+    assert kept() == ["new"]
+    page.nightly_import([{"tenant_id": "globex", "title": "imported"}])
+    assert kept() == ["new", "imported"]
+
+
 def test_the_recipe_for_writes_keeps_documents_in_their_tenant(
     with_table: Callable[[str, str], Any],
 ) -> None:

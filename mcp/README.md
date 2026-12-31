@@ -128,6 +128,8 @@ from working code:
 | `drf_filtered_list` | `filtered_action()` on a ViewSet: the rows that the policies allow, a 404 for an object that a caller may not know of, and `write_action()` for changes |
 | `guard_writes` | `DjangoAuthorizer.writing()` around a save or a delete, of one object or of several: each is decided as it is stored and as the request makes it, and `engine.authorize_write()` tests the policies |
 | `guard_writes_sqlalchemy` | `require_write()` in FastAPI and Flask, and `GuardedWrite` without a request: SQLAlchemy objects decided as they are stored and as the block makes them |
+| `refuse_undecided_writes` | `WriteGuard` in Django, as middleware and around a job: what would store something without a block of `writing()` is an error, and `exempt()` says why nobody has to decide |
+| `refuse_undecided_writes_sqlalchemy` | `WriteGuard` for an engine of SQLAlchemy: the same for whoever uses that engine |
 | `fastapi_authorizer` | `FastAPIAuthorizer.require()` as a dependency, with a resource resolver |
 | `fastapi_filtered_list` | `FastAPIAuthorizer.require_filter()` with SQLAlchemy: a list as one audited decision, and a test that no route leaves its filter unused |
 | `flask_authorizer` | `FlaskAuthorizer.require()` as a view decorator |

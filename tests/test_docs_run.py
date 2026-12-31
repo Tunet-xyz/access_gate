@@ -19,7 +19,7 @@ import sys
 import time
 import urllib.request
 import warnings
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -2001,7 +2001,7 @@ def test_the_guide_to_writes_in_django_rest_framework(stored: Any) -> None:
 
 
 def sqlalchemy_documents(folder: Path) -> Any:
-    """A table of documents: the first of acme, the second of globex."""
+    """A table of documents: the first of acme, the second of globex. And one of shares."""
 
     sa = pytest.importorskip("sqlalchemy")
     from sqlalchemy.orm import DeclarativeBase, Session, mapped_column
@@ -2016,6 +2016,12 @@ def sqlalchemy_documents(folder: Path) -> Any:
         owner_id = mapped_column(sa.Integer)
         tenant_id = mapped_column(sa.String(20))
         status = mapped_column(sa.String(20))
+
+    class Share(Base):
+        __tablename__ = "share"
+        id = mapped_column(sa.Integer, primary_key=True)
+        document_id = mapped_column(sa.ForeignKey(Document.id))
+        user_id = mapped_column(sa.Integer)
 
     path = folder / "documents.db"
     database = sa.create_engine(f"sqlite:///{path}", poolclass=sa.pool.NullPool)
@@ -2039,7 +2045,12 @@ def sqlalchemy_documents(folder: Path) -> Any:
             connection.execute(sa.update(kind).where(*which).values(**values))
 
     return SimpleNamespace(
-        Document=Document, path=path, kept=kept, write=write, session=lambda: Session(database)
+        Document=Document,
+        Share=Share,
+        path=path,
+        kept=kept,
+        write=write,
+        session=lambda: Session(database),
     )
 
 
@@ -2358,6 +2369,209 @@ def test_the_guide_to_writes_on_what_policies_can_ask() -> None:
     was = replace(asked.resource, attributes=asked.action_attributes["previous"])
     whole = engine.authorize_write(asked.subject, asked.action, was, asked.resource)
     assert not whole.allowed and whole.metadata["resource_state"] == "stored"
+
+
+GUARDS = "docs/write-guard.md"
+
+
+def is_printed(shown: str, told: str, **names: str) -> bool:
+    """Whether a message is one that a guide shows, with ``...`` for what it leaves out."""
+
+    pattern = re.escape(" ".join(shown.split())).replace(re.escape("..."), ".*")
+    for name, real in names.items():
+        assert name in shown, name
+        pattern = pattern.replace(re.escape(name), re.escape(real))
+    return re.fullmatch(pattern, " ".join(told.split())) is not None
+
+
+def place_of(function: Any, line: int) -> str:
+    """A line of a function, counted from that of its name."""
+
+    code = function.__code__
+    return f"{code.co_filename}:{code.co_firstlineno + line}"
+
+
+def test_the_guide_to_guards_in_django(
+    stored: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from django.http import HttpResponse
+    from django.test import Client, override_settings
+    from django.urls import path as address
+
+    making, listing, running, _, _, exempting = read(GUARDS)
+    refusal, report_line = printed_in(GUARDS)
+    ada = stored.User.objects.create(username="ada of the guards")
+    ada.access_gate_attributes = {"tenant_id": "acme"}
+    ours = stored.Document.objects.create(title="one", tenant_id="acme", owner=ada, status="draft")
+    writes = run(
+        read(WRITES)[0],
+        engine=AuthorizationEngine(A_MEMBERS),
+        Document=stored.Document,
+        DocumentForm=None,
+    )
+    brought = {"DOCUMENTS": writes.DOCUMENTS, "Share": stored.Share}
+
+    def save(title: str) -> None:
+        ours.title = title
+        ours.save(update_fields=["title"])
+
+    def kept() -> str:
+        return str(stored.Document.objects.values_list("title", flat=True).get(pk=ours.pk))
+
+    guard = run(making, **brought).guard
+    page = run(
+        running,
+        replace={"documents():\n    ...": "documents():\n    save('archived')"},
+        guard=guard,
+        save=save,
+    )
+    for job in (page.archive_old_documents, page.nightly):
+        with pytest.raises(RuntimeError) as refused:
+            job()
+        told = f"RuntimeError: {refused.value}"
+        assert is_printed(refusal, told, library_document=stored.Document._meta.db_table)
+        assert kept() == "one"
+
+    # In the list of the middleware, it is around every request.
+    library = ModuleType("library.security")
+    library.guard = guard  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "library", ModuleType("library"))
+    monkeypatch.setitem(sys.modules, "library.security", library)
+
+    def forgotten(request: Any) -> HttpResponse:
+        save("by a view")
+        return HttpResponse()
+
+    def decided(request: Any) -> HttpResponse:
+        request.user = ada
+        with writes.authorizer.writing(request, "document:update", writes.DOCUMENTS, ours):
+            return forgotten(request)
+
+    class Addresses:
+        urlpatterns = [address("forgotten", forgotten), address("decided", decided)]
+
+    with override_settings(
+        ROOT_URLCONF=Addresses, MIDDLEWARE=run(listing).MIDDLEWARE, DEBUG_PROPAGATE_EXCEPTIONS=True
+    ):
+        with pytest.raises(RuntimeError, match="Nobody decides"):
+            Client().get("/forgotten")
+        assert kept() == "one"
+        assert Client().get("/decided").status_code == 200
+    assert kept() == "by a view"
+
+    # Of what it would refuse it only tells, with the line that did it.
+    reports = {"(DOCUMENTS, Share)": "(DOCUMENTS, Share, report_only=True)"}
+    with run(making, replace=reports, **brought).guard:
+        save("reported")
+    assert kept() == "reported"
+    (record,) = caplog.records
+    assert is_printed(report_line, record.message, **{"/srv/library/jobs.py:31": place_of(save, 2)})
+    assert f"`{record.name}`" in (ROOT / GUARDS).read_text(encoding="utf-8")
+
+    page = run(exempting, guard=guard, import_documents=lambda: save("imported"))
+    with guard:
+        page.nightly_import()
+        with pytest.raises(RuntimeError, match="Nobody decides"):
+            save("after it")
+    assert kept() == "imported"
+
+
+def test_the_guide_to_guards_with_sqlalchemy(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = sqlalchemy_documents(tmp_path)
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from access_gate.adapters.sqlalchemy import GuardedWrite, WriteGuard, columns_schema
+
+    _, _, _, making, reporting, exempting = read(GUARDS)
+    _, report_line = printed_in(GUARDS)
+    url = f"sqlite:///{store.path}"
+    documents = columns_schema({"tenant_id": store.Document.tenant_id}, kind="document")
+    brought = {"DOCUMENTS": documents, "Share": store.Share}
+    page = run(making, replace={"postgresql+psycopg://localhost/library": url}, **brought)
+
+    def save(title: str, database: Any = page.database) -> None:
+        with Session(database) as session:
+            session.get(store.Document, 1).title = title
+            session.commit()
+
+    def share(database: Any = page.database) -> None:
+        with Session(database) as session:
+            session.add(store.Share(document_id=1, user_id=8))
+            session.commit()
+
+    for forgotten in (lambda: save("two"), share):
+        with pytest.raises(RuntimeError, match="Nobody decides"):
+            forgotten()
+    assert store.kept()[1] == ("one", "acme")
+    update = GuardedWrite(AuthorizationEngine(A_MEMBERS), ADA, "document:update", documents)
+    with Session(page.database) as session:
+        with update(session, store.Document, 1) as document:
+            document.title = "decided"
+        session.commit()
+    assert store.kept()[1] == ("decided", "acme")
+    run(exempting, guard=page.guard, import_documents=lambda: save("imported")).nightly_import()
+    assert store.kept()[1] == ("imported", "acme")
+    with pytest.raises(RuntimeError, match="Nobody decides"):
+        save("after it")
+
+    database = create_engine(url)
+    run(reporting, WriteGuard=WriteGuard, database=database, **brought)
+    assert not caplog.records
+    save("reported", database)
+    assert store.kept()[1] == ("reported", "acme")
+    (record,) = caplog.records
+    assert is_printed(report_line, record.message, **{"/srv/library/jobs.py:31": place_of(save, 3)})
+    assert f"`{record.name}`" in (ROOT / GUARDS).read_text(encoding="utf-8")
+    for one in (database, page.database):
+        one.dispose()
+
+
+def test_the_guide_to_guards_on_dependencies_of_fastapi(tmp_path: Path) -> None:
+    fastapi = pytest.importorskip("fastapi")
+    store = sqlalchemy_documents(tmp_path)
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from access_gate.adapters.sqlalchemy import WriteGuard
+
+    database = create_engine(f"sqlite:///{store.path}")
+    guard = WriteGuard(database, store.Document)
+    app = fastapi.FastAPI()
+
+    def plain() -> Iterator[None]:
+        with guard.exempt("This does not hold for the endpoint."):
+            yield
+
+    async def asynchronous() -> AsyncIterator[None]:
+        with guard.exempt("This does."):
+            yield
+
+    def save() -> None:
+        with Session(database) as session:
+            session.get(store.Document, 1).title += "!"
+            session.commit()
+
+    def endpoint() -> None:
+        save()
+
+    async def awaited() -> None:
+        save()
+
+    for opened in (plain, asynchronous):
+        for asked in (endpoint, awaited):
+            around = [fastapi.Depends(opened)]
+            app.get(f"/{opened.__name__}/{asked.__name__}", dependencies=around)(asked)
+    with TestClient(app) as client:
+        for asked in (endpoint, awaited):
+            with pytest.raises(RuntimeError, match="Nobody decides"):
+                client.get(f"/plain/{asked.__name__}")
+            assert client.get(f"/asynchronous/{asked.__name__}").status_code == 200
+    assert store.kept()[1] == ("one!!", "acme")
+    database.dispose()
 
 
 def test_the_guide_to_route_audits(monkeypatch: pytest.MonkeyPatch) -> None:

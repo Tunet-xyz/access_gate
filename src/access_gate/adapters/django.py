@@ -18,6 +18,7 @@ from ..filtering import ResourceFilter, ResourceSchema, _Listing
 from ..policies import SESSION_ASSURANCE_CONTEXT_KEY
 from ..routes import _guard
 from ..types import AuthorizationRequest, Decision, Resource, Subject, _as_text
+from ._django_guard import WriteGuard as WriteGuard
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
