@@ -24,6 +24,8 @@ from sqlalchemy import (
     TextClause,
     UniqueConstraint,
     bindparam,
+    case,
+    literal_column,
     true,
 )
 from sqlalchemy.exc import DBAPIError, NoReferenceError, SQLAlchemyError
@@ -43,7 +45,14 @@ from ..abac import MAX_COLLECTION_ITEMS
 from ..types import Resource
 from ..writes import _alike
 from ._statements import word_of
-from .sqlalchemy import IDENTIFIER, ColumnsSchema, RelatedValues, _Prepared, _tables_of
+from .sqlalchemy import (
+    IDENTIFIER,
+    ColumnsSchema,
+    RelatedValues,
+    _Prepared,
+    _queries_in,
+    _tables_of,
+)
 
 _Name = TypeVar("_Name")
 
@@ -235,6 +244,8 @@ class Related:
             self.columns = tuple(parent.primary_key)
             keys = list(self.columns)
         test = next(part for part in visitors.iterate(exists) if isinstance(part, Select))
+        if _relationship(given) is None and next(_queries_in(*given.conditions), None) is not None:
+            test = test.where(*_together(test, parent))
         # Not the mapped attributes, for which SQLAlchemy 2.0 adds what the test has not.
         value, self._keys = _column(given.column), [_column(key) for key in keys]
         one: Select[Any] = test.with_only_columns(value).select_from(parent)
@@ -304,6 +315,21 @@ class Related:
             return sorted(held)
         except TypeError:
             return sorted(held, key=repr)
+
+
+def _together(test: Select[Any], parent: Any) -> Iterator[Any]:
+    """What is always true, and says that the rows of a test are related to an object.
+
+    SQLAlchemy does not see it if a query in a condition relates them, and would warn of a
+    statement that combines all of the one with all of the others. A join would say so as well,
+    but to that SQLAlchemy 2.0 does not add what an application adds to all of its queries.
+    """
+
+    here, *there = (
+        case((next(iter(rows.c)).is_(None), literal_column("1")), else_=literal_column("1"))
+        for rows in (parent, *test.get_final_froms())
+    )
+    return (here == one for one in there)
 
 
 def _about(mapper: Mapper[Any], statement: Select[Any]) -> Select[Any]:
@@ -524,7 +550,8 @@ def _between(prop: RelationshipProperty[Any], own: set[Any]) -> tuple[Any, set[A
     """
 
     table: Any = prop.secondary
-    if isinstance(table, TableClause):
+    # If it is the object that refers to what is between, that is another object, and no link.
+    if isinstance(table, TableClause) and all(map(table.c.contains_column, own)):
         pairs = prop.secondary_synchronize_pairs or ()
         return table, own.union(column for _, column in pairs)
     mapper, table = prop.mapper, prop.mapper.local_table

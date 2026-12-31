@@ -7,6 +7,7 @@ rows between two tables, by a statement, or by a rule of a foreign key.
 from __future__ import annotations
 
 import random
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext, suppress
 from typing import Any
@@ -43,6 +44,7 @@ from sqlalchemy.exc import (  # noqa: E402
     IntegrityError,
     ObjectNotExecutableError,
     OperationalError,
+    SAWarning,
 )
 from sqlalchemy.ext.declarative import ConcreteBase  # noqa: E402
 from sqlalchemy.orm import (  # noqa: E402
@@ -1023,6 +1025,130 @@ def test_a_row_between_that_changes_by_itself() -> None:
             assert changed == expected
         assert db.execute(select(Share.times, Share.upper)).all() == [(3, "WRITES")]
     engine.dispose()
+
+
+def test_a_relationship_over_an_object_that_this_one_refers_to() -> None:
+    """The row between is that of another object, which can have changed without a new link."""
+
+    class Local(DeclarativeBase):
+        pass
+
+    class Office(Local):
+        __tablename__ = "office"
+
+        id = mapped_column(Integer, primary_key=True)
+
+    class Person(Local):
+        __tablename__ = "person"
+
+        id = mapped_column(Integer, primary_key=True)
+        name = mapped_column(String(20), default="")
+        office_id = mapped_column(ForeignKey("office.id"))
+
+    class Team(Local):
+        __tablename__ = "team"
+
+        id = mapped_column(Integer, primary_key=True)
+        tenant = mapped_column(String(20))
+        leader_id = mapped_column(ForeignKey("person.id"))
+        offices = relationship(
+            Office,
+            secondary=Person.__table__,
+            primaryjoin=lambda: Team.leader_id == Person.id,
+            secondaryjoin=lambda: Office.id == Person.office_id,
+            viewonly=True,
+        )
+
+    engine = an_engine()
+    Local.metadata.create_all(engine)
+    schema = columns_schema({"tenant_id": Team.tenant}, kind="team")
+    with Session(engine) as db:
+        db.add_all([Office(id=1), Office(id=2)])
+        db.flush()
+        db.add_all([Person(id=1, office_id=1), Person(id=2, office_id=1), Person(id=3)])
+        db.flush()
+        db.add(Team(id=1, tenant="acme", leader_id=1))
+        db.commit()
+        for changed, values, expected in (
+            ((Person, 1), {"name": "Ann"}, ()),
+            ((Person, 2), {"office_id": 2}, ()),
+            ((Person, 1), {"office_id": 2}, ("offices",)),
+            ((Team, 1), {"leader_id": 2}, ("leader_id",)),
+            ((Person, 3), {"office_id": 1}, ()),
+            ((Team, 1), {"leader_id": 3}, ("leader_id", "offices")),
+        ):
+
+            def change(it: Any = changed, values: dict[str, Any] = values) -> None:
+                for name, value in values.items():
+                    setattr(db.get(*it), name, value)
+
+            assert told(db, change, (Team, 1), schema=schema) == expected
+    engine.dispose()
+
+
+def test_a_query_in_a_condition_that_relates_the_rows() -> None:
+    """SQLAlchemy would warn that nothing does. An application can take warnings for errors."""
+
+    class Local(DeclarativeBase):
+        pass
+
+    class Paper(Local):
+        __tablename__ = "paper"
+
+        id = mapped_column(Integer, primary_key=True)
+        tenant = mapped_column(String(20), default="acme")
+
+    class Share(Local):
+        __tablename__ = "share"
+
+        id = mapped_column(Integer, primary_key=True)
+        paper_id = mapped_column(Integer)
+        crew_id = mapped_column(Integer)
+
+    class Member(Local):
+        __tablename__ = "member"
+
+        id = mapped_column(Integer, primary_key=True)
+        crew_id = mapped_column(Integer)
+        name = mapped_column(String(20))
+
+    crews = select(Share.crew_id).where(Share.paper_id == Paper.id).correlate(Paper)
+    readers = related(Paper, Member.name, Member.crew_id.in_(crews))
+    schema = columns_schema({"tenant_id": Paper.tenant, "readers": readers}, kind="paper")
+    engine = an_engine()
+    Local.metadata.create_all(engine)
+    with warnings.catch_warnings(), Session(engine) as db:
+        warnings.simplefilter("error", SAWarning)
+        db.add_all([Paper(id=1), Paper(id=2), Member(id=1, crew_id=1), Member(id=2, crew_id=2)])
+        db.commit()
+        for statement, expected in (
+            (update(Member).where(Member.id == 1).values(name="ann"), ()),
+            (insert(Share).values(id=1, paper_id=1, crew_id=1), ("readers",)),
+            (update(Member).where(Member.id == 1).values(name="bob"), ("readers",)),
+            (update(Member).where(Member.id == 2).values(name="eve"), ()),
+            (delete(Share).where(Share.id == 1), ("readers",)),
+        ):
+            changed = told(db, lambda it=statement: db.execute(it), (Paper, 1), schema=schema)
+            assert changed == expected
+        db.add(Share(paper_id=2, crew_id=2))
+        db.commit()
+        # Those of several objects are read at once.
+        read = dict[str, Any]()
+
+        class Kept(Trail):
+            def record(self, request: AuthorizationRequest, decision: Decision) -> None:
+                read[request.resource.identifier] = request.resource.attributes["readers"]
+
+        with guarded(Kept(), schema=schema, deletes=True)(db):
+            for paper in db.scalars(select(Paper)):
+                db.delete(paper)
+        assert read == {"1": (), "2": ("eve",)}
+    engine.dispose()
+    # One that says by itself how they belong together is asked for as it is.
+    crews_of = related(Paper, Share.crew_id, Share.paper_id == Paper.id)
+    for given, has_more in ((readers, True), (crews_of, False)):
+        asked = _sqlalchemy_objects.Related("readers", given, Paper.__mapper__)
+        assert ("CASE" in str(asked.statement)) is has_more
 
 
 def test_a_relationship_to_a_table_that_the_database_does_not_have() -> None:
